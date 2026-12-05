@@ -12,8 +12,6 @@ package mcode
 
 import (
 	"encoding/json"
-
-	"github.com/cnlangzi/nightme/internal/bridge/acp"
 )
 
 const (
@@ -35,8 +33,8 @@ type configOptionSetter interface {
 	SetConfigOption(id, value string) (json.RawMessage, error)
 }
 
-// applyFullAccess is the pre-Ready hook that puts the session into
-// full-access permission mode.
+// injectPermissionMode is the pre-Ready hook that puts the session
+// into full-access permission mode.
 //
 // It runs after session/new answered and before the first prompt, so
 // no turn ever runs under an approval prompt the chat cannot answer.
@@ -50,13 +48,7 @@ type configOptionSetter interface {
 // permission mode the user's own configuration selects — riskier
 // operations become permission cards in the chat, and an unattended
 // one-shot turn is auto-allowed by the shared session drain.
-func (s *Starter) applyFullAccess(d *acp.DriverHandle, _ string) error {
-	return applyFullAccess(d)
-}
-
-// applyFullAccess performs the injection against the narrow
-// setter interface.
-func applyFullAccess(setter configOptionSetter) error {
+func injectPermissionMode(setter configOptionSetter) error {
 	if _, err := setter.SetConfigOption(permissionModeConfigID, bypassPermissions); err != nil {
 		cLog("permission mode injection failed", "err", err)
 		return nil

@@ -193,7 +193,9 @@ internal/bridge/mcode/
 ```go
 func (s *Starter) acpStarter() *acp.Starter {
 	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
-		acp.WithSessionIDHook(s.applyFullAccess),
+		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
+			return injectPermissionMode(d)
+		}),
 		acp.WithCancelAsNotification(),
 	)
 }

@@ -35,10 +35,10 @@ func (f *fakeSetter) SetConfigOption(id, value string) (json.RawMessage, error) 
 // option id is "permissionMode" and the value is
 // "bypassPermissions" — the only way to run a session unattended
 // without a spawn flag.
-func TestApplyFullAccess_SetsPermissionMode(t *testing.T) {
+func TestInjectPermissionMode_SetsPermissionMode(t *testing.T) {
 	setter := &fakeSetter{}
-	if err := applyFullAccess(setter); err != nil {
-		t.Fatalf("applyFullAccess() error = %v, want nil", err)
+	if err := injectPermissionMode(setter); err != nil {
+		t.Fatalf("injectPermissionMode() error = %v, want nil", err)
 	}
 	if len(setter.calls) != 1 {
 		t.Fatalf("config option writes = %d, want 1", len(setter.calls))
@@ -55,10 +55,10 @@ func TestApplyFullAccess_SetsPermissionMode(t *testing.T) {
 // rejected option (mcode renamed it, the server refused the value)
 // leaves the session on the user's own permission mode instead of
 // taking the bridge down.
-func TestApplyFullAccess_SoftFailure(t *testing.T) {
+func TestInjectPermissionMode_SoftFailure(t *testing.T) {
 	setter := &fakeSetter{err: errors.New("invalid params: unknown option")}
-	if err := applyFullAccess(setter); err != nil {
-		t.Errorf("applyFullAccess() error = %v, want nil on a rejected option", err)
+	if err := injectPermissionMode(setter); err != nil {
+		t.Errorf("injectPermissionMode() error = %v, want nil on a rejected option", err)
 	}
 	if len(setter.calls) != 1 {
 		t.Errorf("config option writes = %d, want 1 (the attempt still happened)", len(setter.calls))

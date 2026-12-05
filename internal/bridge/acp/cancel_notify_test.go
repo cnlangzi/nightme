@@ -380,6 +380,36 @@ func TestOnSessionIDHook_Error_AbortsSpawn(t *testing.T) {
 	}
 }
 
+// TestOnSessionIDHook_CanceledContextAbortsSpawn pins that a
+// session whose context was canceled while the hook ran does not
+// report itself ready. A hook can block on a protocol round trip, so
+// the cancellation can land inside the hook — and a ready event for
+// a dying session hands the caller an agent whose transport is
+// already closing.
+func TestOnSessionIDHook_CanceledContextAbortsSpawn(t *testing.T) {
+	log := &wireLog{}
+	a, _, _ := newStubDriver(t, log)
+	a.onSessionID = func(d *driver, _ string) error {
+		d.cancel()
+		return nil
+	}
+
+	err := a.handshake(context.Background(), "/tmp/ws")
+	if err == nil {
+		t.Fatal("handshake() error = nil, want the canceled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("handshake() error = %v, want context.Canceled", err)
+	}
+	select {
+	case ev := <-a.Events():
+		if ev.Kind == agent.EventAgentReady {
+			t.Error("a canceled session reported EventAgentReady")
+		}
+	default:
+	}
+}
+
 // jsonNumber renders a decoded JSON number for comparison.
 func jsonNumber(v any) float64 {
 	f, _ := v.(float64)

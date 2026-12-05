@@ -1579,6 +1579,13 @@ func (d *driver) bindSession(fallbackID string, result json.RawMessage) error {
 			return err
 		}
 	}
+	// A hook can block on a protocol round trip, so the session's
+	// context may have been canceled while it ran. A canceled
+	// session must not report itself ready — the caller would get an
+	// agent whose transport is already being torn down.
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
 	// Synthesize an EventAgentReady. Idempotent via connectedSent.
 	d.emitConnected()
 	return nil

@@ -2,7 +2,7 @@
 
 > **Status**: ✅ Active (with model/usage fix landed)
 > **Scope**: `internal/bridge/acp/` — Agent Client Protocol通用 client端实现
-> **适用**: 任何原生支持 ACP JSON-RPC 2.0 over stdio/PTY 的 CLI（opencode、cursor、codex、未来 ACP server）
+> **适用**: 任何原生支持 ACP JSON-RPC 2.0 over stdio/PTY 的 CLI（opencode、cursor、copilot、mcode、未来 ACP server）
 
 ---
 
@@ -41,10 +41,12 @@ internal/bridge/
 ├── dsh/           # 自有 HTTP+SSE bridge
 ├── pi/            # 自有 pi --mode rpc bridge
 ├── opencode/      # 走 acp/ 的 CLI 包装层（spawn recipe）
-└── cursor/        # 走 acp/ 的 CLI 包装层（spawn recipe）
+├── cursor/        # 走 acp/ 的 CLI 包装层（spawn recipe）
+├── copilot/       # 走 acp/ 的 CLI 包装层（spawn recipe）
+└── mcode/         # 走 acp/ 的 CLI 包装层（spawn recipe）
 ```
 
-claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bridge；opencode / cursor / 未来 ACP server 走 acp bridge 并在其包内提供 spawn recipe。
+claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bridge；opencode / cursor / copilot / mcode / 未来 ACP server 走 acp bridge 并在其包内提供 spawn recipe。
 
 ### 1.4 Handshake timeout
 
@@ -308,11 +310,25 @@ type SessionView struct {
 // SetConfigOption：设置 session 的 config option（如 "model"），
 // 返回 server 回的整份 option 列表
 driver.SetConfigOption(id, value string) (json.RawMessage, error)
+
+// StarterOpt：构造时的行为开关
+acp.WithSessionIDHook(fn OnSessionID) StarterOpt
+acp.WithCancelAsNotification() StarterOpt
 ```
 
 **Lifetime 约束**：`SetXxxHandler` 必须在 readPump 观察到第一个相关事件**之前**调用；调用之后改 handler 仍然 race-safe（atomic.Pointer），但事件已经 race 过了。建议在 `Starter.Start()` 返回后立即 set。
 
 `SetConfigOption` 需要一个已存在的 session —— 最早可用的时机是 `OnSessionID` hook（`session/new` 之后、`EventAgentReady` 之前），也可以在 `Starter.Start()` 返回后调用。
+
+### 6.1 cancel-as-notification opt-in
+
+`Stop()` 默认把 `session/cancel` 作为 **request** 发出（有 `id`），并把 `-32601` 读作"这个 agent 早于 session/cancel"，回退到 SIGINT。
+
+ACP spec 把 `session/cancel` 定义为 notification。有些 agent 严格按 spec 注册该方法，于是 request 形态的 cancel 只会得到一句"method not found"，而 SIGINT 在它们那里是"整个进程停止" —— `/stop` 会连带杀掉 session。
+
+`WithCancelAsNotification()` 让 `Stop()` 改发 notification（帧里没有 `id`）：没有应答可等，也够不到 SIGINT 兜底。opt-in **默认关闭**，其他 agent 的 `Stop()` 行为不变。
+
+用它的包装层：`internal/bridge/mcode`（mcode 把 `session/cancel` 注册为 notification）。
 
 ---
 
@@ -363,15 +379,16 @@ pipeline to deliver anything. The protocol loop that reads the answer
 also reads the events, so a fully blocked event channel can still
 delay it. The answer never reaches the model's context.
 
-cursor, copilot and opencode share this driver and inherit the probe
-unchanged. Measured against the real CLIs (2026-11-22):
+cursor, copilot, opencode and mcode share this driver and inherit the
+probe unchanged. Measured against the real CLIs:
 
 | CLI | Probe answer | Round trip |
 |---|---|---|
 | `cursor-agent --force acp` | `-32601 "Method not found": __nightme_probe__` | 3 ms |
 | `copilot --allow-all-tools --acp --stdio` | `-32601 "Method not found": __nightme_probe__` | 1 ms |
 | `opencode acp` | `-32601 "Method not found": __nightme_probe__` | 1 ms |
+| `mcode acp` | `-32601 "Method not found": __nightme_probe__` | 5 ms |
 
 Tests: `internal/bridge/acp/ping_test.go` (fake agent over a pipe),
-`internal/bridge/{copilot,opencode,cursor}/ping_real_unix_test.go`
+`internal/bridge/{copilot,opencode,cursor,mcode}/ping_real_unix_test.go`
 (real CLIs, opt-in).

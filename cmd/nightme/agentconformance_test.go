@@ -170,7 +170,7 @@ func TestRegisteredAgents_CommandIsOverridable(t *testing.T) {
 // turn without a terminal event, which the channel renders as a
 // permanent "Working" card with no error to show.
 //
-// The subtests run one at a time. Seven agents spawning their CLIs
+// The subtests run one at a time. Every agent spawning its CLI
 // at once starves each other's handshake — the agent's own
 // handshake budget then expires for the wrong reason.
 func TestRegisteredAgents_WorkingPath(t *testing.T) {

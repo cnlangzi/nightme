@@ -44,6 +44,7 @@ import (
 	"github.com/cnlangzi/nightme/internal/bridge/copilot"
 	"github.com/cnlangzi/nightme/internal/bridge/cursor"
 	"github.com/cnlangzi/nightme/internal/bridge/dsh"
+	"github.com/cnlangzi/nightme/internal/bridge/mcode"
 	"github.com/cnlangzi/nightme/internal/bridge/omp"
 	"github.com/cnlangzi/nightme/internal/bridge/opencode"
 	"github.com/cnlangzi/nightme/internal/bridge/pi"
@@ -78,6 +79,7 @@ func TestSession_LargePromptOverPipe(t *testing.T) {
 		{"codex", "codex", codex.NewStarter("codex", "codex", nil)},
 		{"copilot", "copilot", copilot.NewStarter("copilot", "copilot", copilot.DefaultACPArgs)},
 		{"cursor", "cursor-agent", cursor.NewStarter("cursor", "cursor-agent", cursor.DefaultACPArgs)},
+		{"mcode", "mcode", mcode.NewStarter("mcode", "mcode", mcode.DefaultACPArgs)},
 		{"omp", "omp", omp.NewStarter("omp", "omp", nil)},
 		{"opencode", "opencode", opencode.NewStarter("opencode", "opencode", []string{"acp"})},
 		{"pi", "pi", pi.NewStarter("pi", "pi", nil)},
@@ -131,6 +133,7 @@ func TestRunOnce_LargePromptOverPipe(t *testing.T) {
 		{"codex", "codex", codex.NewStarter("codex", "codex", nil)},
 		{"copilot", "copilot", copilot.NewStarter("copilot", "copilot", copilot.DefaultACPArgs)},
 		{"cursor", "cursor-agent", cursor.NewStarter("cursor", "cursor-agent", cursor.DefaultACPArgs)},
+		{"mcode", "mcode", mcode.NewStarter("mcode", "mcode", mcode.DefaultACPArgs)},
 		{"omp", "omp", omp.NewStarter("omp", "omp", nil)},
 		{"opencode", "opencode", opencode.NewStarter("opencode", "opencode", []string{"acp"})},
 		{"pi", "pi", pi.NewStarter("pi", "pi", nil)},

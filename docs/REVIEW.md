@@ -243,7 +243,7 @@ session 路径的 turn 结束信号有两种,`agent.DrainSession` 两种都接(�
 | 终态事件 | 走这条路的 bridge | 正文来源 |
 | --- | --- | --- |
 | `EventAgentResult` | claudecode / dsh / omp / pi | 累积的 `EventAgentText` + `Result.Text` |
-| `EventAgentDone{Reason: "settled"}` | codex / acp 系(opencode / copilot / cursor) | 累积的 `EventAgentText` |
+| `EventAgentDone{Reason: "settled"}` | codex / acp 系(opencode / copilot / cursor / mcode) | 累积的 `EventAgentText` |
 
 正文可能分两截到:bridge 在 turn 过程中以 `EventAgentText` 流出已说出的部分,结束时把还压着的尾巴放在终态事件上(claudecode / codex 的终态事件不带正文,正文全在 text 事件里)。drain 把两截按顺序拼成完整回答。
 

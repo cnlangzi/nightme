@@ -6,7 +6,7 @@
 // import the daemon). Holds the Builtins + cfg.Agents + bare-path
 // logic shared by `nightme test` and the daemon runtime.
 //
-// Build applies cfg.Agents path overrides to the seven built-in
+// Build applies cfg.Agents path overrides to the built-in
 // singletons via Starter.Init. cfg.Agents entries whose name is
 // not a built-in are silently ignored — no PTY fallback, no
 // alias. When `requested` is non-empty and not already in the

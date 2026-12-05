@@ -46,6 +46,7 @@
 | OpenCode session 跑在用户配置的模型上（转发 opencode 自己选的模型）| [feat/F-OPENCODE-ACP-MIGRATION.md](./feat/F-OPENCODE-ACP-MIGRATION.md) |
 | Cursor CLI Bridge（ACP `cursor-agent acp`）| [bridge/cursor.md](./bridge/cursor.md) |
 | GitHub Copilot CLI Bridge（ACP `copilot --acp --stdio`）| [bridge/copilot.md](./bridge/copilot.md) |
+| MiniMax Code CLI Bridge（ACP `mcode acp`）| [bridge/mcode.md](./bridge/mcode.md) |
 | Pi Coding Agent Bridge（传输 + 流式事件 + contextWindow）| [bridge/pi.md](./bridge/pi.md) |
 | omp Bridge（`omp --mode rpc` NDJSON）| [bridge/omp.md](./bridge/omp.md) |
 | dsh (DeepSeek Harness) Bridge | [bridge/dsh.md](./bridge/dsh.md) |

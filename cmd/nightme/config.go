@@ -35,7 +35,7 @@ func newConfigCmd() *cobra.Command {
 		Long: "Enter an interactive menu for nightme configuration.\n" +
 			"Currently the submenus are Name (show/set the instance\n" +
 			"name) and Agents (pick the primary agent and configure\n" +
-			"per-built-in binary paths; only the seven built-in\n" +
+			"per-built-in binary paths; only the built-in\n" +
 			"agents in `nightme agents` are configurable).",
 		RunE: runConfig,
 	}

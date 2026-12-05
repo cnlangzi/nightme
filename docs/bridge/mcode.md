@@ -1,0 +1,323 @@
+# MiniMax Code CLI Bridge — 集成方案
+
+> **Status**: ✅ Active
+> **Scope**: `internal/bridge/mcode/` — MiniMax Code CLI（npm 包 `@minimax-ai/code`，可执行文件 `mcode`）的 ACP 包装层
+> **协议**: Agent Client Protocol over stdio（`mcode acp`）
+
+---
+
+## 1. 设计基线
+
+### 1.1 传输选型
+
+MiniMax Code CLI 原生支持 ACP：`mcode acp` 在 stdin/stdout 上跑 ACP server，stdout 只放协议消息，日志写 stderr。因此 nightme 侧的协议层**不需要新写** —— 直接复用 `internal/bridge/acp` 的通用 client 端，`internal/bridge/mcode` 只提供 spawn recipe 与两处 agent 特有的行为（§3）。
+
+`mcode acp` 的 argv 只有协议开关，没有权限开关：
+
+```
+$ mcode acp --help
+Usage: mcode acp [options] [command]
+
+Run MiniMax Code as an Agent Client Protocol server over stdio
+
+Options:
+  --system-prompt <text>              replace the main Agent identity prompt
+  --system-prompt-file <path>         read the replacement main Agent identity prompt from a file
+  --append-system-prompt <text>       append text after the main Agent identity prompt
+  --append-system-prompt-file <path>  read the appended main Agent identity prompt from a file
+  -h, --help                          display help for command
+
+Commands:
+  login [options]                     Sign in to use MiniMax Code Agent features
+```
+
+nightme **不使用** `--system-prompt*` / `--append-system-prompt*`：bridge 只做传输与权限，不替下游 agent 换 prompt。
+
+### 1.2 与其他 bridge 的关系
+
+```
+internal/bridge/
+├── acp/           # 通用 ACP client 端（JSON-RPC 2.0 over PTY）
+├── mcode/         # ★ 本文档：MiniMax Code CLI 的 ACP 包装层（spawn recipe）
+├── copilot/       # 走 acp/ 的 CLI 包装层（spawn recipe）
+├── cursor/        # 走 acp/ 的 CLI 包装层（spawn recipe）
+└── opencode/      # 走 acp/ 的 CLI 包装层（spawn recipe）
+```
+
+mcode 与 copilot / cursor / opencode 同属 acp 系：协议处理全部由 generic fallback 负责，包装层只提供 spawn recipe。
+
+### 1.3 安装与版本约束
+
+```bash
+npm install -g @minimax-ai/code
+```
+
+| 项 | 值 |
+|---|---|
+| npm 包 | `@minimax-ai/code` |
+| 可执行文件 | `mcode`（与 agent 名相同，无需 binary 映射） |
+| Node | `>=22.19 <23 \|\| >=24 <27`（package.json `engines`） |
+| 登录 | `mcode login`（用户侧前置条件，nightme 不做登录流程） |
+
+`engines` 下限落在 Node 22.19 之后，CI 的 `node-version: '22'` 由 setup-node 解析到最新 22.x，满足该约束。
+
+### 1.4 权限姿态
+
+mcode 没有 spawn-time 的权限 flag（§1.1）。唯一能在不改用户配置的前提下设全权限的途径是协议层的 session config option：
+
+```
+session/set_config_option {sessionId, configId: "permissionMode", value: "bypassPermissions"}
+```
+
+该 option 是 **process 作用域**（server 在 `configOptions[]._meta["minimax-code/scope"]` 里标为 `process`），nightme **不写**用户的 `~/.minimax/`。
+
+---
+
+## 2. mcode 侧实测的协议事实
+
+以下是实现与测试的依据（`mcode` 0.8.3，裸 stdio 与 PTY 两种载体下结论一致）。
+
+### 2.1 `initialize`
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{
+  "protocolVersion":1,
+  "agentCapabilities":{
+    "loadSession":true,
+    "promptCapabilities":{"image":true,"audio":false,"embeddedContext":false},
+    "sessionCapabilities":{"list":{},"fork":{},"resume":{},"close":{}}},
+  "agentInfo":{"name":"minimax-code","title":"MiniMax Code","version":"0.8.3"},
+  "_meta":{"minimax-code/extensions":{"version":1,
+    "methods":["session/activate","mcode/session/activate","mcode/session/steer", "..."],
+    "notifications":["mcode/session/current_session_update","mcode/session/queue_update",
+                     "mcode/session/goal_update","mcode/session/delegation_update"]}}}}
+```
+
+`sessionCapabilities.resume` 存在 → 通用 bridge 的恢复路径走 `session/resume`；`loadSession` 存在 → `session/load` 是回落路径。
+
+客户端未声明 `clientCapabilities.auth.terminal` 时，server 不返回 `authMethods`。
+
+### 2.2 `session/new`
+
+```json
+{"jsonrpc":"2.0","id":2,"result":{
+  "sessionId":"mvs_ce297e970061468296b53ae8494fb621",
+  "modes":{"currentModeId":"default","availableModes":[{"id":"default",...},{"id":"plan",...}]},
+  "models":{"currentModelId":"minimax/MiniMax-M4","availableModels":[...]},
+  "configOptions":[
+    {"type":"select","id":"permissionMode","category":"_permission",
+     "currentValue":"bypassPermissions",
+     "options":[{"value":"default","name":"Ask"},{"value":"auto","name":"Auto"},
+                {"value":"bypassPermissions","name":"Full access"}],
+     "_meta":{"minimax-code/scope":"process"}},
+    {"type":"select","id":"model","category":"model","currentValue":"minimax/MiniMax-M4", "..."},
+    {"type":"select","id":"thinkingEffort","category":"thought_level","currentValue":"high", "..."}]}}
+```
+
+`additionalDirectories` 不支持：带上它会得到 `-32602 Invalid params: Additional directories are not supported by MiniMax Code ACP.`。`cwd` 传空串时 server 会接受（沿用子进程的 cwd），因此 nightme 自己要求 workspace 非空 —— 免得子进程落在 daemon 恰好所在的目录里。
+
+### 2.3 `session/resume`
+
+响应**不含 `sessionId`**（只有 `modes` / `models` / `configOptions`），也不回放历史。通用 bridge 的 `bindSession` 用请求里带的 id 兜底，所以恢复路径拿到的 session id 是对的。
+
+`cwd` 必须与该 session 持久化时的 workspace 一致，否则 server 回 `-32602 Invalid params: Requested cwd does not match the persisted session workspace: …`。
+
+### 2.4 权限请求
+
+`session/request_permission` 的 options 固定为三项：
+
+```json
+[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
+ {"optionId":"allow-always","name":"Always allow","kind":"allow_always"},
+ {"optionId":"deny","name":"Deny","kind":"reject_once"}]
+```
+
+nightme 的应答体 `{"outcome":{"outcome":"selected","optionId":…}}` 与 mcode 匹配。
+
+`permissionMode` 为 `default` 时，workspace 内的 `write` 与安全的 `bash` **不发**权限请求；外网 `curl` 这类风险操作才发。
+
+### 2.5 `session/cancel`
+
+| 形态 | 结果 |
+|---|---|
+| notification（无 `id`） | 当前 prompt 以 `stopReason: "cancelled"` 收尾；同一 session 后续 prompt 正常 |
+| request（有 `id`） | server 回 `-32601 "Method not found": session/cancel`，cancel 不生效 —— turn 继续跑完。turn 还没结束时再发一条 prompt，会被 server 拒掉：`-32602 Invalid params: A prompt is already active for this session.` |
+
+`SIGINT` / `SIGTERM` / `SIGHUP` 在 mcode 上是"整个 ACP 进程停止"，因此**不能**作为 cancel 的兜底。
+
+### 2.6 usage
+
+usage 只出现在 `session/prompt` 的响应里（mcode 不发 `usage_update`）：
+
+```json
+{"stopReason":"end_turn","usage":{"totalTokens":19001,"inputTokens":16077,"outputTokens":20,"cachedReadTokens":2904}}
+```
+
+`cachedReadTokens` 不是 ACP spec 的 `cacheReadInputTokens`，通用层不映射这一项。
+
+### 2.7 stderr 与进程模型
+
+mcode 把 console 重定向到 stderr，协议只走 stdout。实测 pipes 与 PTY（80x24，stdin/stdout/stderr 同一 tty）两种方式下 stderr 均为 0 字节，PTY 流中无非 JSON 行 —— 通用 bridge 的 readPump 对非 JSON 行是跳过的。
+
+一个 mcode ACP 进程只接受一个 client 连接，与 nightme 每 session 一进程的模型一致。
+
+---
+
+## 3. 实现方案
+
+### 3.1 文件结构
+
+```
+internal/bridge/mcode/
+├── mcode.go        # 包注释、DefaultACPArgs、cLog
+├── permission.go   # 全权限注入（session/set_config_option）
+├── starter.go      # Starter（Info / Detect / Init / Command / Start / RunOnce / Review）
+├── starter_test.go
+├── permission_test.go
+└── mcode_real_unix_test.go  # opt-in 真实二进制探针（NIGHTME_REAL_MCODE=1）
+```
+
+### 3.2 `starter.go` — Starter 表面
+
+与其它 ACP 包装层一致：`Info` / `Detect` / `Init` / `Command` / `Start` / `RunOnce` / `Review`。
+
+- `Info()` 报 `agent.ModeACP`、`Command == "mcode"`、`Args == ["acp"]`、**空 env**（bridge 不注入任何环境变量）。
+- `Init(command)` 覆盖可执行文件路径（供 `cfg.Agents` 的路径覆盖使用），`Init("")` 恢复默认命令。
+- `Start` 在 `cfg.Workspace` 为空时直接返回错误，不发起 spawn —— nightme 的 CWD 就是 project，缺了它子进程会落在 daemon 恰好所在的目录里。
+- `RunOnce` 用 `agent.RunSession`，`Review` 用 `agent.ReviewDispatch`：prompt 走协议管道，不经 argv。
+
+### 3.3 `permission.go` — 全权限注入
+
+注入挂在 `acp.WithSessionIDHook` 上，落在 `session/new` / `session/load` / `session/resume` 三条路径之后、第一个 prompt 之前：
+
+```go
+func (s *Starter) acpStarter() *acp.Starter {
+	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
+		acp.WithSessionIDHook(s.applyFullAccess),
+		acp.WithCancelAsNotification(),
+	)
+}
+```
+
+hook 的实现只依赖一个窄接口，所以可以脱离真实 agent 做单元测试：
+
+```go
+type configOptionSetter interface {
+	SetConfigOption(id, value string) (json.RawMessage, error)
+}
+```
+
+**注入失败是软失败**：`SetConfigOption` 报错时记一条 bridge 日志并返回 nil，session 照常启动。此时退回用户自己的 `permissionMode` —— 风险操作变成聊天里的权限卡片；无人值守的一次性 turn 由通用 `RunSession` 的 `Options[0] = allow-once` 自动放行。这与 opencode 的 `applyConfiguredModel` 是同一条策略。
+
+### 3.4 `/stop` — cancel as notification
+
+mcode 把 `session/cancel` 注册为 notification。通用 acp 层的 `Stop()` 默认发 **request**，并把 `-32601` 读作"这个 agent 早于 session/cancel"，回退到 SIGINT —— 而 mcode 的 SIGINT 是整进程停止，`/stop` 会连带杀掉 session。
+
+因此 acp 层加了一个**显式 opt-in**：
+
+```go
+// internal/bridge/acp/starter.go
+func WithCancelAsNotification() StarterOpt {
+	return func(s *Starter) { s.cancelAsNotification = true }
+}
+```
+
+打开后 `Stop()` 走 `rpc.notify("session/cancel", {sessionId})`：帧里没有 `id` 字段，没有应答可等，也够不到 SIGINT 兜底。
+
+opt-in 默认关闭 —— cursor / opencode / copilot 的 `Stop()` 行为**不变**。
+
+---
+
+## 4. 差异清单（与通用 ACP 层的差异）
+
+| 项 | 通用 ACP 层 | mcode |
+|---|---|---|
+| `session/cancel` | request（有 `id`），回 `-32601` 时回退 SIGINT | **notification**（无 `id`）；request 形态完全无效。mcode 走 opt-in 的 notify |
+| SIGINT 语义 | 兜底手段 | **整个 ACP 进程停止**，不能作为 cancel 兜底 |
+| 全权限 | 无（由各 CLI 的 spawn flag 承担） | `session/set_config_option{configId: "permissionMode", value: "bypassPermissions"}`，process 作用域；注入失败软降级 |
+| 恢复 | `session/resume`（优先）/ `session/load`（回落） | 走 `session/resume`，**不回放历史**，响应**无 `sessionId`**（通用层用请求 id 兜底） |
+| usage | `usage_update` 或 prompt 响应；`cacheReadInputTokens` | **只在 prompt 响应里**；字段名不同，`cachedReadTokens` **不被映射** |
+| vendor 扩展 | 走 generic fallback | `initialize._meta["minimax-code/extensions"]` 里广告的 `mcode/session/*` 方法与通知、以及 mcode 自己发的 `available_commands_update` sessionUpdate，都被**安全忽略**（未知的 sessionUpdate kind 走 fallback 的 default 分支，未知的 JSON-RPC method 回一句 -32601）；问卷因未声明 elicitation 而退化成权限通道 |
+| stop 时的挂起权限请求 | 不应答（保持 pending） | 同样**不应答**。实测：挂起的权限请求不答、只发 cancel notification，prompt 一样以 `cancelled` 收尾，同一 session 的下一条 prompt 正常；用户在 `/stop` 之后点旧的权限卡片，迟到的应答也被容忍 |
+| 进程模型 | — | **一进程一连接**（与 nightme 每 session 一进程一致） |
+| Node | — | `>=22.19 <23 \|\| >=24 <27` |
+
+---
+
+## 5. 注册与配置
+
+### 5.1 注册代码
+
+```go
+// cmd/nightme/agents.go
+agent.Builtins.Register(mcode.NewStarter("mcode", "mcode", mcode.DefaultACPArgs))
+```
+
+注册在列表**末尾** —— 注册顺序即 primary-agent 自动探测的优先级链。
+
+### 5.2 `nightme config` 的 Agents 表
+
+```
+#  NAME      BRIDGE    COMMAND       ARGS
+1  claude    json-io   claude
+2  codex     json-io   codex
+3  dsh       json-io   dsh
+4  opencode  acp       opencode      acp
+5  cursor    acp       cursor-agent  --force --trust --sandbox disabled --approve-mcps acp
+6  pi        json-io   pi            --mode rpc --approve --no-themes --offline
+7  copilot   acp       copilot       --allow-all-tools --acp --stdio
+8  omp       json-io   omp           --mode rpc --approval-mode yolo
+9  mcode     acp       mcode         acp
+```
+
+### 5.3 用户配置覆盖
+
+```yaml
+agents:
+  - name: mcode
+    bridge: mcode
+    command: /opt/minimax/bin/mcode   # 绝对路径
+```
+
+`bridge` 由 nightme 从 `name` 自动填好，用户不需要写。
+
+### 5.4 登录
+
+`mcode login`（或 `mcode acp login --region cn|global`）是用户侧前置条件。未登录时 `session/new` 回：
+
+```
+-32000 Authentication required: Run `mcode login` and try again.
+```
+
+bridge 原样转述到聊天，不做登录流程 —— 与 copilot 同一先例。
+
+---
+
+## 6. 边界情况与错误处理
+
+| 场景 | 行为 |
+|---|---|
+| `session/set_config_option` 失败（选项不存在、`-32602` 等） | 记一条 bridge 日志，session 照常启动；退回用户自己的 `permissionMode` |
+| 未登录 | `session/new` 的 `-32000 Authentication required: Run \`mcode login\` and try again.` 由 `Start` 原样转述 |
+| nightme 重启 / session 重生后恢复 | 通用 bridge 优先 `session/resume`；mcode 声明了 `loadSession`，resume 失败可回落 `session/load`；两者都失败返回 `agent.ErrResumeUnhealthy`，不静默新开 session |
+| resume 时 cwd 与持久化 session 的 workspace 不一致 | mcode 回 `-32602 Invalid params: Requested cwd does not match the persisted session workspace: …`，bridge 归为 `ErrResumeUnhealthy` 上抛 |
+| 有活跃 prompt 时再发 prompt | 通用 bridge 的 `ErrTurnBusy` 守卫拦截；mcode 侧的 `-32602 A prompt is already active for this session.` 不应被触发 |
+| `/stop` 时有挂起的权限请求 | 只发 `session/cancel` notification，不应答该权限请求；prompt 以 `cancelled` 收尾，session 可继续 |
+| `/stop` 之后用户点击旧的权限卡片 | 迟到的应答被 mcode 容忍；nightme 不需要清本地 pending permission 队列 |
+| 无活跃 turn 时发 cancel | 无害；`Stop()` 在 `sessionID` 为空时仍是 no-op |
+| 未来 mcode 版本不再认 `session/cancel` | `/stop` 在本地仍显示成功（`/stop` 先本地 `EndPrompt`），但 agent 侧 turn 会继续跑完；这是接受的代价，不加超时探测 |
+| mcode 在 PTY 下往 stderr 写日志 | 通用 readPump 跳过非 JSON 行 |
+
+---
+
+## 7. 测试
+
+| 测试 | 位置 | 说明 |
+|---|---|---|
+| Starter 表面 | `internal/bridge/mcode/starter_test.go` | Info / Detect / Init / Command / Start 需要 workspace |
+| 权限注入 | `internal/bridge/mcode/permission_test.go` | 用 fake setter 覆盖成功与软失败两条路径 |
+| cancel-as-notification | `internal/bridge/acp/cancel_notify_test.go` | 帧无 `id`、立即返回、不触发 `transport.Signal`；默认路径仍是 request |
+| hook 时序 | `internal/bridge/acp/cancel_notify_test.go` | hook 在 `session/new` 之后、任何 `session/prompt` 之前 |
+| 真实二进制 | `internal/bridge/mcode/mcode_real_unix_test.go` | opt-in（`NIGHTME_REAL_MCODE=1`）：liveness probe + 裸 stdio 握手探针 |
+
+真实二进制探针在 mcode 未登录时 skip（提示 `mcode login`），未设 `NIGHTME_REAL_MCODE` 或 `mcode` 不在 PATH 时同样 skip。

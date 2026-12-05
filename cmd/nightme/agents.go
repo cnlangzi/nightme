@@ -35,6 +35,7 @@ import (
 	"github.com/cnlangzi/nightme/internal/bridge/copilot"
 	"github.com/cnlangzi/nightme/internal/bridge/cursor"
 	"github.com/cnlangzi/nightme/internal/bridge/dsh"
+	"github.com/cnlangzi/nightme/internal/bridge/mcode"
 	"github.com/cnlangzi/nightme/internal/bridge/omp"
 	"github.com/cnlangzi/nightme/internal/bridge/opencode"
 	"github.com/cnlangzi/nightme/internal/bridge/pi"
@@ -181,4 +182,37 @@ func init() {
 	// provider / API key / MCP config flow from the user's own
 	// `~/.omp/` settings.
 	agent.Builtins.Register(omp.NewStarter("omp", "omp", nil))
+
+	// mcode — the `mcode acp` Agent Client Protocol bridge.
+	// MiniMax Code CLI (npm package `@minimax-ai/code`) runs an ACP
+	// server over stdio; the bridge spawns it under a PTY and drives
+	// the standard ACP JSON-RPC 2.0 wire, the same surface as
+	// opencode / cursor / copilot.
+	//
+	// Two behaviours are specific to this CLI and live in the
+	// bridge package:
+	//
+	//   - Full access is injected over the protocol: `mcode acp`
+	//     has no permission flag, so the bridge sets the session's
+	//     `permissionMode` config option to `bypassPermissions`
+	//     once the session is open. The setting is scoped to the
+	//     spawned process — the user's own MiniMax Code
+	//     configuration is never written to.
+	//
+	//   - `/stop` sends `session/cancel` as a notification. The CLI
+	//     registers the method as a notification and answers a
+	//     request-shaped cancel with "method not found", which the
+	//     generic bridge's SIGINT fallback would turn into "kill the
+	//     whole ACP process".
+	//
+	// Logging in is a user-side prerequisite (`mcode login`); the
+	// authentication error is relayed verbatim. Per the
+	// agent-no-config-tampering principle, the bridge does not
+	// rewrite `~/.minimax/` and forwards no model / provider /
+	// credentials of its own.
+	//
+	// One-shot invocations (/gtw commit, /gtw pr) run over the same
+	// ACP transport — the prompt travels over the protocol pipe, so
+	// it is not bounded by the platform's argv limit.
+	agent.Builtins.Register(mcode.NewStarter("mcode", "mcode", mcode.DefaultACPArgs))
 }

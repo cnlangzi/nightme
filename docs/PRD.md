@@ -11,7 +11,7 @@
 
 ## 1. 产品定义
 
-**nightme** 是一个运行在用户电脑上的"AI Coding CLI 远程遥控桥"——让用户从手机 / IM 端远程驱动本地 Claude Code / Codex / DSH / OpenCode / Cursor / GitHub Copilot CLI / Pi / OMP，在多项目之间无缝切换。
+**nightme** 是一个运行在用户电脑上的"AI Coding CLI 远程遥控桥"——让用户从手机 / IM 端远程驱动本地 Claude Code / Codex / DSH / OpenCode / Cursor / GitHub Copilot CLI / MiniMax Code CLI / Pi / OMP，在多项目之间无缝切换。
 
 nightme 自己**不调用 LLM、不做任务编排、不做代码审查**。它只是一个 I/O 搬运工：把 IM 消息搬到本地 CLI 的 TTY 输入框，再把 CLI 的屏幕输出搬回 IM。
 
@@ -25,7 +25,7 @@ nightme 自己**不调用 LLM、不做任务编排、不做代码审查**。它�
 
 nightme 为以下用户设计：
 
-- **使用 AI Coding CLI 的开发者**：Claude Code / Codex / DSH / OpenCode / Cursor / GitHub Copilot CLI / Pi / OMP 的活跃用户
+- **使用 AI Coding CLI 的开发者**：Claude Code / Codex / DSH / OpenCode / Cursor / GitHub Copilot CLI / MiniMax Code CLI / Pi / OMP 的活跃用户
 - **手机办公者**：通勤、出差、躺床上时也想继续跟 agent 协作
 - **多项目并行者**：同时维护 2~5 个项目，需要在不同 context 间切换
 - **IM 重度用户**：把飞书 / WhatsApp 当作主要沟通工具
@@ -92,7 +92,7 @@ nightme **不调** Claude Code 的 non-interactive 模式（`--print` / `-p`）�
 - 当前活跃 agent 类型（`/use <agent>` 设）
 - 一个 AgentSession 池
 
-**AgentSession** 是 ChatSession 池里的一项，对应一对 `(agent, cwd)` 组合，是实际跑 CLI 子进程（Claude Code / Codex / DSH / OpenCode / Cursor / GitHub Copilot CLI / Pi / OMP）的会话句柄。
+**AgentSession** 是 ChatSession 池里的一项，对应一对 `(agent, cwd)` 组合，是实际跑 CLI 子进程（Claude Code / Codex / DSH / OpenCode / Cursor / GitHub Copilot CLI / MiniMax Code CLI / Pi / OMP）的会话句柄。
 
 **关键规则**：
 - **1 chat = 1 ChatSession**（永久绑定，跨重启）

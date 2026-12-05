@@ -829,7 +829,7 @@ func (d *driver) SendPermission(resp string) error {
 ```
 internal/bridge/
 ├── pty/              # 兜底（任何 CLI）
-├── acp/              # Codex / OpenCode / Cursor / Copilot
+├── acp/              # Codex / OpenCode / Cursor / Copilot / MiniMax Code
 └── claudecode/       # JSON-IO 专用
     ├── claudecode.go # driver：Start / SendBlocks / SendPermission / Stop
     ├── starter.go    # spawn 配方（NewStarter）

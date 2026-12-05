@@ -10,8 +10,8 @@
 // when the event channel the runtime drains is wedged — and its
 // answer never reaches the model's context.
 //
-// cursor, copilot and opencode share this driver and inherit the
-// probe unchanged.
+// cursor, copilot, opencode and mcode share this driver and inherit
+// the probe unchanged.
 package acp
 
 import (

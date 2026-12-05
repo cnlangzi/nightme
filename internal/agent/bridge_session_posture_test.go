@@ -18,6 +18,10 @@ package agent_test
 //   - opencode / acp — no spawn flag exists; approvals arrive over the
 //     ACP protocol and the shared session drain answers them with the
 //     first option (internal/agent/run_session.go).
+//   - mcode — no spawn flag exists; the bridge grants full access over
+//     the protocol by setting the session's `permissionMode` config
+//     option to `bypassPermissions` once the session is open
+//     (internal/bridge/mcode/permission.go).
 
 import (
 	"testing"

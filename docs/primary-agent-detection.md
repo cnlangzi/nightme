@@ -65,7 +65,7 @@ $ nightme run            # nothing on PATH, TTY attached
 
 ## 2. `cfg.Agents` is a path-override table, not an agent list
 
-Each entry is `{name, command}` where `name` MUST be a built-in (`claude / codex / dsh / opencode / cursor / pi / copilot / omp`) and `command` is an absolute path to that binary. The bridge, mode, args, env, and protocol wiring stay fixed by nightme; the user only gets to point the binary at a non-PATH location.
+Each entry is `{name, command}` where `name` MUST be a built-in (`claude / codex / dsh / opencode / cursor / pi / copilot / omp / mcode`) and `command` is an absolute path to that binary. The bridge, mode, args, env, and protocol wiring stay fixed by nightme; the user only gets to point the binary at a non-PATH location.
 
 `agentregistry.Build` (`internal/agentregistry/agentregistry.go`) applies the overrides built-in-driven rather than config-driven:
 
@@ -92,7 +92,7 @@ Iteration is over the registered built-ins, not over cfg.Agents. Names outside t
 `cmd/nightme/agents.go::init` registers the built-ins in a fixed order. The order is the auto-detection priority chain when more than one resolves; new built-ins append to the end.
 
 ```
-claude / codex / dsh / opencode / cursor / pi / copilot / omp
+claude / codex / dsh / opencode / cursor / pi / copilot / omp / mcode
 ```
 
 `cmd/nightme/agents.go` is the single source of truth for that list. The registry-driven conformance suite derives its expectations from `agent.Builtins` rather than from a copy of the list, so an agent added there is covered the moment it is registered.
@@ -183,7 +183,7 @@ The whitelist keeps pty out. Bare-path auto-register still works for one-off tes
 
 ```
 no AI coding agent available; install one of the built-ins
-(claude / codex / dsh / opencode / cursor / pi / copilot / omp) or set
+(claude / codex / dsh / opencode / cursor / pi / copilot / omp / mcode) or set
 cfg.Agents to override its path, then retry
 ```
 

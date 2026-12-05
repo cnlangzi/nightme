@@ -34,13 +34,12 @@ import (
 	"strings"
 )
 
-// DefaultACPArgs is the argv nightme registers for the mcode
-// builtin: the `acp` subcommand puts the CLI into ACP server mode.
+// DefaultACPArgs is the argv for the mcode builtin. `acp` is a
+// subcommand, not a flag — it runs the CLI as an ACP server.
 var DefaultACPArgs = []string{"acp"}
 
-// bridgeName is the AgentName stamped on every AgentEvent. Stable
-// across the package; consumed by the runtime's translator to
-// attribute events to the mcode bridge.
+// bridgeName labels the bridge's own log lines. The AgentName on
+// the events comes from the starter's name (Info().Name).
 const bridgeName = "mcode"
 
 // mcodeDebug toggles the bridge's detailed debug logging.
@@ -61,9 +60,9 @@ func mcodeDebugEnabled() bool {
 	return false
 }
 
-// cLog emits an info-level message tagged [mcode] (component=
-// "mcode") when debug is enabled. Mirrors the cursor / opencode /
-// codex / pi / claudecode cLog pattern.
+// cLog emits an info-level message tagged [mcode] when debug is
+// enabled. The tag and the component label match the other bridges'
+// cLog so log scrapers see one component naming scheme.
 func cLog(msg string, args ...any) {
 	if !mcodeDebug {
 		return

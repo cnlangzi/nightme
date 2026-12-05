@@ -31,13 +31,14 @@ func (f *fakeSetter) SetConfigOption(id, value string) (json.RawMessage, error) 
 	return json.RawMessage(`{"configOptions":[]}`), nil
 }
 
-// TestApplyFullAccess_SetsPermissionMode pins the injection: the
-// option id is "permissionMode" and the value is
-// "bypassPermissions" — the only way to run a session unattended
-// without a spawn flag.
-func TestInjectPermissionMode_SetsPermissionMode(t *testing.T) {
+// TestInjectPermissionMode_DefaultGrantsFullAccess pins the
+// bridge's own posture: with no mode requested by the caller, the
+// session gets full access — the option id is "permissionMode" and
+// the value is "bypassPermissions". It is the only way to run a
+// session unattended without a spawn flag.
+func TestInjectPermissionMode_DefaultGrantsFullAccess(t *testing.T) {
 	setter := &fakeSetter{}
-	if err := injectPermissionMode(setter); err != nil {
+	if err := injectPermissionMode(setter, ""); err != nil {
 		t.Fatalf("injectPermissionMode() error = %v, want nil", err)
 	}
 	if len(setter.calls) != 1 {
@@ -51,16 +52,35 @@ func TestInjectPermissionMode_SetsPermissionMode(t *testing.T) {
 	}
 }
 
-// TestApplyFullAccess_SoftFailure pins the soft degradation: a
+// TestInjectPermissionMode_RequestedModeWins pins that a caller
+// asking for a specific mode through agent.StartConfig.PermissionMode
+// gets that mode, not the bridge's full-access posture.
+func TestInjectPermissionMode_RequestedModeWins(t *testing.T) {
+	setter := &fakeSetter{}
+	if err := injectPermissionMode(setter, "default"); err != nil {
+		t.Fatalf("injectPermissionMode() error = %v, want nil", err)
+	}
+	if len(setter.calls) != 1 {
+		t.Fatalf("config option writes = %d, want 1", len(setter.calls))
+	}
+	if setter.calls[0].value != "default" {
+		t.Errorf("value = %q, want default", setter.calls[0].value)
+	}
+}
+
+// TestInjectPermissionMode_SoftFailure pins the soft degradation: a
 // rejected option (mcode renamed it, the server refused the value)
 // leaves the session on the user's own permission mode instead of
-// taking the bridge down.
+// taking the bridge down — and never escalates to full access.
 func TestInjectPermissionMode_SoftFailure(t *testing.T) {
 	setter := &fakeSetter{err: errors.New("invalid params: unknown option")}
-	if err := injectPermissionMode(setter); err != nil {
+	if err := injectPermissionMode(setter, ""); err != nil {
 		t.Errorf("injectPermissionMode() error = %v, want nil on a rejected option", err)
 	}
 	if len(setter.calls) != 1 {
 		t.Errorf("config option writes = %d, want 1 (the attempt still happened)", len(setter.calls))
+	}
+	if setter.calls[0].value != "bypassPermissions" {
+		t.Errorf("value = %q, want bypassPermissions", setter.calls[0].value)
 	}
 }

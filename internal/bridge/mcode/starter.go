@@ -117,7 +117,7 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 	if cfg.Workspace == "" {
 		return nil, errors.New("mcode: workspace is required")
 	}
-	a, err := s.acpStarter().Start(ctx, cfg)
+	a, err := s.acpStarter(cfg.PermissionMode).Start(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: spawn: %w", s.Info().Name, err)
 	}
@@ -126,14 +126,15 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 
 // acpStarter builds the generic ACP starter this bridge drives.
 //
-// The session-id hook injects the full-access permission mode once
-// the session is open, and the cancel opt-in makes /stop send
-// session/cancel as a notification — the shape MiniMax Code
-// registers the method under.
-func (s *Starter) acpStarter() *acp.Starter {
+// The session-id hook puts the session into its permission mode once
+// the session is open — the caller's requested mode when there is
+// one, the bridge's full-access posture otherwise — and the cancel
+// opt-in makes /stop send session/cancel as a notification, the shape
+// MiniMax Code registers the method under.
+func (s *Starter) acpStarter(permissionMode string) *acp.Starter {
 	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
 		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
-			return injectPermissionMode(d)
+			return injectPermissionMode(d, permissionMode)
 		}),
 		acp.WithCancelAsNotification(),
 	)

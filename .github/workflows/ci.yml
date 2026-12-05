@@ -898,7 +898,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          # 5 of the 6 agents ship their CLI as npm packages
+          # Most agents ship their CLI as npm packages
           # published by the project itself — `npm install -g
           # <name>` IS the officially-supported install method
           # for those, on every platform. opencode also offers

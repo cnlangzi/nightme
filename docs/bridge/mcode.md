@@ -10,7 +10,7 @@
 
 ### 1.1 传输选型
 
-MiniMax Code CLI 原生支持 ACP：`mcode acp` 在 stdin/stdout 上跑 ACP server，stdout 只放协议消息，日志写 stderr。因此 nightme 侧的协议层**不需要新写** —— 直接复用 `internal/bridge/acp` 的通用 client 端，`internal/bridge/mcode` 只提供 spawn recipe 与两处 agent 特有的行为（§3）。
+MiniMax Code CLI 原生支持 ACP：`mcode acp` 在 stdin/stdout 上跑 ACP server，stdout 只放协议消息，日志写 stderr。因此 nightme 侧的协议层**不需要新写** —— 直接复用 `internal/bridge/acp` 的通用 client 端，`internal/bridge/mcode` 只提供 spawn recipe 与两处 agent 特有的行为（见「实现方案」）。
 
 `mcode acp` 的 argv 只有协议开关，没有权限开关：
 
@@ -63,13 +63,15 @@ npm install -g @minimax-ai/code
 
 ### 1.4 权限姿态
 
-mcode 没有 spawn-time 的权限 flag（§1.1）。唯一能在不改用户配置的前提下设全权限的途径是协议层的 session config option：
+mcode 没有 spawn-time 的权限 flag（见「传输选型」）。唯一能在不改用户配置的前提下设权限模式的途径是协议层的 session config option：
 
 ```
 session/set_config_option {sessionId, configId: "permissionMode", value: "bypassPermissions"}
 ```
 
 该 option 是 **process 作用域**（server 在 `configOptions[]._meta["minimax-code/scope"]` 里标为 `process`），nightme **不写**用户的 `~/.minimax/`。
+
+调用方通过 `agent.StartConfig.PermissionMode` 指定模式时以调用方为准（MiniMax Code 接受与 Claude Code 相同的三个值：`bypassPermissions` / `default` / `auto`）；调用方没指定时 bridge 用自己的姿态 —— 全权限，与其它 bridge 一致（Claude Code 拿 `--permission-mode bypassPermissions`，cursor 拿 `--force --trust`，copilot 拿 `--allow-all-tools`）。
 
 ---
 
@@ -183,7 +185,7 @@ internal/bridge/mcode/
 
 - `Info()` 报 `agent.ModeACP`、`Command == "mcode"`、`Args == ["acp"]`、**空 env**（bridge 不注入任何环境变量）。
 - `Init(command)` 覆盖可执行文件路径（供 `cfg.Agents` 的路径覆盖使用），`Init("")` 恢复默认命令。
-- `Start` 在 `cfg.Workspace` 为空时直接返回错误，不发起 spawn —— nightme 的 CWD 就是 project，缺了它子进程会落在 daemon 恰好所在的目录里。
+- `Start` 在 `cfg.Workspace` 为空时直接返回错误，不发起 spawn —— nightme 的 CWD 就是 project，缺了它子进程会落在 daemon 恰好所在的目录里。`cfg.PermissionMode` 透传给权限注入（见「权限姿态」）。
 - `RunOnce` 用 `agent.RunSession`，`Review` 用 `agent.ReviewDispatch`：prompt 走协议管道，不经 argv。
 
 ### 3.3 `permission.go` — 全权限注入
@@ -191,10 +193,10 @@ internal/bridge/mcode/
 注入挂在 `acp.WithSessionIDHook` 上，落在 `session/new` / `session/load` / `session/resume` 三条路径之后、第一个 prompt 之前：
 
 ```go
-func (s *Starter) acpStarter() *acp.Starter {
+func (s *Starter) acpStarter(permissionMode string) *acp.Starter {
 	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
 		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
-			return injectPermissionMode(d)
+			return injectPermissionMode(d, permissionMode)
 		}),
 		acp.WithCancelAsNotification(),
 	)
@@ -210,6 +212,8 @@ type configOptionSetter interface {
 ```
 
 **注入失败是软失败**：`SetConfigOption` 报错时记一条 bridge 日志并返回 nil，session 照常启动。此时退回用户自己的 `permissionMode` —— 风险操作变成聊天里的权限卡片；无人值守的一次性 turn 由通用 `RunSession` 的 `Options[0] = allow-once` 自动放行。这与 opencode 的 `applyConfiguredModel` 是同一条策略。
+
+注入的值是调用方指定的模式，没有指定就是 `bypassPermissions`（bridge 自己的姿态）。server 拒绝一个它不认识的模式时同样走软失败：session 留在用户自己的模式上，不会因此升级成全权限。
 
 ### 3.4 `/stop` — cancel as notification
 
@@ -236,7 +240,7 @@ opt-in 默认关闭 —— cursor / opencode / copilot 的 `Stop()` 行为**不�
 |---|---|---|
 | `session/cancel` | request（有 `id`），回 `-32601` 时回退 SIGINT | **notification**（无 `id`）；request 形态完全无效。mcode 走 opt-in 的 notify |
 | SIGINT 语义 | 兜底手段 | **整个 ACP 进程停止**，不能作为 cancel 兜底 |
-| 全权限 | 无（由各 CLI 的 spawn flag 承担） | `session/set_config_option{configId: "permissionMode", value: "bypassPermissions"}`，process 作用域；注入失败软降级 |
+| 权限模式 | 无（由各 CLI 的 spawn flag 承担） | `session/set_config_option{configId: "permissionMode", value: …}`，process 作用域；默认全权限（调用方指定则从之），注入失败软降级 |
 | 恢复 | `session/resume`（优先）/ `session/load`（回落） | 走 `session/resume`，**不回放历史**，响应**无 `sessionId`**（通用层用请求 id 兜底） |
 | usage | `usage_update` 或 prompt 响应；`cacheReadInputTokens` | **只在 prompt 响应里**；字段名不同，`cachedReadTokens` **不被映射** |
 | vendor 扩展 | 走 generic fallback | `initialize._meta["minimax-code/extensions"]` 里广告的 `mcode/session/*` 方法与通知、以及 mcode 自己发的 `available_commands_update` sessionUpdate，都被**安全忽略**（未知的 sessionUpdate kind 走 fallback 的 default 分支，未知的 JSON-RPC method 回一句 -32601）；问卷因未声明 elicitation 而退化成权限通道 |
@@ -307,7 +311,7 @@ bridge 原样转述到聊天，不做登录流程 —— 与 copilot 同一先�
 | `/stop` 时有挂起的权限请求 | 只发 `session/cancel` notification，不应答该权限请求；prompt 以 `cancelled` 收尾，session 可继续 |
 | `/stop` 之后用户点击旧的权限卡片 | 迟到的应答被 mcode 容忍；nightme 不需要清本地 pending permission 队列 |
 | 无活跃 turn 时发 cancel | 无害；`Stop()` 在 `sessionID` 为空时仍是 no-op |
-| 未来 mcode 版本不再认 `session/cancel` | `/stop` 在本地仍显示成功（`/stop` 先本地 `EndPrompt`），但 agent 侧 turn 会继续跑完；这是接受的代价，不加超时探测 |
+| mcode 不再认 `session/cancel` 时 | `/stop` 在本地仍显示成功（`/stop` 先本地 `EndPrompt`），但 agent 侧 turn 会继续跑完；这是接受的代价，不加超时探测 |
 | mcode 在 PTY 下往 stderr 写日志 | 通用 readPump 跳过非 JSON 行 |
 
 ---

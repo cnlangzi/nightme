@@ -2,7 +2,7 @@
 
 > **Status**: ✅ Active (with model/usage fix landed)
 > **Scope**: `internal/bridge/acp/` — Agent Client Protocol通用 client端实现
-> **适用**: 任何原生支持 ACP JSON-RPC 2.0 over stdio/PTY 的 CLI（opencode、cursor、copilot、mcode、未来 ACP server）
+> **适用**: 任何原生支持 ACP JSON-RPC 2.0 over stdio/PTY 的 CLI（opencode、cursor、copilot、mcode）
 
 ---
 
@@ -46,7 +46,7 @@ internal/bridge/
 └── mcode/         # 走 acp/ 的 CLI 包装层（spawn recipe）
 ```
 
-claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bridge；opencode / cursor / copilot / mcode / 未来 ACP server 走 acp bridge 并在其包内提供 spawn recipe。
+claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bridge；opencode / cursor / copilot / mcode 走 acp bridge 并在其包内提供 spawn recipe。
 
 ### 1.4 Handshake timeout
 

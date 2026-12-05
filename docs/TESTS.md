@@ -330,7 +330,7 @@ $ grep -n "for agent in claude codex opencode pi copilot cursor omp mcode" .gith
 
 新增 builtin 同步必做:**找到 package name 的官方锚点**(agent 自己的 setup docs / `docs/WINDOWS.md` §3.1 / bridge 的 Detect 错误信息),写到注释里。下次有人怀疑包名错了能立刻 trace 回来源。
 
-**某个 leg 装不上时的写法**:`mcode` 在 `windows-11-arm` 上装不了(原生依赖 `better-sqlite3` / `@ubjs/node` 的 arm64 Windows 可用性未验证)。所以它的安装步骤和依赖二进制的三道 gate(PATH / `--help` / bridge spawn)在该 leg 上跳过,`nightme config` 列出内建 agent 那道 gate 则照常包含它 —— 那一道读的是注册表,不读二进制。在循环里跳过比在 leg 上整体跳过更安全:漏掉一个 agent 名会静默 fail,漏掉一个 skip 条件只会让某个 agent 少跑一道 gate。
+**某个 leg 装不上时的写法**:agent 的安装步骤和依赖二进制的三道 gate(PATH / `--help` / bridge spawn)可以在单个 leg 上跳过,`nightme config` 列出内建 agent 那道 gate 则照常包含它 —— 那一道读的是注册表,不读二进制。在循环里按 agent 跳过比在 leg 上整体跳过更安全:漏掉一个 agent 名会静默 fail,漏掉一个 skip 条件只会让某个 agent 少跑一道 gate。`mcode` 是这个写法的例子:它的原生依赖(`better-sqlite3` / `@ubjs/node`)的 arm64 Windows 可用性未验证,所以 `windows-11-arm` 上跳过安装与那三道 gate。
 
 ---
 

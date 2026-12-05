@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -204,6 +205,33 @@ func TestStop_CancelAsNotification_OmitsID(t *testing.T) {
 	// never falls back to signalling the process.
 	if got := sig.record(); len(got) != 0 {
 		t.Errorf("Stop sent %d signals; want 0 (signals=%v)", len(got), got)
+	}
+}
+
+// TestStop_CancelAsNotification_WriteFailureIsWrapped pins that a
+// failed cancel-notification write carries the same "acp: stop:"
+// context as the request path, so the chat layer's "stop failed"
+// reply says which bridge failed.
+func TestStop_CancelAsNotification_WriteFailureIsWrapped(t *testing.T) {
+	log := &wireLog{}
+	a, _, peer := newStubDriver(t, log)
+	a.cancelAsNotification = true
+
+	if err := a.handshake(context.Background(), "/tmp/ws"); err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+
+	// The peer is gone — the write cannot land.
+	if err := peer.Close(); err != nil {
+		t.Fatalf("close peer: %v", err)
+	}
+
+	err := a.Stop(context.Background())
+	if err == nil {
+		t.Fatal("Stop() error = nil, want the failed write")
+	}
+	if !strings.Contains(err.Error(), "acp: stop:") {
+		t.Errorf("Stop() error = %v, want it to carry the acp: stop: context", err)
 	}
 }
 

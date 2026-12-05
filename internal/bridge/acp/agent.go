@@ -1240,9 +1240,12 @@ func (d *driver) Stop(ctx context.Context) error {
 	// ACP process on agents that treat the signal as a shutdown.
 	// No reply to wait for, and no SIGINT fallback to reach.
 	if d.cancelAsNotification {
-		return d.rpc.notify("session/cancel", sessionCancelParams{
+		if err := d.rpc.notify("session/cancel", sessionCancelParams{
 			SessionID: d.sessionID,
-		})
+		}); err != nil {
+			return fmt.Errorf("acp: stop: %w", err)
+		}
+		return nil
 	}
 
 	stopCtx, cancel := context.WithTimeout(ctx, stopRPCTimeout)

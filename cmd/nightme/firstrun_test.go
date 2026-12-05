@@ -19,7 +19,7 @@ import (
 // Builtins via SetBuiltinCommand, and the test only verifies the
 // "no prompt" + "Primary is non-empty" contract.
 //
-// CI runners have none of the seven built-ins on PATH, so the
+// CI runners have none of the built-ins on PATH, so the
 // test installs its own fake "claude" binary in a temp binDir
 // and sets PATH to it exclusively. Earlier versions of this test
 // prepended binDir to the inherited PATH, which silently picked

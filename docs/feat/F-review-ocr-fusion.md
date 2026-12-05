@@ -2,7 +2,7 @@
 
 > **Status**: 已落地
 > **Scope**: `internal/agent/review.go`(dispatcher)、`internal/agent/review_with_ocr.go`(ocr 路径)、`internal/agent/review_timeout.go`(per-group 静默阈值)
-> **基于**: `internal/command/review/cmd.go`、`internal/agent/review.go`、`internal/bridge/{claudecode,codex,copilot,cursor,dsh,omp,opencode,pi}/starter.go`、`docs/REVIEW.md`、`configs/nightme.example.yaml` + `internal/config`(nightme 无 LLM 层) 与 alibaba/open-code-review 的 **Delegation Mode**(`open-code-review/cmd/opencodereview/delegate_cmd.go` + `skills/open-code-review-delegate/SKILL.md`)。
+> **基于**: `internal/command/review/cmd.go`、`internal/agent/review.go`、`internal/bridge/{claudecode,codex,copilot,cursor,dsh,mcode,omp,opencode,pi}/starter.go`、`docs/REVIEW.md`、`configs/nightme.example.yaml` + `internal/config`(nightme 无 LLM 层) 与 alibaba/open-code-review 的 **Delegation Mode**(`open-code-review/cmd/opencodereview/delegate_cmd.go` + `skills/open-code-review-delegate/SKILL.md`)。
 
 ---
 
@@ -86,7 +86,7 @@ Starter.Review(ctx, cfg, opts)
 
 | Agent | Review 入口 | 归属 |
 |---|---|---|
-| claude / codex / dsh / pi / opencode / cursor / copilot / omp | `agent.ReviewDispatch` | ocr 在 → ocr 路径;不在 → builtin 路径 |
+| claude / codex / dsh / pi / opencode / cursor / copilot / omp / mcode | `agent.ReviewDispatch` | ocr 在 → ocr 路径;不在 → builtin 路径 |
 | acp(通用 ACP 桥) | `agent.ReviewDispatch` | 同上 |
 | pty | `ErrReviewNotSupported` | 不支持 |
 

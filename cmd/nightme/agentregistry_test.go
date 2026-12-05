@@ -27,8 +27,8 @@ type commandHolder interface {
 // mutates the Builtins singletons in place.
 //
 // Skips starters that don't implement Command/Init
-// (test fakes and any non-bridge starters); for the seven
-// built-ins this is always a no-op skip.
+// (test fakes and any non-bridge starters); for the built-in
+// agents this is always a no-op skip.
 func snapshotBuiltinCommands(t *testing.T) {
 	t.Helper()
 	saved := map[string]string{}
@@ -69,7 +69,7 @@ func fakeBinary(t *testing.T, dir, name string) string {
 // so an entry whose name is not a built-in is never even
 // inspected — no warn, no PTY fallback, no alias.
 //
-// Lives in cmd/nightme because that's where the seven built-ins
+// Lives in cmd/nightme because that's where the built-ins
 // register themselves via init() — agentregistry tests cannot
 // run standalone and still see Builtins populated.
 func TestBuild_BuiltinDrivenIgnoresUnknownNames(t *testing.T) {

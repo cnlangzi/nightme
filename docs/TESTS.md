@@ -15,7 +15,7 @@
 
 Go 测试套件对 spawn-touching 路径大量使用 `//go:build !windows` 跳过(`internal/` + `cmd/` 合计 83 处),Windows 分支在 CI 里覆盖率本就稀疏;CI 里也没有跨平台交叉编译 job —— 交叉编译只能 surfacing `//go:build` 不匹配,而这类不匹配 `go vet` 在对应原生 runner 上本来就能抓到。startup job 把"每个平台都能把 agent 跑起来"变成 PR 级的硬 gate:装完 agent 逐个验 PATH / `--help` / 内建表,再逐个验 bridge 真能把 agent 拉起来并拿到响应。
 
-被测的 agent 是 8 个内建 agent 里除 dsh 外的 7 个 —— dsh 不在名单里,原因见 §4。
+被测的 agent 是除 dsh 外的全部内建 agent —— dsh 不在名单里,原因见 §4。
 
 ---
 
@@ -68,7 +68,7 @@ nightme 的验证覆盖分四层,从下到上:
 ### Gate 1: binary on PATH
 
 ```bash
-for agent in claude codex opencode pi copilot cursor omp; do
+for agent in claude codex opencode pi copilot cursor omp mcode; do
   case "$agent" in
     cursor) bin=cursor-agent ;;
     *)      bin="$agent" ;;
@@ -98,7 +98,7 @@ output=$("$bin" --help 2>&1) || true
 
 ```bash
 out=$(printf '2\nq\nq\n' | ./bin/nightme config 2>&1)
-for agent in claude codex opencode pi copilot cursor omp; do
+for agent in claude codex opencode pi copilot cursor omp mcode; do
   echo "$out" | grep -qE "(^|[[:space:]])${agent}([[:space:]]|$)" || fail
 done
 ```
@@ -150,6 +150,7 @@ kill "$pid" 2>/dev/null || true
 | `opencode` (ACP over PTY) | `opencode acp` 收到非 JSON-RPC 行 → 协议错误 → stderr >> banner |
 | `cursor` (ACP over PTY) | `cursor-agent acp` 收到非 JSON-RPC 行 → 协议错误 → stderr >> banner |
 | `copilot` (ACP over PTY) | `session/new` 报 `json-rpc error -32000: Authentication required` → bridge 转述 |
+| `mcode` (ACP over PTY) | 未登录时 `session/new` 报 `-32000 Authentication required: Run \`mcode login\` and try again.` → bridge 转述 |
 
 每种都"自然产生"超出 banner 的输出,不需要 mock 任何东西。
 
@@ -161,7 +162,7 @@ kill "$pid" 2>/dev/null || true
 
 ## 4. 安装策略
 
-被测的 7 个 agent 分两类装:
+被测的 agent 分两类装:
 
 | Agent | 安装方式 | 来源 / 验证锚 |
 |---|---|---|
@@ -172,6 +173,7 @@ kill "$pid" 2>/dev/null || true
 | `copilot` | `npm install -g @github/copilot` | [`docs/bridge/copilot.md`](./bridge/copilot.md) §安装 |
 | `cursor` | 官方 installer(unix `curl … \| bash`,Windows `irm '…?win32=true' \| iex`) | [`docs/bridge/cursor.md`](./bridge/cursor.md) §安装 —— npm 上没有 `@cursor/cli` |
 | `omp` | 官方 installer(unix `curl … \| sh`,Windows `irm https://omp.sh/install.ps1`) | [`docs/bridge/omp.md`](./bridge/omp.md) —— omp 不发布到 npm |
+| `mcode` | `npm install -g @minimax-ai/code` | [`docs/bridge/mcode.md`](./bridge/mcode.md) 的「安装与版本约束」—— Node `>=22.19 <23 \|\| >=24 <27` |
 
 **为什么 npm 优先**:npm registry 通过 lockfile-style 解析是 deterministic 的,跨 platform / 跨 runner 一致;`setup-node` 把 npm bin dir 自动加到 PATH,无需手维护 PATHEXT。`curl … | bash` 在 CI 里 cert pinning / geo 路由 / release channel pin 都会抖。
 
@@ -232,13 +234,13 @@ go build -o /tmp/nightme ./cmd/nightme
 export PATH="/tmp:$(npm config get prefix)/bin:$PATH"
 
 # Gate 1: PATH
-for agent in claude codex opencode pi copilot cursor omp; do
+for agent in claude codex opencode pi copilot cursor omp mcode; do
   case "$agent" in cursor) bin=cursor-agent ;; *) bin="$agent" ;; esac
   command -v "$bin" >/dev/null || { echo "FAIL: $agent missing"; exit 1; }
 done
 
 # Gate 2: --help
-for agent in claude codex opencode pi copilot cursor omp; do
+for agent in claude codex opencode pi copilot cursor omp mcode; do
   case "$agent" in cursor) bin=cursor-agent ;; *) bin="$agent" ;; esac
   out=$("$bin" --help 2>&1) || true
   [ -n "$out" ] || { echo "FAIL: $agent --help"; exit 1; }
@@ -246,14 +248,14 @@ done
 
 # Gate 3: nightme config 的 Agents 表
 out=$(printf '2\nq\nq\n' | /tmp/nightme config 2>&1)
-for agent in claude codex opencode pi copilot cursor omp; do
+for agent in claude codex opencode pi copilot cursor omp mcode; do
   echo "$out" | grep -qE "(^|[[:space:]])${agent}([[:space:]]|$)" \
     || { echo "FAIL: $agent not listed"; exit 1; }
 done
 
 # Gate 4: bridge spawn + response
 workspace=$(mktemp -d)
-for agent in claude codex opencode pi copilot cursor omp; do
+for agent in claude codex opencode pi copilot cursor omp mcode; do
   out_file=$(mktemp)
   printf 'PONG\n' | /tmp/nightme test --agent "$agent" --workspace "$workspace" \
     >"$out_file" 2>&1 &
@@ -269,7 +271,7 @@ for agent in claude codex opencode pi copilot cursor omp; do
   [ "$ok" -eq 1 ] || { echo "FAIL: $agent no response"; cat "$out_file"; exit 1; }
 done
 
-echo "OK: all 7 agents across 5 gates"
+echo "OK: all agents across 5 gates"
 ```
 
 ### 6.2 为什么 CI 不能只信 dev 笔记本测试
@@ -312,8 +314,8 @@ CI 跟 dev 环境不一致时,**几乎总是 CI 才对**(dev 环境有噪声掩�
          # the install steps below.
 
 @@ startup job: each subsequent gate (PATH / --help / config list / spawn) @@
--          for agent in claude codex opencode pi copilot cursor omp; do
-+          for agent in claude codex opencode pi copilot cursor omp gemini; do
+-          for agent in claude codex opencode pi copilot cursor omp mcode; do
++          for agent in claude codex opencode pi copilot cursor omp mcode gemini; do
              path=$(command -v "$agent" 2>/dev/null || true)
              ...
 ```
@@ -321,12 +323,14 @@ CI 跟 dev 环境不一致时,**几乎总是 CI 才对**(dev 环境有噪声掩�
 **4 处 for-loop 都要加新名字**(每层 gate 一个):`PATH` check / `--help` check / `nightme config` Agents 表 grep / `nightme test --agent X` spawn —— 漏任何一处都会让新 builtin 在那一层静默 fail。grep anchor:
 
 ```
-$ grep -n "for agent in claude codex opencode pi copilot cursor omp" .github/workflows/ci.yml
+$ grep -n "for agent in claude codex opencode pi copilot cursor omp mcode" .github/workflows/ci.yml
 ```
 
 会列出所有 4 个,逐一对照即可。
 
 新增 builtin 同步必做:**找到 package name 的官方锚点**(agent 自己的 setup docs / `docs/WINDOWS.md` §3.1 / bridge 的 Detect 错误信息),写到注释里。下次有人怀疑包名错了能立刻 trace 回来源。
+
+**某个 leg 装不上时的写法**:agent 的安装步骤和依赖二进制的三道 gate(PATH / `--help` / bridge spawn)可以在单个 leg 上跳过,`nightme config` 列出内建 agent 那道 gate 则照常包含它 —— 那一道读的是注册表,不读二进制。在循环里按 agent 跳过比在 leg 上整体跳过更安全:漏掉一个 agent 名会静默 fail,漏掉一个 skip 条件只会让某个 agent 少跑一道 gate。`mcode` 是这个写法的例子:它的原生依赖(`better-sqlite3` / `@ubjs/node`)的 arm64 Windows 可用性未验证,所以 `windows-11-arm` 上跳过安装与那三道 gate。
 
 ---
 

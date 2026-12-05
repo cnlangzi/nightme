@@ -175,7 +175,7 @@ err := cmd.Start() // ❌ The parameter is incorrect.
 
 ### 3.1 Windows 安装生态
 
-nightme 内建的 8 个 CLI，在 Windows 上有以下分发形式（按 PATHEXT 顺序 `.COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC`）：
+nightme 内建的 CLI，在 Windows 上有以下分发形式（按 PATHEXT 顺序 `.COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC`）：
 
 | CLI | 常见形式 | LookPath 解析结果 |
 |-----|----------|-------------------|
@@ -187,6 +187,7 @@ nightme 内建的 8 个 CLI，在 Windows 上有以下分发形式（按 PATHEXT
 | `pi` | pi-node 的 `pi.cmd` + `pi`（无扩展的 PE 二进制） | `pi.cmd`（先命中） |
 | `copilot` | npm `@github/copilot` 落的 `copilot.cmd` | `copilot.cmd`（先命中） |
 | `omp` | 官方 PowerShell 安装器落的 `omp.exe`（binary 模式，无 shim） | `omp.exe` |
+| `mcode` | npm `@minimax-ai/code` 落的 `mcode.cmd` | `mcode.cmd`（先命中） |
 
 **关键事实**：几乎所有分发都是「先放个 `.cmd` shim 在 PATH 顶层，shim 内部再去调 `.exe`」。所以 **LookPath 100% 返回 `.cmd` 路径**。
 
@@ -208,7 +209,7 @@ nightme 内建的 8 个 CLI，在 Windows 上有以下分发形式（按 PATHEXT
 // internal/bridge/claudecode/claudecode.go / codex/session.go / pi/agent.go / omp/agent.go
 child := proc.NewWith(ctx, proc.Options{HideWindow: true, Grace: proc.AgentGrace}, command, args...)
 
-// opencode / cursor / copilot —— 走通用 ACP bridge，载体是 PTY
+// opencode / cursor / copilot / mcode —— 走通用 ACP bridge，载体是 PTY
 // internal/bridge/acp/agent.go
 transport, err := pty.NewTransport(ctx, cfg.Workspace, command, args, env, cols, rows)
 
@@ -295,6 +296,7 @@ import (
     "github.com/cnlangzi/nightme/internal/bridge/copilot"
     "github.com/cnlangzi/nightme/internal/bridge/cursor"
     "github.com/cnlangzi/nightme/internal/bridge/dsh"
+    "github.com/cnlangzi/nightme/internal/bridge/mcode"
     "github.com/cnlangzi/nightme/internal/bridge/omp"
     "github.com/cnlangzi/nightme/internal/bridge/opencode"
     "github.com/cnlangzi/nightme/internal/bridge/pi"
@@ -321,6 +323,7 @@ func main() {
         {"cursor",   cursor.NewStarter("cursor", "cursor-agent", cursor.DefaultACPArgs)},
         {"copilot",  copilot.NewStarter("copilot", "copilot", copilot.DefaultACPArgs)},
         {"dsh",      dsh.NewStarter("dsh")},
+        {"mcode",    mcode.NewStarter("mcode", "mcode", mcode.DefaultACPArgs)},
     }
     for _, a := range agents {
         ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

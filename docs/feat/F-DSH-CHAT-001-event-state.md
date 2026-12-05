@@ -253,7 +253,7 @@ View 的 fixture 不落盘 —— View 的字段结构由 `protocol.go` 的 `Too
 
 ## 8. 跨桥:wireState 留在 dsh 包内
 
-只有 dsh 有"raw event + projection + view"三路数据源的结构;claudecode / codex / pi / copilot / omp 都是单事件流。所以 wireState 没有抽到公共包 —— 全仓的 `wireState` / `applyProjection` 只在 `internal/bridge/dsh/` 下。
+只有 dsh 有"raw event + projection + view"三路数据源的结构;claudecode / codex / pi / copilot / omp / mcode 都是单事件流。所以 wireState 没有抽到公共包 —— 全仓的 `wireState` / `applyProjection` 只在 `internal/bridge/dsh/` 下。
 
 ---
 

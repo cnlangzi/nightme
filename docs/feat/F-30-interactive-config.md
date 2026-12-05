@@ -58,6 +58,7 @@ Main menu:
 ✓  6  pi        json-io  pi                     --mode rpc
 ✓  7  copilot   acp      copilot                --allow-all-tools --acp --stdio
 ✓  8  omp       json-io  omp                     --mode rpc --approval-mode yolo
+✓  9  mcode     acp      mcode                   acp
 
 Current primary: claude
 Enter number to manage, q to cancel:
@@ -142,7 +143,7 @@ Consequences:
 
 - The display order is the **registration order** in
   `cmd/nightme/agents.go` (`claude / codex / dsh / opencode /
-  cursor / pi / copilot / omp`), which is also the primary-agent
+  cursor / pi / copilot / omp / mcode`), which is also the primary-agent
   auto-detection priority chain — see
   [`../primary-agent-detection.md`](../primary-agent-detection.md).
 - `cfg.Agents` entries whose `name` is not a built-in are ignored:

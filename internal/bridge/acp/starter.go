@@ -38,6 +38,10 @@ type Starter struct {
 	cols           int
 	rows           int
 	onSessionID    OnSessionID
+	// cancelAsNotification makes Stop() send session/cancel as a
+	// JSON-RPC notification instead of a request. See
+	// WithCancelAsNotification.
+	cancelAsNotification bool
 }
 
 // StarterOpt customizes a Starter at construction time. Use
@@ -49,6 +53,23 @@ type StarterOpt func(*Starter)
 // emitted. Returns the modified Starter for chaining.
 func WithSessionIDHook(fn OnSessionID) StarterOpt {
 	return func(s *Starter) { s.onSessionID = fn }
+}
+
+// WithCancelAsNotification makes the driver's Stop() send
+// session/cancel as a JSON-RPC notification — a frame with a method
+// and params but no id, which the receiver answers with nothing.
+//
+// The ACP spec defines session/cancel as a notification, but a
+// client that sends it as a request gets no useful answer from an
+// agent that registered it that way: the agent answers -32601 and
+// the turn runs to completion. The default Stop() path reads that
+// -32601 as "this agent predates session/cancel" and falls back to
+// SIGINT — which on an agent that treats SIGINT as "stop the whole
+// process" kills the session instead of the turn. A bridge whose
+// agent registers session/cancel as a notification opts in here so
+// the cancel reaches the turn without the SIGINT fallback.
+func WithCancelAsNotification() StarterOpt {
+	return func(s *Starter) { s.cancelAsNotification = true }
 }
 
 // NewStarter constructs the acp spawn recipe. Entry point used at

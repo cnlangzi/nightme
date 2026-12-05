@@ -100,6 +100,10 @@ type driver struct {
 	// timing gap doesn't bite, and by opencode to apply the model
 	// the user configured. See bridge/acp/starter.go::WithSessionIDHook.
 	onSessionID OnSessionID
+	// cancelAsNotification makes Stop() send session/cancel as a
+	// JSON-RPC notification instead of a request. See
+	// bridge/acp/starter.go::WithCancelAsNotification.
+	cancelAsNotification bool
 	// resumeSessionID is the caller's cfg.SessionID. Non-empty means
 	// handshake must reopen that session (session/resume when the
 	// agent advertises it, otherwise session/load) instead of
@@ -484,17 +488,18 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 
 	parentCtx, cancel := context.WithCancel(ctx)
 	live := &driver{
-		transport:       transport,
-		rpc:             newRPCClient(transport),
-		ctx:             parentCtx,
-		cancel:          cancel,
-		agentName:       s.name,
-		workspace:       cfg.Workspace,
-		resumeSessionID: cfg.SessionID,
-		onSessionID:     s.onSessionID,
-		events:          make(chan agent.AgentEvent, eventBufferSize),
-		textBuf:         &strings.Builder{},
-		thoughtBuf:      &strings.Builder{},
+		transport:            transport,
+		rpc:                  newRPCClient(transport),
+		ctx:                  parentCtx,
+		cancel:               cancel,
+		agentName:            s.name,
+		workspace:            cfg.Workspace,
+		resumeSessionID:      cfg.SessionID,
+		onSessionID:          s.onSessionID,
+		cancelAsNotification: s.cancelAsNotification,
+		events:               make(chan agent.AgentEvent, eventBufferSize),
+		textBuf:              &strings.Builder{},
+		thoughtBuf:           &strings.Builder{},
 	}
 	// readPump is the per-session long-lived read loop. Wrap in
 	// agent.SafeGo (outer, daemon-level safety net) +
@@ -1202,6 +1207,8 @@ func (d *driver) New(ctx context.Context) error {
 //   - sessionID empty (handshake failed) → noop (matches
 //     stop.go's "nothing
 //     to stop" branch)
+//   - cancel-as-notification opted in    → session/cancel
+//     notification, no reply awaited
 //   - sessionID set                      → session/cancel
 //   - session/cancel fails -32601        → SIGINT (legacy
 //     (method not found)                  fallback for old
@@ -1223,6 +1230,21 @@ func (d *driver) Stop(ctx context.Context) error {
 		// No session — there's nothing to cancel. Mirror
 		// stop.go's noop semantics so a second /stop in quick
 		// succession doesn't surface a spurious failure.
+		return nil
+	}
+
+	// The agent registers session/cancel as a notification, so the
+	// frame carries no id and nothing answers it. Sending a request
+	// instead would draw a -32601 that the branch below reads as
+	// "old agent" and answers with SIGINT — which stops the whole
+	// ACP process on agents that treat the signal as a shutdown.
+	// No reply to wait for, and no SIGINT fallback to reach.
+	if d.cancelAsNotification {
+		if err := d.rpc.notify("session/cancel", sessionCancelParams{
+			SessionID: d.sessionID,
+		}); err != nil {
+			return fmt.Errorf("acp: stop: %w", err)
+		}
 		return nil
 	}
 
@@ -1343,8 +1365,8 @@ const probeMethod = "__nightme_probe__"
 // answer also reads the events, so a fully blocked event channel can
 // still delay it.
 //
-// cursor, copilot and opencode share this driver and inherit the
-// probe unchanged.
+// cursor, copilot, opencode and mcode share this driver and inherit
+// the probe unchanged.
 func (d *driver) Ping(ctx context.Context) error {
 	if d.rpc == nil {
 		return errors.New("acp: no rpc client")
@@ -1556,6 +1578,13 @@ func (d *driver) bindSession(fallbackID string, result json.RawMessage) error {
 		if err := d.onSessionID(d, d.sessionID); err != nil {
 			return err
 		}
+	}
+	// A hook can block on a protocol round trip, so the session's
+	// context may have been canceled while it ran. A canceled
+	// session must not report itself ready — the caller would get an
+	// agent whose transport is already being torn down.
+	if err := d.ctx.Err(); err != nil {
+		return err
 	}
 	// Synthesize an EventAgentReady. Idempotent via connectedSent.
 	d.emitConnected()

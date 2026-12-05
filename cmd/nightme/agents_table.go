@@ -1,7 +1,7 @@
 // Package main — shared agent-table renderer for `nightme config`.
 //
-// renderAgentsTable prints a tab-aligned table of the seven
-// built-in agents. The leading "✓" shows whether Detect passes
+// renderAgentsTable prints a tab-aligned table of the built-in
+// agents. The leading "✓" shows whether Detect passes
 // (PATH lookup or cfg.Agents override resolved); the trailing
 // row count lets the configAgentsMenu prompt accept the
 // displayed index 1:1. The current primary is named in the

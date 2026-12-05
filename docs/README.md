@@ -234,7 +234,7 @@ docs/
 │   ├── acp.md                   ← Agent Client Protocol 通用桥
 │   ├── claude.md                ← Claude Code（stream-json）
 │   ├── cli-transport.md         ← 共享 CLI transport（PTY byte pipe + agent 模式）
-│   ├── codex.md  copilot.md  cursor.md
+│   ├── codex.md  copilot.md  cursor.md  mcode.md
 │   ├── dsh.md  dsh-api.md       ← dsh 共享 host + HTTP/WS 协议
 │   └── omp.md  pi.md
 ├── channel/                     ← 渠道 playbook

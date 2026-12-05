@@ -543,6 +543,7 @@ func init() {
 6  pi        json-io   pi            --mode rpc --approve --no-themes --offline
 7  copilot   acp       copilot       --allow-all-tools --acp --stdio
 8  omp       json-io   omp
+9  mcode     acp       mcode         acp
 ```
 
 copilot 那一行的 ARGS 在 binary 支持 `--disable-client-telemetry` 时会多出这个

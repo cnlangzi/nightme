@@ -21,7 +21,7 @@
 nightme ──stdio JSON-RPC 2.0──> codex app-server --listen stdio:// [-c model=…] [-c model_reasoning_effort=…]
 ```
 
-每行一条 JSON-RPC 消息(`\n` 分隔),最大帧 10 MiB。三种帧:
+每行一条 JSON-RPC 消息(`\n` 分隔),最大帧 32 MiB。三种帧:
 
 | 帧 | 形状 |
 |---|---|
@@ -163,7 +163,7 @@ JSON-RPC 2.0 握手是三步,**任何一步错位都会让 codex app-server 拒�
 
 ### 3.2 读取路径(readPump)
 
-`bufio.Scanner` 逐行读取,buffer 上限 10 MiB。每一行:
+`bufio.Scanner` 逐行读取,buffer 上限 32 MiB。每一行:
 
 - 有 `id` + `result`/`error` → 查 `pending` map 派发
 - 有 `method` + 无 `id` → 走 `translator.handleNotification`
@@ -427,7 +427,7 @@ internal/bridge/codex/
   ├── protocol.go          wire 类型 + initialize/thread/turn/permission
   │                        + appServerTokenUsageNotification(tokenUsage/updated)
   ├── rpc.go               JSON-RPC 2.0 client(writeMu/pendingMu/failPending/readPump)
-  │                        + ErrSessionClosed + 10 MiB frame cap
+  │                        + ErrSessionClosed + 32 MiB frame cap
   ├── session.go           spawn + I/O + lifecycle(独占 close(events)) + ringBuffer
   │                        + detectBranch + handshakeTimeout + closeDrainTimeout
   │                        + eventBufferSize=40960 + permissionTimeout=5min

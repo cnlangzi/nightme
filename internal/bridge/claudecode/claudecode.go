@@ -91,6 +91,13 @@ const resumeFallbackTimeout = 5 * time.Second
 // introduces a `default:` drop is caught in `go test`.
 const eventsBufferSize = 40960
 
+// maxStderrLineBytes caps a single line the bridge reads from the
+// CLI's stderr. stderr carries diagnostics, not payloads, so the cap
+// stays far below the stdout one — but it must still be a real
+// ceiling rather than a swallowed error: a drain that stops reading
+// wedges the CLI on a full stderr pipe.
+const maxStderrLineBytes = 1 * 1024 * 1024
+
 // pendingAsk is the in-flight AskUserQuestion state. We keep it here
 // (rather than only on the EventAgentPermission) so Session.SendPermission
 // can serialize the user's answer back to stdin even if the channel
@@ -389,9 +396,14 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		defer agent.PanicEventHandler(
 			"claudecode:stream-pump", panicDeliver,
 			"", live.agentName, live.workspace, live.branch)
-		pumpStream(stdout, live.events, handler, armPendingAskFn, &live.turnActive,
+		if err := pumpStream(stdout, live.events, handler, armPendingAskFn, &live.turnActive,
 			live.agentName, live.workspace, live.branch, logger,
-			withControlResponder(live.resolveControlResponse))
+			withControlResponder(live.resolveControlResponse)); err != nil {
+			// Close() waits on exitDone, which lifecycle closes only
+			// after pumpWG drains — a synchronous Close here would
+			// deadlock against this goroutine's own pumpWG slot.
+			go func() { _ = live.Close() }()
+		}
 	})
 
 	// stderr drainer — Claude Code logs to stderr; we both log
@@ -407,8 +419,11 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		defer agent.PanicEventHandler(
 			"claudecode:stderr-drain", panicDeliver,
 			"", live.agentName, live.workspace, live.branch)
-		_ = drainStderr(stderr, logger, live.stderrLines, live.stderrTail,
-			isFatalStderr, live.reportFatalStderr)
+		if err := drainStderr(stderr, logger, live.stderrLines, live.stderrTail,
+			isFatalStderr, live.reportFatalStderr); err != nil {
+			// Same deadlock constraint as the stream pump above.
+			go func() { _ = live.Close() }()
+		}
 	})
 
 	// lifecycle — single owner of child.Wait + close(events) +
@@ -1322,6 +1337,10 @@ func buildArgs(extraArgs []string, cfg agent.StartConfig) []string {
 // the turn the CLI abandoned. isFatal is the format the bridge
 // declares to the shared contract; onFatal is what it does about a
 // line that matches.
+//
+// A read error (including a line past maxStderrLineBytes) is logged
+// and returned so the caller can tear the child down; the lines
+// channel is closed on every exit path.
 func drainStderr(r interface {
 	Read(p []byte) (int, error)
 }, logger *slog.Logger, lines chan<- string, sink *agent.StderrRingBuffer,
@@ -1335,7 +1354,7 @@ func drainStderr(r interface {
 		return nil
 	}
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
+	scanner.Buffer(make([]byte, 0, 4096), maxStderrLineBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -1366,6 +1385,12 @@ func drainStderr(r interface {
 		if isFatal(line) {
 			onFatal(line)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		if logger != nil {
+			logger.Warn("claudecode: stderr read error", "err", err)
+		}
+		return err
 	}
 	return nil
 }

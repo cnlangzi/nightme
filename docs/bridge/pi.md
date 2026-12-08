@@ -213,7 +213,7 @@ func (c *rpcClient) writeLine(payload []byte) error {
 }
 ```
 
-**严禁** `bufio.Scanner` 的默认 64 KiB 行上限。读侧把 buffer 提到 4 MiB（`bufio.Scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)`），超出显式 `ErrFrameTooLarge` 关闭 session；写侧 base64 图片可超过 4 MiB，因此 writer 用全缓冲 + 一次 Flush；超大行通过 `io.Pipe` 形式让单条 `prompt` 超过 reader 限制时仍可由 write 完。
+**严禁** `bufio.Scanner` 的默认 64 KiB 行上限。读侧把 buffer 提到 32 MiB（`bufio.Scanner.Buffer(make([]byte, 0, 64*1024), MaxFrameSize)`），超出显式 `ErrFrameTooLarge` 关闭 session；写侧单张图片 base64 后约 13 MiB（`maxImageBytes` 的 10 MiB 解码上限），因此 writer 用全缓冲 + 一次 Flush；超大行通过 `io.Pipe` 形式让单条 `prompt` 超过 reader 限制时仍可由 write 完。
 
 ### 4.2 响应关联
 
@@ -326,7 +326,7 @@ pnpm add -g @earendil-works/pi-coding-agent
 
 ### 9.1 协议单测（`internal/bridge/pi/rpc_test.go`）
 
-- 每帧一行 JSONL；CRLF / 多 frame / partial read / `U+2028` / `U+2029` / 大于 4 MiB 行。
+- 每帧一行 JSONL；CRLF / 多 frame / partial read / `U+2028` / `U+2029` / 大于 32 MiB 行。
 - 写入多 goroutine 仍原子单行。
 - 关联：成功 ack、ack `success:false`、late response、unknown id、timeout、关闭 fail-all-pending。
 - 输出端：base64 + `\n` flush。

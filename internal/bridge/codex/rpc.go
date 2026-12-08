@@ -3,9 +3,9 @@
 // Design notes (see docs/bridge/codex.md §1 + §3 for full rationale):
 //   - The transport is a raw `*exec.Cmd` pipe (NOT PTY), so the wire
 //     is straight JSON-RPC 2.0 frames terminated by '\n'. We use
-//     bufio.Scanner with a 10 MiB max frame size to match the cc-connect
-//     reference implementation and avoid runaway allocations on
-//     unexpected payloads.
+//     bufio.Scanner with a 32 MiB max frame size — large enough for a
+//     chat-sized image plus the accumulated text of a long turn, while
+//     still bounding runaway allocations on unexpected payloads.
 //   - The write side is NOT wrapped in a bufio.Writer: io.Pipe and
 //     synchronous Linux pipes only unblock Write once a reader is
 //     pulling bytes, so an in-process buffer would never flush unless
@@ -34,9 +34,9 @@ import (
 // MaxFrameSize caps the size of a single JSON-RPC frame the bridge
 // will accept on stdout. The Codex app-server wire is supposed to be
 // small events, but tool results and base64 images can push frames
-// well past the bufio.Scanner default 64 KiB. 10 MiB matches the
-// cc-connect reference and is large enough for chat-sized payloads.
-const MaxFrameSize = 10 * 1024 * 1024
+// well past the bufio.Scanner default 64 KiB. 32 MiB is large enough
+// for chat-sized payloads.
+const MaxFrameSize = 32 * 1024 * 1024
 
 // ErrSessionClosed is returned by request when the session has been
 // (or is being) closed. Callers (notably SendBlocks) should treat

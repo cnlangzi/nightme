@@ -410,9 +410,20 @@ type contentBlock struct {
 	IsError bool            `json:"is_error,omitempty"`
 }
 
+// maxStreamLineBytes caps a single stream-json line the bridge reads
+// from the CLI's stdout. Without --include-partial-messages every
+// assistant message — tool_result payloads included — arrives as one
+// whole JSON line, so a long task routinely exceeds any small cap;
+// bufio.Scanner cannot resynchronise after a token-too-long error and
+// the rest of the turn is lost. The scanner buffer grows on demand, so
+// the cap is a memory ceiling, not an allocation.
+const maxStreamLineBytes = 32 * 1024 * 1024
+
 // pumpStream reads one JSON event per line from r and translates each
 // into an agent.AgentEvent on events. It returns when r returns io.EOF
-// or a permanent read error.
+// or a permanent read error; a read error is returned to the caller so
+// the driver can tear the child down instead of leaving a CLI that
+// blocks forever on a stdout pipe nobody reads.
 //
 // Malformed lines are logged and skipped (do NOT abort the session —
 // Claude Code may emit non-JSON noise during startup banner / hooks).
@@ -453,10 +464,9 @@ func pumpStream(
 	agentName, workspace, branch string,
 	logger *slog.Logger,
 	opts ...streamOption,
-) {
+) error {
 	scanner := bufio.NewScanner(r)
-	// Allow long lines (Claude Code may emit large content blocks).
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), maxStreamLineBytes)
 
 	// streamState holds per-session scratch state that needs to
 	// survive across translate() calls. The toolUseArgs map is
@@ -510,7 +520,9 @@ func pumpStream(
 			Kind: agent.EventAgentError,
 			Err:  fmt.Errorf("claudecode stream: %w", err),
 		}
+		return err
 	}
+	return nil
 }
 
 // translate converts one streamEvent into AgentEvent(s) on events.

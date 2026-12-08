@@ -35,11 +35,11 @@ import (
 // bridge will accept on stdout. omp reports maxFrameBytes=1 MiB
 // on the wire but a single get_state response in practice is
 // ≈33 KiB (carrying the full systemPrompt + dumpTools) and an
-// available_commands_update frame is ≈16.7 KiB. 4 MiB matches
+// available_commands_update frame is ≈16.7 KiB. 32 MiB matches
 // internal/bridge/pi.MaxFrameSize and is large enough for a
 // full chat-sized image plus accumulated text. Frames larger
 // than this terminate the session.
-const MaxFrameSize = 4 * 1024 * 1024
+const MaxFrameSize = 32 * 1024 * 1024
 
 // ErrSessionClosed is returned by request when the session
 // has been (or is being) closed. Callers (notably SendBlocks)

@@ -33,10 +33,10 @@ import (
 // MaxFrameSize caps the size of a single JSONL frame the bridge will
 // accept on stdout. Pi's wire is supposed to be small events, but
 // tool results and base64 images can push frames well past the
-// bufio.Scanner default 64 KiB. 4 MiB is large enough for a single
-// chat-sized image (≈3 MiB base64) and well below process memory
-// pressure. Frames larger than this terminate the session.
-const MaxFrameSize = 4 * 1024 * 1024
+// bufio.Scanner default 64 KiB. 32 MiB covers a chat-sized image
+// (≈3 MiB base64) plus the accumulated text of a long turn in one
+// frame. Frames larger than this terminate the session.
+const MaxFrameSize = 32 * 1024 * 1024
 
 // ErrSessionClosed is returned by request when the session has been
 // (or is being) closed. Callers (notably SendBlocks) should treat

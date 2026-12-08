@@ -74,7 +74,7 @@ func TestDriver_FatalStderrLine_EndsTheTurnWithTheCLILine(t *testing.T) {
 	d.turnActive.Store(true)
 
 	_ = drainStderr(strings.NewReader(fatalLine+"\n"), nil, nil, d.stderrTail,
-		isFatalStderr, d.reportFatalStderr)
+		isFatalStderr, d.reportFatalStderr, nil)
 
 	ev := waitForAgentEvent(t, d.events)
 	if ev.Kind != agent.EventAgentError {
@@ -109,7 +109,7 @@ func TestDriver_OrdinaryStderrLine_KeepsTheTurn(t *testing.T) {
 
 	const line = "Error: request failed (error 42)"
 	_ = drainStderr(strings.NewReader(line+"\n"), nil, nil, d.stderrTail,
-		isFatalStderr, d.reportFatalStderr)
+		isFatalStderr, d.reportFatalStderr, nil)
 
 	assertNoAgentEvent(t, d.events)
 	if tail := d.stderrTail.String(); !strings.Contains(tail, "request failed") {
@@ -125,7 +125,7 @@ func TestDriver_FatalStderrLine_WithoutATurn_KeepsTheTail(t *testing.T) {
 	d := newFatalTestDriver(t)
 
 	_ = drainStderr(strings.NewReader(fatalLine+"\n"), nil, nil, d.stderrTail,
-		isFatalStderr, d.reportFatalStderr)
+		isFatalStderr, d.reportFatalStderr, nil)
 
 	assertNoAgentEvent(t, d.events)
 	if tail := d.stderrTail.String(); !strings.Contains(tail, "unrecognized_model") {
@@ -142,7 +142,7 @@ func TestDriver_FatalStderrLine_OnAClosingBridge_ReportsNothing(t *testing.T) {
 	close(d.closed)
 
 	_ = drainStderr(strings.NewReader(fatalLine+"\n"), nil, nil, d.stderrTail,
-		isFatalStderr, d.reportFatalStderr)
+		isFatalStderr, d.reportFatalStderr, nil)
 
 	assertNoAgentEvent(t, d.events)
 }
@@ -155,7 +155,7 @@ func TestDriver_FatalStderrLines_EndsTheTurnOnce(t *testing.T) {
 	d.turnActive.Store(true)
 
 	_ = drainStderr(strings.NewReader(fatalLine+"\n"+fatalLine+"\n"), nil, nil,
-		d.stderrTail, isFatalStderr, d.reportFatalStderr)
+		d.stderrTail, isFatalStderr, d.reportFatalStderr, nil)
 
 	ev := waitForAgentEvent(t, d.events)
 	if ev.Kind != agent.EventAgentError {

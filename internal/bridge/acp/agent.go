@@ -16,6 +16,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,13 @@ import (
 
 const (
 	eventBufferSize = 40960
+	// maxFrameSize caps a single JSON-RPC line read from the
+	// transport. An ACP server pushes a whole tool result — base64
+	// images included — in one frame, and bufio.Scanner cannot
+	// resynchronise after a token-too-long error. The scanner buffer
+	// grows on demand, so the cap is a memory ceiling, not an
+	// allocation.
+	maxFrameSize = 32 * 1024 * 1024
 	// initializeTimeout bounds the ACP initialize RPC. This covers
 	// process spawn + server boot + the protocol-version handshake.
 	// 60s matches newSessionTimeout: heavy ACP servers
@@ -1312,7 +1320,9 @@ func (d *driver) Close() error {
 		// operation. A JSON-RPC notification could block on an
 		// uncooperative PTY peer, so cleanup never waits for an
 		// optional server acknowledgement.
-		d.cancel()           // unblock deliver()'s ctx arm first
+		if d.cancel != nil { // unblock deliver()'s ctx arm first
+			d.cancel()
+		}
 		d.flushTextBuffers() // drain idle-buffered text after ctx cancel
 		if d.transport != nil {
 			err = d.transport.Close()
@@ -1638,13 +1648,13 @@ func (d *driver) readPump() {
 	defer close(d.events)
 
 	scanner := bufio.NewScanner(d.transport)
-	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	scanner.Buffer(make([]byte, 4096), maxFrameSize)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		message, err := decodeRPCMessage([]byte(line))
+		message, err := decodeRPCMessage(line)
 		if err != nil {
 			// PTY-backed ACP servers may print a startup banner
 			// or terminal control sequence. JSON-RPC framing
@@ -1667,11 +1677,23 @@ func (d *driver) readPump() {
 		}
 		d.handleMethod(message)
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		d.emit(agent.AgentEvent{Kind: agent.EventAgentError, Err: err})
+	readErr := scanner.Err()
+	readFailed := readErr != nil && !errors.Is(readErr, io.EOF)
+	if readFailed {
+		// The buffered reply belongs to the turn that just died; emit
+		// it before the terminal events. Close() flushes too, but a
+		// consumer that stops at the first terminal event would never
+		// see text that lands after EventAgentDone.
+		d.flushTextBuffers()
+		d.emit(agent.AgentEvent{Kind: agent.EventAgentError, Err: readErr})
 	}
 	d.rpc.failPending(io.EOF)
 	d.emit(agent.AgentEvent{Kind: agent.EventAgentDone, Done: &agent.AgentDoneEvent{ExitCode: -1}})
+	if readFailed {
+		// Both terminal events are out first: deliver() drops
+		// everything once ctx is cancelled.
+		_ = d.Close()
+	}
 }
 
 func (d *driver) handleMethod(message rpcMessage) {

@@ -80,7 +80,7 @@ omp's wire (verified against the v18.x line at https://omp.sh):
   `advisor_cost_changed`, then `available_commands_update`. The
   bridge absorbs all of these without responding.
 
-Frame size cap (`MaxFrameSize` in rpc.go): 4 MiB, matching
+Frame size cap (`MaxFrameSize` in rpc.go): 32 MiB, matching
 `internal/bridge/pi.MaxFrameSize`. Empirical 99th-percentile frames:
 
 | Frame | Typical size |
@@ -329,7 +329,7 @@ callers parse `RunResult.Text` as the agent's own output.
 - `rpc_test.go` — JSONL framing + request/response correlation
   (writeLine atomicity; round-trip; timeout; fail-pending;
   write-after-close; cancel-response; race-free registration;
-  `MaxFrameSize >= 4 MiB` invariant).
+  `MaxFrameSize` read-side cap invariant).
 - `starter_test.go` — Info / Detect / Init surfaces.
 - `driver_test.go` — the driver satisfies the package-private
   `agent.driver` interface; `Keepalive` liveness / recovery

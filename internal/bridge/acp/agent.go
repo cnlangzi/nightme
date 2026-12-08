@@ -16,6 +16,7 @@ package acp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1649,11 +1650,11 @@ func (d *driver) readPump() {
 	scanner := bufio.NewScanner(d.transport)
 	scanner.Buffer(make([]byte, 4096), maxFrameSize)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
 			continue
 		}
-		message, err := decodeRPCMessage([]byte(line))
+		message, err := decodeRPCMessage(line)
 		if err != nil {
 			// PTY-backed ACP servers may print a startup banner
 			// or terminal control sequence. JSON-RPC framing
@@ -1679,6 +1680,11 @@ func (d *driver) readPump() {
 	readErr := scanner.Err()
 	readFailed := readErr != nil && !errors.Is(readErr, io.EOF)
 	if readFailed {
+		// The buffered reply belongs to the turn that just died; emit
+		// it before the terminal events. Close() flushes too, but a
+		// consumer that stops at the first terminal event would never
+		// see text that lands after EventAgentDone.
+		d.flushTextBuffers()
 		d.emit(agent.AgentEvent{Kind: agent.EventAgentError, Err: readErr})
 	}
 	d.rpc.failPending(io.EOF)

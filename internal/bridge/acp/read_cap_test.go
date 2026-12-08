@@ -45,18 +45,23 @@ func (r *endlessLine) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func newCapDriver(t *testing.T, rd io.Reader) (*driver, *capTransport) {
+func newCapDriver(t *testing.T, rd io.Reader, bufferedText string) (*driver, *capTransport) {
 	t.Helper()
 	transport := &capTransport{rd: rd}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	d := &driver{
-		transport: transport,
-		rpc:       newRPCClient(transport),
-		ctx:       ctx,
-		cancel:    cancel,
-		events:    make(chan agent.AgentEvent, eventBufferSize),
+		transport:  transport,
+		rpc:        newRPCClient(transport),
+		ctx:        ctx,
+		cancel:     cancel,
+		events:     make(chan agent.AgentEvent, eventBufferSize),
+		textBuf:    &strings.Builder{},
+		thoughtBuf: &strings.Builder{},
 	}
+	// Buffered before the pump starts: readPump owns the buffers once
+	// it runs.
+	d.textBuf.WriteString(bufferedText)
 	go d.readPump()
 	return d, transport
 }
@@ -65,7 +70,7 @@ func TestReadPump_DispatchesFrameOverOneMiB(t *testing.T) {
 	blob := strings.Repeat("a", 2*1024*1024)
 	frame := `{"jsonrpc":"2.0","id":1,"result":{"blob":"` + blob + `"}}` + "\n"
 
-	d, _ := newCapDriver(t, strings.NewReader(frame))
+	d, _ := newCapDriver(t, strings.NewReader(frame), "")
 
 	result, err := d.rpc.request(context.Background(), "session/prompt", nil)
 	if err != nil {
@@ -89,7 +94,9 @@ func TestReadPump_DispatchesFrameOverOneMiB(t *testing.T) {
 }
 
 func TestReadPump_OversizedFrameEmitsTerminalEventsThenClosesTransport(t *testing.T) {
-	d, transport := newCapDriver(t, &endlessLine{remaining: maxFrameSize + 1})
+	// Buffered reply text belongs to the turn the read failure killed;
+	// it must reach the consumer before the terminal events.
+	d, transport := newCapDriver(t, &endlessLine{remaining: maxFrameSize + 1}, "partial reply")
 
 	var kinds []agent.EventKind
 	deadline := time.After(30 * time.Second)
@@ -106,8 +113,9 @@ func TestReadPump_OversizedFrameEmitsTerminalEventsThenClosesTransport(t *testin
 		}
 	}
 
-	if len(kinds) != 2 || kinds[0] != agent.EventAgentError || kinds[1] != agent.EventAgentDone {
-		t.Fatalf("events = %v, want [EventAgentError EventAgentDone]", kinds)
+	if len(kinds) != 3 || kinds[0] != agent.EventAgentText ||
+		kinds[1] != agent.EventAgentError || kinds[2] != agent.EventAgentDone {
+		t.Fatalf("events = %v, want [EventAgentText EventAgentError EventAgentDone]", kinds)
 	}
 	if !transport.closed.Load() {
 		t.Error("transport not closed after the read failure")

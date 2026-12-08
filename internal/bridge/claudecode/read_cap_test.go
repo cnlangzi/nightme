@@ -2,10 +2,12 @@ package claudecode
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
 )
@@ -89,7 +91,7 @@ func TestDrainStderr_ForwardsLineOverSixtyFourKiB(t *testing.T) {
 	sink := agent.NewStderrRingBuffer(agent.StderrTailBytes)
 
 	if err := drainStderr(strings.NewReader(line+"\n"), nil, lines, sink,
-		isFatalStderr, func(string) {}); err != nil {
+		isFatalStderr, func(string) {}, nil); err != nil {
 		t.Fatalf("drainStderr() = %v, want nil", err)
 	}
 
@@ -108,8 +110,112 @@ func TestDrainStderr_ForwardsLineOverSixtyFourKiB(t *testing.T) {
 
 func TestDrainStderr_OversizedLineReturnsReadError(t *testing.T) {
 	err := drainStderr(&endlessLine{remaining: maxStderrLineBytes + 1}, nil, nil, nil,
-		isFatalStderr, func(string) {})
+		isFatalStderr, func(string) {}, nil)
 	if !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("drainStderr() = %v, want bufio.ErrTooLong", err)
+	}
+}
+
+// TestDrainStderr_ReportsReadErrorBeforeClosingLines pins the ordering
+// the resume probe depends on: by the time lines reads as drained, the
+// failure is already recorded.
+func TestDrainStderr_ReportsReadErrorBeforeClosingLines(t *testing.T) {
+	lines := make(chan string, 1)
+	stillOpen := make(chan bool, 1)
+
+	_ = drainStderr(&endlessLine{remaining: maxStderrLineBytes + 1}, nil, lines, nil,
+		isFatalStderr, func(string) {}, func(error) {
+			select {
+			case _, ok := <-lines:
+				stillOpen <- ok
+			default:
+				stillOpen <- true
+			}
+		})
+
+	if !<-stillOpen {
+		t.Fatal("lines closed before the read error was reported")
+	}
+}
+
+// TestProbeResume_StderrReadFailureIsUnhealthy pins that a broken
+// stderr drain is not mistaken for a clean one: Start must not hand
+// back a session that is already being torn down.
+func TestProbeResume_StderrReadFailureIsUnhealthy(t *testing.T) {
+	lines := make(chan string)
+	close(lines)
+	d := &driver{stderrLines: lines}
+	d.recordStderrReadError(errors.New("bufio.Scanner: token too long"))
+
+	reason, unhealthy := probeResume(context.Background(), d)
+	if !unhealthy {
+		t.Fatalf("probeResume() = (%q, false), want unhealthy", reason)
+	}
+	if !strings.Contains(reason, "stderr_read_failure") {
+		t.Errorf("reason = %q, want the stderr read failure", reason)
+	}
+}
+
+func TestProbeResume_CleanlyDrainedStderrStaysHealthy(t *testing.T) {
+	lines := make(chan string)
+	close(lines)
+	d := &driver{stderrLines: lines}
+
+	reason, unhealthy := probeResume(context.Background(), d)
+	if unhealthy {
+		t.Fatalf("probeResume() = (%q, true), want healthy", reason)
+	}
+}
+
+// TestTeardownAfterReadFailure_BoundedWithoutExitDone pins that the
+// read-failure teardown never waits unboundedly on exitDone. lifecycle
+// closes exitDone only after pumpWG drains, so a sibling pump parked
+// on a full events channel would leave a waiting teardown — and every
+// Close() queued behind it — stuck forever.
+func TestTeardownAfterReadFailure_BoundedWithoutExitDone(t *testing.T) {
+	d := &driver{
+		stdin:    bufio.NewWriter(io.Discard),
+		closed:   make(chan struct{}),
+		exitDone: make(chan struct{}),
+	}
+
+	done := make(chan struct{})
+	go func() {
+		d.teardownAfterReadFailure()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("teardown blocked on exitDone")
+	}
+	if !isClosed(d.closed) {
+		t.Error("close signal not raised; lifecycle would classify the exit as non-graceful")
+	}
+}
+
+func TestTerminateAfterReadFailure_DoesNotBlockThePump(t *testing.T) {
+	d := &driver{
+		stdin:    bufio.NewWriter(io.Discard),
+		closed:   make(chan struct{}),
+		exitDone: make(chan struct{}),
+	}
+
+	returned := make(chan struct{})
+	go func() {
+		d.terminateAfterReadFailure()
+		close(returned)
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("terminateAfterReadFailure blocked the pump goroutine")
+	}
+	select {
+	case <-d.closed:
+	case <-time.After(time.Second):
+		t.Fatal("close signal never raised")
 	}
 }

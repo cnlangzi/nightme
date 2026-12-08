@@ -427,10 +427,6 @@ const maxStreamLineBytes = 32 * 1024 * 1024
 //
 // Malformed lines are logged and skipped (do NOT abort the session —
 // Claude Code may emit non-JSON noise during startup banner / hooks).
-//
-// On normal EOF, a final EventAgentDone is emitted with the captured exit
-// code (-1 if not yet observed). The events channel is then closed.
-//
 // Permissions (AskUserQuestion) are routed through askHandler if non-nil;
 // otherwise they fall through to EventAgentPermission with a default set of
 // options. See ask.go for the dual-path (tool_use + text fallback)

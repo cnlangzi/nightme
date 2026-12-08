@@ -165,8 +165,14 @@ type driver struct {
 	// listen for --resume rejections and MCP server failures
 	// without parsing the bridge's stderr-drain log lines.
 	// Buffered so a slow probe can't wedge drainStderr. Closed by
-	// drainStderr when EOF arrives.
+	// drainStderr when it returns, whatever the cause.
 	stderrLines chan string
+
+	// stderrReadErr is the failure that ended the stderr drain, or
+	// nil while it is running / after a clean EOF. Recorded before
+	// stderrLines closes so the resume probe can tell a drained
+	// stream from a broken one.
+	stderrReadErr atomic.Pointer[error]
 
 	// stderrTail keeps the LAST StderrTailBytes of claudecode's
 	// stderr for diagnostic capture on non-graceful exit. Mirrors
@@ -232,7 +238,12 @@ type driver struct {
 	nextControlID atomic.Int64
 
 	closeOnce sync.Once
-	closed    chan struct{}
+	// signalOnce guards the close signal (d.closed + stdin EOF +
+	// SIGINT) on its own, so the read-failure teardown can raise it
+	// without consuming closeOnce — a teardown that entered closeOnce
+	// and then blocked would stall every later Close() behind it.
+	signalOnce sync.Once
+	closed     chan struct{}
 }
 
 // ─── lifecycle ───
@@ -399,10 +410,7 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		if err := pumpStream(stdout, live.events, handler, armPendingAskFn, &live.turnActive,
 			live.agentName, live.workspace, live.branch, logger,
 			withControlResponder(live.resolveControlResponse)); err != nil {
-			// Close() waits on exitDone, which lifecycle closes only
-			// after pumpWG drains — a synchronous Close here would
-			// deadlock against this goroutine's own pumpWG slot.
-			go func() { _ = live.Close() }()
+			live.terminateAfterReadFailure()
 		}
 	})
 
@@ -420,9 +428,8 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 			"claudecode:stderr-drain", panicDeliver,
 			"", live.agentName, live.workspace, live.branch)
 		if err := drainStderr(stderr, logger, live.stderrLines, live.stderrTail,
-			isFatalStderr, live.reportFatalStderr); err != nil {
-			// Same deadlock constraint as the stream pump above.
-			go func() { _ = live.Close() }()
+			isFatalStderr, live.reportFatalStderr, live.recordStderrReadError); err != nil {
+			live.terminateAfterReadFailure()
 		}
 	})
 
@@ -560,6 +567,21 @@ func (d *driver) Events() <-chan agent.AgentEvent { return d.events }
 // timeout. Returns nil if drainStderr hasn't been wired (should not
 // happen for sessions produced by Start).
 func (d *driver) StderrLines() <-chan string { return d.stderrLines }
+
+// recordStderrReadError stores the failure that ended the stderr
+// drain. Called by drainStderr before it closes stderrLines.
+func (d *driver) recordStderrReadError(err error) {
+	d.stderrReadErr.Store(&err)
+}
+
+// stderrReadError returns the failure that ended the stderr drain, or
+// nil when the drain is still running or reached a clean EOF.
+func (d *driver) stderrReadError() error {
+	if err := d.stderrReadErr.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
 
 // PID returns the OS process id of the child.
 func (d *driver) PID() int { return d.pid }
@@ -1065,22 +1087,8 @@ func (d *driver) resolveControlResponse(ev streamEvent) {
 // on exitDone for the reap signal. Mirrors dsh / pi / codex /
 // opencode.
 func (d *driver) Close() error {
-	var firstErr error
+	d.signalClose()
 	d.closeOnce.Do(func() {
-		close(d.closed)
-
-		// Close stdin so claude sees EOF and exits.
-		d.stdinMu.Lock()
-		_ = d.stdin.Flush()
-		d.stdinMu.Unlock()
-
-		if d.cmd != nil && d.cmd.Process != nil {
-			// Broadcast to the whole process group so a Bash
-			// tool subprocess doesn't keep the kernel pipe alive
-			// past the cli's own exit.
-			_ = agent.SignalProcessGroup(d.cmd.Process, os.Interrupt)
-		}
-
 		// Wait up to 2s for graceful exit; SIGKILL after. We wait
 		// on d.exitDone (closed by lifecycle after cmd.Wait returns)
 		// rather than calling cmd.Wait() here — cmd.Wait is owned
@@ -1095,7 +1103,57 @@ func (d *driver) Close() error {
 			<-d.exitDone
 		}
 	})
-	return firstErr
+	return nil
+}
+
+// signalClose raises the bridge's close signal: d.closed (so
+// lifecycle classifies the exit as graceful), stdin EOF, and SIGINT
+// to the whole process group so a Bash tool subprocess doesn't keep
+// the kernel pipe alive past the CLI's own exit. Idempotent and
+// non-blocking apart from the stdin flush.
+func (d *driver) signalClose() {
+	d.signalOnce.Do(func() {
+		close(d.closed)
+
+		// Close stdin so claude sees EOF and exits.
+		d.stdinMu.Lock()
+		_ = d.stdin.Flush()
+		d.stdinMu.Unlock()
+
+		if d.cmd != nil && d.cmd.Process != nil {
+			_ = agent.SignalProcessGroup(d.cmd.Process, os.Interrupt)
+		}
+	})
+}
+
+// terminateAfterReadFailure ends the child from a pump that hit a
+// read error. It runs detached and never waits on exitDone: lifecycle
+// closes exitDone only after pumpWG drains, and a sibling pump parked
+// on a full events channel would keep it open forever — waiting here
+// would wedge this teardown and, through closeOnce, every later
+// Close(). The child still gets a bounded SIGKILL guarantee.
+func (d *driver) terminateAfterReadFailure() {
+	agent.SafeGo("claudecode:read-failure-teardown", d.teardownAfterReadFailure)
+}
+
+// teardownAfterReadFailure is terminateAfterReadFailure's body: raise
+// the close signal, then give the child a bounded window to exit
+// before SIGKILL. It returns whether or not exitDone ever closes, and
+// it leaves closeOnce untouched so a later Close() runs its own wait
+// instead of queueing behind this one.
+func (d *driver) teardownAfterReadFailure() {
+	d.signalClose()
+	select {
+	case <-d.exitDone:
+	case <-time.After(2 * time.Second):
+		if d.cmd != nil && d.cmd.Process != nil {
+			// The group first: a Bash tool subprocess that ignored
+			// SIGINT still holds the stdout / stderr pipes this
+			// teardown exists to unblock.
+			_ = agent.SignalProcessGroup(d.cmd.Process, os.Kill)
+			_ = d.cmd.Process.Kill()
+		}
+	}
 }
 
 // writeLine writes a single JSON line to claude's stdin followed by
@@ -1228,6 +1286,15 @@ func probeResume(ctx context.Context, sess *driver) (string, bool) {
 		safetyCtx, safetyCancel := context.WithTimeout(ctx, resumeFallbackTimeout)
 		defer safetyCancel()
 
+		// A closed channel means the drain ended; whether that is a
+		// clean EOF or a read failure decides the verdict.
+		drained := func() probeResult {
+			if err := sess.stderrReadError(); err != nil {
+				return probeResult{healthy: false, reason: "stderr_read_failure: " + err.Error()}
+			}
+			return probeResult{healthy: true, reason: "stderr_drained_no_signal"}
+		}
+
 		for {
 			select {
 			case <-safetyCtx.Done():
@@ -1235,7 +1302,7 @@ func probeResume(ctx context.Context, sess *driver) (string, bool) {
 					select {
 					case line, ok := <-stderrCh:
 						if !ok {
-							done <- probeResult{healthy: true, reason: "stderr_drained_no_signal"}
+							done <- drained()
 							return
 						}
 						if reason, isBad := classifyStderrLineForResume(line); isBad {
@@ -1249,7 +1316,7 @@ func probeResume(ctx context.Context, sess *driver) (string, bool) {
 				}
 			case line, ok := <-stderrCh:
 				if !ok {
-					done <- probeResult{healthy: true, reason: "stderr_drained_no_signal"}
+					done <- drained()
 					return
 				}
 				if reason, isBad := classifyStderrLineForResume(line); isBad {
@@ -1330,24 +1397,34 @@ func buildArgs(extraArgs []string, cfg agent.StartConfig) []string {
 // optional ring buffer kept for diagnostic capture on non-graceful
 // exit). Lines matching the --resume / MCP failure patterns get
 // elevated to Warn so they show up in default-level daemon logs;
-// the rest stay at Debug to keep the log readable. The lines
-// channel is closed when EOF arrives.
+// the rest stay at Debug to keep the log readable.
 //
 // A line the bridge declared fatal is handed to onFatal, which ends
 // the turn the CLI abandoned. isFatal is the format the bridge
 // declares to the shared contract; onFatal is what it does about a
 // line that matches.
 //
-// A read error (including a line past maxStderrLineBytes) is logged
-// and returned so the caller can tear the child down; the lines
-// channel is closed on every exit path.
+// A read error (including a line past maxStderrLineBytes) is logged,
+// handed to onReadError, and returned so the caller can tear the child
+// down. onReadError runs before the lines channel closes, so a
+// consumer that reads a closed channel as "drained cleanly" can tell a
+// broken drain apart. The lines channel is closed when the drain
+// returns, whatever the cause.
 func drainStderr(r interface {
 	Read(p []byte) (int, error)
 }, logger *slog.Logger, lines chan<- string, sink *agent.StderrRingBuffer,
-	isFatal agent.FatalStderr, onFatal func(line string)) error {
+	isFatal agent.FatalStderr, onFatal func(line string), onReadError func(error)) error {
+	var readErr error
 	defer func() {
 		if lines != nil {
 			close(lines)
+		}
+	}()
+	// Registered after the close above so it runs first (defers are
+	// LIFO): the error is visible before lines reads as drained.
+	defer func() {
+		if readErr != nil && onReadError != nil {
+			onReadError(readErr)
 		}
 	}()
 	if r == nil {
@@ -1390,9 +1467,9 @@ func drainStderr(r interface {
 		if logger != nil {
 			logger.Warn("claudecode: stderr read error", "err", err)
 		}
-		return err
+		readErr = err
 	}
-	return nil
+	return readErr
 }
 
 // isLoudStderr returns true when a stderr line carries a

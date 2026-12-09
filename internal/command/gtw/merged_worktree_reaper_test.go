@@ -1,13 +1,9 @@
 package gtw
 
-// Tests for the daemon-level merged-worktree reaper: what it
-// discovers, how it proves a branch landed in the default branch,
-// which safety gates hold it back, what it removes and in which
-// order, and when it speaks to a chat.
-
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -45,12 +41,17 @@ type reaperGit struct {
 	defaultBranch     string
 	remoteURL         string
 	revParseTip       string
+	revParseSeq       []string
 	revParseErr       error
 	ancestorErr       error
 	fetchErr          error
 	worktreeRemoveErr error
 	branchDeleteErr   error
 	branchExists      bool
+
+	// onWorktreeRemove runs at the moment `git worktree remove` is
+	// issued, so a test can read the world the removal happens in.
+	onWorktreeRemove func()
 }
 
 func (g *reaperGit) Run(ctx context.Context, dir string, args ...string) (string, string, error) {
@@ -87,6 +88,9 @@ func (g *reaperGit) respond(_ string, args []string) (string, string, error) {
 		}
 		return b.String(), "", nil
 	case len(args) >= 2 && args[0] == "worktree" && args[1] == "remove":
+		if g.onWorktreeRemove != nil {
+			g.onWorktreeRemove()
+		}
 		if g.worktreeRemoveErr == nil && len(args) >= 3 {
 			g.dropWorktree(args[len(args)-1])
 		}
@@ -108,6 +112,11 @@ func (g *reaperGit) respond(_ string, args []string) (string, string, error) {
 		if g.revParseErr != nil {
 			return "", "fatal: bad revision", g.revParseErr
 		}
+		if len(g.revParseSeq) > 0 {
+			tip := g.revParseSeq[0]
+			g.revParseSeq = g.revParseSeq[1:]
+			return tip, "", nil
+		}
 		return g.revParseTip, "", nil
 	case len(args) >= 1 && args[0] == "merge-base":
 		return "", "", g.ancestorErr
@@ -116,6 +125,14 @@ func (g *reaperGit) respond(_ string, args []string) (string, string, error) {
 	}
 	return "", "", nil
 }
+
+// exitError is an error that carries a process exit code, the way
+// exec.ExitError does — the shape `merge-base --is-ancestor` answers
+// "not an ancestor" with.
+type exitError struct{ code int }
+
+func (e exitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
+func (e exitError) ExitCode() int { return e.code }
 
 // dropWorktree models what a successful `git worktree remove` does:
 // the worktree leaves the listing, so nothing rediscovers it.
@@ -174,7 +191,7 @@ type reaperRig struct {
 
 const reaperBranch = "42-fix-login"
 
-func newReaperRig(t *testing.T) *reaperRig {
+func newReaperRig(t *testing.T, emitters ...messages.Emitter) *reaperRig {
 	t.Helper()
 
 	repoRoot := t.TempDir()
@@ -201,15 +218,19 @@ func newReaperRig(t *testing.T) *reaperRig {
 		defaultBranch: "origin/main",
 		remoteURL:     "https://github.com/cnlangzi/nightme.git",
 		revParseTip:   "2222222222222222222222222222222222222222",
-		ancestorErr:   errors.New("exit status 1"),
+		ancestorErr:   exitError{code: 1},
 		branchExists:  true,
 	}
 
 	pool := chatsession.NewAgentSessionPool()
 	rec := &recordingCh{}
+	var em messages.Emitter = rec
+	if len(emitters) > 0 && emitters[0] != nil {
+		em = emitters[0]
+	}
 	mgr := chatsession.NewManager().
 		WithAgentSessionPool(pool).
-		WithEmitter(rec)
+		WithEmitter(em)
 	cs, err := mgr.GetOrCreate("chat-reaper", "test-agent")
 	if err != nil {
 		t.Fatalf("GetOrCreate: %v", err)
@@ -292,8 +313,6 @@ func (r *reaperRig) notifications() []messages.OutboundMessage {
 	return append([]messages.OutboundMessage(nil), r.rec.sends...)
 }
 
-// --- lifecycle ---------------------------------------------------
-
 // TestMergedWorktreeReaper_Cadence pins the schedule: one scan
 // after the first delay, then one per interval, and a loop that
 // ends on stop (idempotently) or on the daemon context.
@@ -375,7 +394,39 @@ func TestMergedWorktreeReaper_StopsOnContextCancel(t *testing.T) {
 	r.stop()
 }
 
-// --- discovery ---------------------------------------------------
+// TestMergedWorktreeReaper_StopCancelsAnInFlightScan: a daemon that
+// is shutting down must not wait out the timeouts of the git / CLI
+// calls a running scan is holding, so stop cancels the scan context
+// StartMergedWorktreeReaper derives.
+func TestMergedWorktreeReaper_StopCancelsAnInFlightScan(t *testing.T) {
+	r := newMergedWorktreeReaper(NewManager(), HandlerDeps{}, nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.firstDelay = time.Millisecond
+	r.interval = time.Hour
+
+	blocked := make(chan struct{})
+	r.scanFn = func(ctx context.Context) {
+		close(blocked)
+		<-ctx.Done()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.cancel = cancel
+	go r.loop(ctx)
+
+	<-blocked
+	stopped := make(chan struct{})
+	go func() {
+		r.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not return while a scan was in flight")
+	}
+}
 
 // TestMergedWorktreeReaper_DiscoversFromChatAndPool: the repository
 // is found from both the chat's workspace and the AgentSession's
@@ -463,8 +514,6 @@ func TestMergedWorktreeReaper_IgnoresForeignWorktrees(t *testing.T) {
 	}
 }
 
-// --- merge decisions ---------------------------------------------
-
 // TestMergedWorktreeReaper_PlatformMerged is the happy path: the
 // platform says merged into the default branch, the local tip is the
 // commit it merged, every gate passes, and the four resources go in
@@ -512,6 +561,145 @@ func TestMergedWorktreeReaper_PlatformMerged(t *testing.T) {
 	}
 }
 
+// TestMergedWorktreeReaper_EvictsBeforeRemovingTheWorktree pins the
+// order that keeps a live agent from writing into a directory that is
+// being deleted: the session is gone by the time git is asked to
+// remove the worktree.
+func TestMergedWorktreeReaper_EvictsBeforeRemovingTheWorktree(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+
+	aliveAtRemove := true
+	rig.git.onWorktreeRemove = func() {
+		aliveAtRemove = rig.pool.Get(rig.cs.ChatID, rig.worktree, "test-agent") != nil
+	}
+
+	rig.scan()
+
+	if aliveAtRemove {
+		t.Error("the AgentSession was still pinned to the worktree when git removed it")
+	}
+}
+
+// TestMergedWorktreeReaper_EvictsSessionsRootedInsideTheWorktree: an
+// agent spawned from a subdirectory of the worktree holds a live CLI
+// whose cwd disappears with the directory.
+func TestMergedWorktreeReaper_EvictsSessionsRootedInsideTheWorktree(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+
+	sub := filepath.Join(rig.worktree, "internal")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatalf("mkdir subdir: %v", err)
+	}
+	rig.pool.Put(rig.cs.ChatID, chatsession.NewAgentSession("as-sub", rig.cs.ID, "test-agent", sub, nil))
+	rig.deps.PRCache.WritePR(sub, &messages.PR{Number: 7}, rig.branch)
+
+	rig.scan()
+
+	if !rig.git.saw("worktree remove") {
+		t.Fatalf("the worktree was not reaped; calls=%v", rig.git.argv())
+	}
+	if as := rig.pool.Get(rig.cs.ChatID, sub, "test-agent"); as != nil {
+		t.Error("the AgentSession rooted inside the worktree survived the reap")
+	}
+	if pr := rig.deps.PRCache.PRForBranch(sub, rig.branch); pr != nil {
+		t.Errorf("the PR cache entry of a workspace inside the worktree survived: %+v", pr)
+	}
+}
+
+// TestMergedWorktreeReaper_LeavesABranchThatMovedPastTheProof: the
+// proof was taken against one commit; a branch that took another
+// commit since carries work the proof never covered, so neither the
+// worktree nor the branch may go.
+func TestMergedWorktreeReaper_LeavesABranchThatMovedPastTheProof(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	// first read (the proof) sees the merged commit, the re-read
+	// before the teardown sees a newer one
+	rig.git.revParseSeq = []string{
+		rig.git.revParseTip,
+		"4444444444444444444444444444444444444444",
+	}
+
+	rig.scan()
+
+	rig.assertUntouched()
+	if n := len(rig.notifications()); n != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", n, rig.notifications())
+	}
+}
+
+// TestMergedWorktreeReaper_SkipsAWorktreeOnAnotherBranch: the yml is
+// a claim; a worktree the user checked a different branch out in is
+// not the fix the yml describes.
+func TestMergedWorktreeReaper_SkipsAWorktreeOnAnotherBranch(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	rig.git.worktrees[1].branch = "experiment"
+
+	rig.scan()
+
+	rig.assertUntouched()
+	if rig.git.saw("fetch") {
+		t.Errorf("a repository whose only candidate was rejected was fetched; calls=%v", rig.git.argv())
+	}
+}
+
+// TestMergedWorktreeReaper_SkipsAYmlFromAnotherRepository: a yml
+// naming a different repository root does not describe this
+// repository's worktree.
+func TestMergedWorktreeReaper_SkipsAYmlFromAnotherRepository(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	if err := os.Remove(gtwYmlPath(rig.worktree)); err != nil {
+		t.Fatalf("remove yml: %v", err)
+	}
+	if err := WriteGTWYml(rig.worktree, Context{
+		Mode: ModeLocal, Issue: -1, Branch: reaperBranch,
+		Worktree: rig.worktree, RepoRoot: t.TempDir(), State: StateFixing,
+	}, func() time.Time { return time.Now() }); err != nil {
+		t.Fatalf("write yml: %v", err)
+	}
+
+	rig.scan()
+
+	rig.assertUntouched()
+}
+
+// TestMergedWorktreeReaper_RetriesAnUndeliveredNotice: a chat that
+// was down when the blocker was found still has to hear about it.
+func TestMergedWorktreeReaper_RetriesAnUndeliveredNotice(t *testing.T) {
+	failing := &failingEmitter{}
+	rig := newReaperRig(t, failing)
+	rig.mergedPR()
+	rig.git.statusResp = " M foo.go\n"
+
+	rig.scan()
+	rig.scan()
+
+	failing.mu.Lock()
+	attempts := failing.attempts
+	failing.mu.Unlock()
+	if attempts < 2 {
+		t.Errorf("send attempts = %d, want one per scan while nothing was delivered", attempts)
+	}
+	rig.assertUntouched()
+}
+
+// failingEmitter is a channel that is down: every send fails.
+type failingEmitter struct {
+	mu       sync.Mutex
+	attempts int
+}
+
+func (f *failingEmitter) Send(context.Context, messages.OutboundMessage) (string, error) {
+	f.mu.Lock()
+	f.attempts++
+	f.mu.Unlock()
+	return "", errors.New("the channel is down")
+}
+
 // TestMergedWorktreeReaper_PlatformHeadMismatch: the pull request
 // merged, but the local branch carries a commit the platform never
 // saw — nothing may be removed, and the chats hear about it once.
@@ -535,7 +723,7 @@ func TestMergedWorktreeReaper_PlatformHeadMismatch(t *testing.T) {
 			t.Errorf("notification text missing %q:\n%s", want, sends[0].Text)
 		}
 	}
-	if !strings.Contains(sends[0].Text, "commits") {
+	if !strings.Contains(sends[0].Text, "proven merged") {
 		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
 	}
 }
@@ -619,8 +807,6 @@ func TestMergedWorktreeReaper_NotMerged(t *testing.T) {
 		t.Errorf("notified %d times about an unmerged branch", n)
 	}
 }
-
-// --- safety gates ------------------------------------------------
 
 // TestMergedWorktreeReaper_DirtyWorktreeGate: uncommitted work is
 // the user's, so a dirty worktree is left alone and reported once —
@@ -734,8 +920,6 @@ func TestMergedWorktreeReaper_NotifiesEveryChatInTheRepository(t *testing.T) {
 	}
 }
 
-// --- cleanup failures --------------------------------------------
-
 // TestMergedWorktreeReaper_WorktreeRemoveFails: a failed removal
 // stops the sequence — the branch is still checked out, so deleting
 // it would fail too — and the next scan retries.
@@ -807,8 +991,6 @@ func countCalls(calls []string, substr string) int {
 	return n
 }
 
-// --- fetch -------------------------------------------------------
-
 // TestMergedWorktreeReaper_FetchConstraints: one non-interactive
 // fetch per repository, under the worker's own deadline, and never a
 // checkout / pull / prune — the primary checkout belongs to the user.
@@ -824,8 +1006,20 @@ func TestMergedWorktreeReaper_FetchConstraints(t *testing.T) {
 	rig.scan()
 
 	ni := rig.git.nonInteractiveArgv()
-	if len(ni) != 1 || !strings.Contains(ni[0], rig.repoRoot+" fetch origin main") {
-		t.Fatalf("non-interactive calls = %v, want one `fetch origin main` in the primary checkout", ni)
+	fetches := 0
+	for _, c := range ni {
+		switch {
+		case strings.Contains(c, rig.repoRoot+" fetch origin main"):
+			fetches++
+		case strings.Contains(c, "symbolic-ref"):
+			// the default-branch lookup must not be able to prompt
+			// for credentials either
+		default:
+			t.Errorf("unexpected non-interactive call: %s", c)
+		}
+	}
+	if fetches != 1 {
+		t.Fatalf("non-interactive calls = %v, want exactly one `fetch origin main` in the primary checkout", ni)
 	}
 	if !rig.git.deadlineOnFetch {
 		t.Error("the fetch ran without the worker's own deadline")
@@ -873,8 +1067,6 @@ func TestMergedWorktreeReaper_DefaultBranchFailureSkipsRepository(t *testing.T) 
 		t.Errorf("the scan fetched without a default branch; calls=%v", rig.git.argv())
 	}
 }
-
-// --- tracker -----------------------------------------------------
 
 // TestMergedWorktreeReaper_LeavesTrackerAlone: labels are the
 // queue's and the human's state — the worker never touches them.

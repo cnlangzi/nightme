@@ -148,6 +148,7 @@ func (f *Factory) StartMergedWorktreeReaper(
 	logger *slog.Logger,
 ) func() {
 	r := newMergedWorktreeReaper(f.mgr, f.deps, mgrs, logger)
+	ctx, r.cancel = context.WithCancel(ctx)
 	go r.loop(ctx)
 	return r.stop
 }

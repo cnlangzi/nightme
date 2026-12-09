@@ -457,6 +457,20 @@ func (r *Registry) PRForBranch(cwd, branch string) *messages.PR {
 	return c.PRForBranch(branch)
 }
 
+// Cwds returns the workspace keys the registry holds an entry for.
+// A caller that tears a workspace down uses it to drop every entry
+// inside it — including the ones keyed by a subdirectory — without
+// allocating an entry for a workspace that was never stamped.
+func (r *Registry) Cwds() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.caches))
+	for cwd := range r.caches {
+		out = append(out, cwd)
+	}
+	return out
+}
+
 // GetOrCreate returns the Cache for cwd, allocating a fresh
 // one on first call. Subsequent calls with the same cwd
 // return the same pointer.

@@ -25,14 +25,35 @@ func TestMergedWorktreeReaper_StartsFromTheGtwFactory(t *testing.T) {
 
 	// A live worker waits for its first delay; stop must end it
 	// without waiting for that delay.
-	stop := startMergedWorktreeReaper(context.Background(), reg, logger)
+	stop, started := startMergedWorktreeReaper(context.Background(), reg, logger)
+	if !started {
+		t.Fatal("the registered gtw factory did not start a worker")
+	}
 	waitStopped(t, stop)
 	waitStopped(t, stop)
 
 	// A cancelled daemon context ends the loop on its own.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	waitStopped(t, startMergedWorktreeReaper(ctx, reg, logger))
+	stop, started = startMergedWorktreeReaper(ctx, reg, logger)
+	if !started {
+		t.Fatal("the registered gtw factory did not start a worker")
+	}
+	waitStopped(t, stop)
+}
+
+// TestMergedWorktreeReaper_OffWithoutTheGtwFactory: a registry
+// without the gtw factory starts nothing, and says so.
+func TestMergedWorktreeReaper_OffWithoutTheGtwFactory(t *testing.T) {
+	stop, started := startMergedWorktreeReaper(
+		context.Background(),
+		command.NewRegistry(),
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if started {
+		t.Error("a registry without the gtw factory started a worker")
+	}
+	waitStopped(t, stop)
 }
 
 func waitStopped(t *testing.T, stop func()) {

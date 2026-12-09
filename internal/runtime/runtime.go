@@ -470,7 +470,7 @@ func runDaemon(ctx context.Context, out io.Writer, deps Deps, sigCh <-chan os.Si
 	// behind when nobody runs `/gtw close`. It stops before the
 	// teardown below, so the shutdown owns the sessions from that
 	// point on — the same contract the idle-CLI reaper has.
-	stopMergedWorktreeReaper := startMergedWorktreeReaper(ctx, reg, logger)
+	stopMergedWorktreeReaper, _ := startMergedWorktreeReaper(ctx, reg, logger)
 	defer stopMergedWorktreeReaper()
 
 	// shellDispatcher owns the full shell-dispatch flow:
@@ -753,16 +753,17 @@ func allMgrsSnapshot() []*chatsession.Manager {
 
 // startMergedWorktreeReaper starts the gtw merged-worktree worker
 // against the factory the command registry built, and returns the
-// function that stops it. The stop function is never nil, so the
-// caller can defer it unconditionally; a registry without the gtw
-// factory yields a no-op.
-func startMergedWorktreeReaper(ctx context.Context, reg *command.Registry, logger *slog.Logger) func() {
+// function that stops it plus whether a worker was started at all.
+// The stop function is never nil, so the caller can defer it
+// unconditionally; a registry without the gtw factory yields a no-op
+// and started == false.
+func startMergedWorktreeReaper(ctx context.Context, reg *command.Registry, logger *slog.Logger) (func(), bool) {
 	factory, ok := reg.FindByName("gtw").(*gtw.Factory)
 	if !ok {
 		logger.Warn("run: the gtw factory is not registered — the merged-worktree reaper is off")
-		return func() {}
+		return func() {}, false
 	}
-	return factory.StartMergedWorktreeReaper(ctx, allMgrsSnapshot, logger)
+	return factory.StartMergedWorktreeReaper(ctx, allMgrsSnapshot, logger), true
 }
 
 // buildStackOpts bundles the per-channel dependencies that

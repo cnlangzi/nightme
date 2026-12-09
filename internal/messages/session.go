@@ -77,18 +77,27 @@ type GitStatusSnapshot struct {
 //
 // Field semantics:
 //
-//	Number — platform-native PR number (GitHub: #N; GitLab: !N).
-//	URL    — web URL to the PR / MR page.
-//	State  — "open" / "merged" / "closed". v1 only requests
-//	         PRs in the "open" state (GitHub's `pr list --state open`,
-//	         GitLab's `mr list --state opened`); the field stays in
-//	         the type so a future "show merged PR too" footer variant
-//	         can flip the platform filter without changing the
-//	         consumer.
+//	Number  — platform-native PR number (GitHub: #N; GitLab: !N).
+//	URL     — web URL to the PR / MR page.
+//	State   — "open" / "merged" / "closed". The open-only lookups
+//	          (GetPR / FindOpenPRForBranch) answer "open" or nothing;
+//	          FindPRForBranch answers with the platform's own state,
+//	          so a caller that has to tell a merged pull request from
+//	          a closed one must read this field rather than assume.
+//	HeadSHA — the head branch's tip commit (GitHub `headRefOid`,
+//	          GitLab `sha`). A caller that tears local state down
+//	          after a merge compares it against the local branch tip
+//	          to prove the local branch carries nothing the platform
+//	          never saw.
+//	Base    — the branch the pull request merges into (GitHub
+//	          `baseRefName`, GitLab `target_branch`). Empty when the
+//	          platform answer did not carry one.
 type PR struct {
-	Number int
-	URL    string
-	State  string
+	Number  int
+	URL     string
+	State   string
+	HeadSHA string
+	Base    string
 }
 
 // -----------------------------------------------------------------------------

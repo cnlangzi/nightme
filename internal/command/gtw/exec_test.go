@@ -363,3 +363,31 @@ func TestRunCmd_RespectsCallerDeadline(t *testing.T) {
 		t.Errorf("runCmd ran for %v despite a 100ms ctx deadline; safety net overrode caller", elapsed)
 	}
 }
+
+// TestRunCmdEnv_AppendsExtraEnv pins the env-override variant: the
+// extra entries reach the child, and runCmd itself stays the
+// unchanged contract every other runner in this package relies on.
+func TestRunCmdEnv_AppendsExtraEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the POSIX shell is not available on Windows")
+	}
+	const probe = "NIGHTME_GTW_ENV_PROBE"
+
+	stdout, stderr, err := runCmdEnv(context.Background(), "",
+		[]string{probe + "=1"}, "sh", "-c", `printf %s "$`+probe+`"`)
+	if err != nil {
+		t.Fatalf("runCmdEnv: %v (stderr=%s)", err, stderr)
+	}
+	if stdout != "1" {
+		t.Errorf("child env = %q, want %q", stdout, "1")
+	}
+
+	stdout, stderr, err = runCmd(context.Background(), "",
+		"sh", "-c", `printf %s "$`+probe+`"`)
+	if err != nil {
+		t.Fatalf("runCmd: %v (stderr=%s)", err, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("runCmd leaked %s = %q into the child", probe, stdout)
+	}
+}

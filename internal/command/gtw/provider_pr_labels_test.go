@@ -19,7 +19,8 @@ import (
 // needs one.
 func TestGitHubFindPRForBranch_AnyState(t *testing.T) {
 	cli := &stubCLIRunner{stdout: `[
-		{"number": 7, "url": "https://github.com/cnlangzi/nightme/pull/7", "state": "MERGED"}
+		{"number": 7, "url": "https://github.com/cnlangzi/nightme/pull/7", "state": "MERGED",
+		 "headRefOid": "c0ffee", "baseRefName": "main"}
 	]`}
 	p := &GitHubProvider{Runner: cli, host: "github.com"}
 
@@ -36,12 +37,18 @@ func TestGitHubFindPRForBranch_AnyState(t *testing.T) {
 	if pr.State != "merged" {
 		t.Errorf("the state is %q, want merged", pr.State)
 	}
+	if pr.HeadSHA != "c0ffee" {
+		t.Errorf("the head commit is %q, want c0ffee", pr.HeadSHA)
+	}
+	if pr.Base != "main" {
+		t.Errorf("the base branch is %q, want main", pr.Base)
+	}
 
 	want := []string{
 		"gh", "pr", "list",
 		"--head", "fix-42",
 		"--state", "all",
-		"--json", "number,url,state",
+		"--json", "number,url,state,headRefOid,baseRefName",
 		"--repo", "cnlangzi/nightme",
 	}
 	if strings.Join(cli.argv, " ") != strings.Join(want, " ") {
@@ -72,7 +79,8 @@ func TestGitHubFindPRForBranch_NoPR(t *testing.T) {
 // "every state".
 func TestGitLabFindPRForBranch_AnyState(t *testing.T) {
 	cli := &stubCLIRunner{stdout: `[
-		{"iid": 7, "web_url": "https://gitlab.com/cnlangzi/nightme/-/merge_requests/7", "state": "merged"}
+		{"iid": 7, "web_url": "https://gitlab.com/cnlangzi/nightme/-/merge_requests/7", "state": "merged",
+		 "sha": "c0ffee", "target_branch": "main"}
 	]`}
 	p := &GitLabProvider{Runner: cli, host: "gitlab.com"}
 
@@ -88,6 +96,12 @@ func TestGitLabFindPRForBranch_AnyState(t *testing.T) {
 	}
 	if pr.State != "merged" {
 		t.Errorf("the state is %q, want merged", pr.State)
+	}
+	if pr.HeadSHA != "c0ffee" {
+		t.Errorf("the head commit is %q, want c0ffee", pr.HeadSHA)
+	}
+	if pr.Base != "main" {
+		t.Errorf("the base branch is %q, want main", pr.Base)
 	}
 
 	want := []string{

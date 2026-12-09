@@ -465,6 +465,14 @@ func runDaemon(ctx context.Context, out io.Writer, deps Deps, sigCh <-chan os.Si
 	reg := command.Default()
 	commander := command.NewCommander(reg)
 
+	// The merged-worktree reaper: it reclaims the worktree, branch,
+	// warm agent sessions and PR cache entry a merged fix leaves
+	// behind when nobody runs `/gtw close`. It stops before the
+	// teardown below, so the shutdown owns the sessions from that
+	// point on — the same contract the idle-CLI reaper has.
+	stopMergedWorktreeReaper, _ := startMergedWorktreeReaper(ctx, reg, logger)
+	defer stopMergedWorktreeReaper()
+
 	// shellDispatcher owns the full shell-dispatch flow:
 	// prefix detection, framework ⏳→✅ MessageState emission,
 	// async exec, result posting.
@@ -665,6 +673,10 @@ func runDaemon(ctx context.Context, out io.Writer, deps Deps, sigCh <-chan os.Si
 	// early-return paths.
 	reaper.Stop()
 
+	// Same contract for the merged-worktree reaper: it evicts agent
+	// sessions, which the teardown below owns from here on.
+	stopMergedWorktreeReaper()
+
 	shutdownErr := ShutdownRunMulti(out, startedChannels, csFile, asFile, prCacheReg, logger, cancelProcs)
 
 	// The shutdown is only complete once every channel stopped, every
@@ -728,6 +740,30 @@ func findChatSession(chatID string) *chatsession.ChatSession {
 		}
 	}
 	return nil
+}
+
+// allMgrsSnapshot returns a copy of the per-channel manager list.
+// A background worker reads it once per scan, so a channel that
+// starts later is picked up without restarting the worker.
+func allMgrsSnapshot() []*chatsession.Manager {
+	allMgrsMu.RLock()
+	defer allMgrsMu.RUnlock()
+	return append([]*chatsession.Manager(nil), allMgrs...)
+}
+
+// startMergedWorktreeReaper starts the gtw merged-worktree worker
+// against the factory the command registry built, and returns the
+// function that stops it plus whether a worker was started at all.
+// The stop function is never nil, so the caller can defer it
+// unconditionally; a registry without the gtw factory yields a no-op
+// and started == false.
+func startMergedWorktreeReaper(ctx context.Context, reg *command.Registry, logger *slog.Logger) (func(), bool) {
+	factory, ok := reg.FindByName("gtw").(*gtw.Factory)
+	if !ok {
+		logger.Warn("run: the gtw factory is not registered — the merged-worktree reaper is off")
+		return func() {}, false
+	}
+	return factory.StartMergedWorktreeReaper(ctx, allMgrsSnapshot, logger), true
 }
 
 // buildStackOpts bundles the per-channel dependencies that

@@ -52,6 +52,16 @@ import (
 //     caller DID set a deadline, it is used directly — the
 //     caller's deadline always wins.
 func runCmd(ctx context.Context, dir, name string, args ...string) (stdout, stderr string, err error) {
+	return runCmdEnv(ctx, dir, nil, name, args...)
+}
+
+// runCmdEnv is runCmd with extra environment entries appended to
+// the child's environment. The entries are appended after the
+// platform's MSYS handling, so a caller that must keep git
+// non-interactive (`GIT_TERMINAL_PROMPT=0`) can do so without
+// changing the contract every other runner in this package relies
+// on. A nil / empty extra slice is exactly runCmd.
+func runCmdEnv(ctx context.Context, dir string, extraEnv []string, name string, args ...string) (stdout, stderr string, err error) {
 	if name == "" {
 		return "", "", errors.New("gtw: cli: empty command name")
 	}
@@ -68,7 +78,7 @@ func runCmd(ctx context.Context, dir, name string, args ...string) (stdout, stde
 	// applyMSYSEnvNoPathConv helper in exec_windows.go. On
 	// Unix/macOS the helper is a no-op (we just inherit
 	// os.Environ()), so cmd.Env stays platform-agnostic.
-	cmd.Env = applyMSYSEnvNoPathConv(os.Environ())
+	cmd.Env = append(applyMSYSEnvNoPathConv(os.Environ()), extraEnv...)
 	// fix-git-lock-file 2026-08-29: proc.New already wires
 	// SIGTERM → grace → SIGKILL via cmd.Cancel (see
 	// internal/proc.NewWith), so a cancelled `git`

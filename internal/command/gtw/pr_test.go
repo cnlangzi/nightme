@@ -3274,9 +3274,9 @@ func TestGitHubFindOpenPRForBranch_Success(t *testing.T) {
 		t.Fatalf("got %+v", pr)
 	}
 	// Argv shape: `pr list --head <head> --state open --json
-	// number,url,state --repo <owner>/<repo>`.
+	// number,url,state,headRefOid,baseRefName --repo <owner>/<repo>`.
 	want := []string{"pr", "list", "--head", "feat", "--state", "open",
-		"--json", "number,url,state", "--repo", "octocat/hello"}
+		"--json", "number,url,state,headRefOid,baseRefName", "--repo", "octocat/hello"}
 	if !equalStrings(gh.last, want) {
 		t.Fatalf("argv: got %v want %v", gh.last, want)
 	}

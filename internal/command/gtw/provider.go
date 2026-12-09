@@ -2022,9 +2022,10 @@ func (c *GitHubProvider) classifyCreatePRError(stderr string) error {
 }
 
 // FindOpenPRForBranch runs `gh pr list --head <head> --state
-// open --json number,url,state --repo <owner>/<repo>` and returns
-// the freshest matching open PR. Returns (nil, nil) on empty list
-// — the common case when the branch has never had a PR opened.
+// open --json number,url,state,headRefOid,baseRefName --repo
+// <owner>/<repo>` and returns the freshest matching open PR.
+// Returns (nil, nil) on empty list — the common case when the
+// branch has never had a PR opened.
 //
 // Error contract: known failure modes (CLI not installed) are
 // translated to ErrCLINotInstalled; everything else is wrapped
@@ -2057,8 +2058,9 @@ func (c *GitHubProvider) GetPR(ctx context.Context, owner, repo, head string) (*
 }
 
 // FindPRForBranch runs `gh pr list --head <head> --state all
-// --json number,url,state --repo <owner>/<repo>` and returns the
-// freshest PR of the branch, whatever its state.
+// --json number,url,state,headRefOid,baseRefName --repo
+// <owner>/<repo>` and returns the freshest PR of the branch,
+// whatever its state.
 //
 // The state filter is "all" on purpose: /gtw close finalizes the
 // pull request after the merge, and a merged pull request is not
@@ -2073,18 +2075,24 @@ func (c *GitHubProvider) FindPRForBranch(ctx context.Context, owner, repo, head 
 }
 
 // listPRsForBranch runs `gh pr list --head <head> --state <state>
-// --json number,url,state --repo <owner>/<repo>` and returns the
-// CLI's stdout and stderr.
+// --json number,url,state,headRefOid,baseRefName --repo
+// <owner>/<repo>` and returns the CLI's stdout and stderr.
 //
 // The three lookups differ only in the state filter: two want the
 // open pull requests, one wants every state. The error wrapping
 // stays with the callers — they do not agree on it.
+//
+// headRefOid + baseRefName ride along because a caller that tears
+// local state down after a merge has to prove two things the number
+// and the state cannot: that the pull request merged INTO the
+// default branch, and that the local branch tip is the very commit
+// the platform merged.
 func (c *GitHubProvider) listPRsForBranch(ctx context.Context, owner, repo, head, state string) (string, string, error) {
 	args := []string{
 		"pr", "list",
 		"--head", head,
 		"--state", state,
-		"--json", "number,url,state",
+		"--json", "number,url,state,headRefOid,baseRefName",
 		"--repo", owner + "/" + repo,
 	}
 	stdout, stderr, err := c.runner().Run(ctx, "gh", args...)
@@ -2134,7 +2142,8 @@ func (c *GitHubProvider) RemovePRLabel(ctx context.Context, owner, repo string, 
 }
 
 // decodeGitHubPRList decodes the JSON array `gh pr list --json
-// number,url,state` returns and picks the freshest PR in it.
+// number,url,state,headRefOid,baseRefName` returns and picks the
+// freshest PR in it.
 //
 // gh lists the PRs of a head branch newest-first, so the first
 // entry is the one a caller wants when the branch carries more than
@@ -2146,9 +2155,11 @@ func decodeGitHubPRList(stdout string) (*PR, error) {
 		return nil, nil
 	}
 	var rows []struct {
-		Number int    `json:"number"`
-		URL    string `json:"url"`
-		State  string `json:"state"`
+		Number      int    `json:"number"`
+		URL         string `json:"url"`
+		State       string `json:"state"`
+		HeadRefOid  string `json:"headRefOid"`
+		BaseRefName string `json:"baseRefName"`
 	}
 	if err := json.Unmarshal([]byte(out), &rows); err != nil {
 		return nil, fmt.Errorf("gh pr list: decode json: %w", err)
@@ -2161,7 +2172,13 @@ func decodeGitHubPRList(stdout string) (*PR, error) {
 	if state == "" {
 		state = "open"
 	}
-	return &PR{Number: row.Number, URL: row.URL, State: state}, nil
+	return &PR{
+		Number:  row.Number,
+		URL:     row.URL,
+		State:   state,
+		HeadSHA: row.HeadRefOid,
+		Base:    row.BaseRefName,
+	}, nil
 }
 
 // GetPRMergeState runs `gh pr view <number> --json
@@ -2416,15 +2433,24 @@ func (c *GitLabProvider) RemovePRLabel(ctx context.Context, owner, repo string, 
 // first entry is the one a caller wants when the branch carries
 // more than one MR. Returns (nil, nil) for an empty array — the
 // common case when the branch has no MR in the queried state.
+//
+// `sha` is the merge request's head commit and `target_branch` the
+// branch it merges into — both REST fields, so a caller can prove
+// a merge landed in the default branch and that the local tip is
+// the commit the platform merged. `glab mr list --output json` is
+// the same decoder's other caller and may omit them; empty fields
+// simply mean "the platform answer did not carry one".
 func decodeGitLabMRList(stdout string) (*PR, error) {
 	out := strings.TrimSpace(stdout)
 	if out == "" || out == "[]" {
 		return nil, nil
 	}
 	var rows []struct {
-		IID    int    `json:"iid"`
-		WebURL string `json:"web_url"`
-		State  string `json:"state"`
+		IID          int    `json:"iid"`
+		WebURL       string `json:"web_url"`
+		State        string `json:"state"`
+		SHA          string `json:"sha"`
+		TargetBranch string `json:"target_branch"`
 	}
 	if err := json.Unmarshal([]byte(out), &rows); err != nil {
 		return nil, fmt.Errorf("glab merge requests: decode json: %w", err)
@@ -2443,7 +2469,13 @@ func decodeGitLabMRList(stdout string) (*PR, error) {
 	if state == "opened" {
 		state = "open"
 	}
-	return &PR{Number: row.IID, URL: row.WebURL, State: state}, nil
+	return &PR{
+		Number:  row.IID,
+		URL:     row.WebURL,
+		State:   state,
+		HeadSHA: row.SHA,
+		Base:    row.TargetBranch,
+	}, nil
 }
 
 // GetPRMergeState runs `glab api

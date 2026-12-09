@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -127,6 +128,28 @@ func (f *Factory) SetHandlerDeps(deps HandlerDeps) {
 		deps.records = f.mgr.records
 	}
 	f.deps = deps
+}
+
+// StartMergedWorktreeReaper launches the daemon-level worker that
+// reclaims the local residue of a merged fix (worktree, branch, the
+// AgentSessions pinned to that cwd, the workspace's PR cache entry).
+//
+// mgrs hands the worker the daemon's per-channel chatsession
+// managers — the chats whose workspaces name the repositories worth
+// scanning, and whose run locks keep the worker out of a running
+// /gtw command's way. It is called once per scan, so a channel that
+// starts later is picked up without restarting the worker.
+//
+// The returned function stops the worker and waits for its goroutine.
+// It is idempotent; the loop also ends when ctx is cancelled.
+func (f *Factory) StartMergedWorktreeReaper(
+	ctx context.Context,
+	mgrs func() []*chatsession.Manager,
+	logger *slog.Logger,
+) func() {
+	r := newMergedWorktreeReaper(f.mgr, f.deps, mgrs, logger)
+	go r.loop(ctx)
+	return r.stop
 }
 
 // hookContext derives the hook context of one gtw run.

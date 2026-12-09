@@ -19,6 +19,18 @@ type GitRunner interface {
 	Run(ctx context.Context, dir string, args ...string) (stdout, stderr string, err error)
 }
 
+// nonInteractiveGitRunner is the optional capability a GitRunner
+// can implement to run one command with git's credential prompt
+// disabled. A background caller has no terminal to answer a prompt
+// on, so an unauthenticated remote must fail fast instead of
+// parking the caller until its deadline.
+//
+// A GitRunner that does not implement it (every test fake) keeps
+// working: the caller falls back to Run.
+type nonInteractiveGitRunner interface {
+	RunNonInteractive(ctx context.Context, dir string, args ...string) (stdout, stderr string, err error)
+}
+
 // ExecGitRunner is the production GitRunner: it shells out to the
 // `git` binary on PATH. dir may be empty (run in the caller's cwd);
 // otherwise it is the working directory of the spawned process.
@@ -47,6 +59,21 @@ func (ExecGitRunner) Run(ctx context.Context, dir string, args ...string) (strin
 	}
 	return recoverGitLockConflict(ctx, dir, args, stdout, stderr, err, lockPath, runGitCmd)
 }
+
+// RunNonInteractive implements nonInteractiveGitRunner: the same
+// argv, dir and capture contract as Run, with
+// `GIT_TERMINAL_PROMPT=0` appended to the child's environment so a
+// remote that wants credentials fails instead of prompting a
+// terminal the caller does not have. The index-lock recovery of Run
+// is not applied: the caller fetches, which writes no index.
+func (ExecGitRunner) RunNonInteractive(ctx context.Context, dir string, args ...string) (string, string, error) {
+	if len(args) == 0 {
+		return "", "", errors.New("gtw: git: empty argv")
+	}
+	return runCmdEnv(ctx, dir, []string{"GIT_TERMINAL_PROMPT=0"}, "git", args...)
+}
+
+var _ nonInteractiveGitRunner = ExecGitRunner{}
 
 // runGitCmd re-runs a git invocation. It is the retry hook of the
 // lock-conflict recovery.

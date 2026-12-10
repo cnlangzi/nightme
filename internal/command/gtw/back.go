@@ -572,6 +572,7 @@ func RunBackToWorktree(
 				Branch:   entry.Branch,
 				Worktree: worktreePath,
 				RepoRoot: primary,
+				ChatID:   chatID,
 				State:    StateFixing,
 			}, deps.Now)
 			if werr != nil && !errors.Is(werr, ErrGtwYmlExists) {

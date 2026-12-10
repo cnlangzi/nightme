@@ -39,8 +39,12 @@ type gtwYmlDoc struct {
 	Provider string `yaml:"provider"`
 	// InitialHead is the commit the fix branch was cut from —
 	// see Context.InitialHead.
-	InitialHead string    `yaml:"initialHead"`
-	CreatedAt   time.Time `yaml:"createdAt"`
+	InitialHead string `yaml:"initialHead"`
+	// ChatID is the chat that created the fix — see
+	// Context.ChatID. Optional: a yml written before the field
+	// existed parses with it empty.
+	ChatID    string    `yaml:"chatId"`
+	CreatedAt time.Time `yaml:"createdAt"`
 }
 
 // toYmlDoc projects a Context into the on-disk shape. We don't
@@ -55,6 +59,7 @@ func (c Context) toYmlDoc(createdAt time.Time) gtwYmlDoc {
 		Repo:        c.Repo,
 		Provider:    c.Provider,
 		InitialHead: c.InitialHead,
+		ChatID:      c.ChatID,
 		CreatedAt:   createdAt,
 	}
 }
@@ -74,6 +79,7 @@ func (d gtwYmlDoc) toContext() Context {
 		Repo:        d.Repo,
 		Provider:    d.Provider,
 		InitialHead: d.InitialHead,
+		ChatID:      d.ChatID,
 		State:       StateFixing,
 		UpdatedAt:   d.CreatedAt,
 	}

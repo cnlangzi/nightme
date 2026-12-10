@@ -236,6 +236,9 @@ func TestRunBackToWorktree_RepairsMissingYml(t *testing.T) {
 	if c.RepoRoot != repoRoot {
 		t.Errorf("repaired yml RepoRoot = %q, want %q", c.RepoRoot, repoRoot)
 	}
+	if c.ChatID != "chat-btw" {
+		t.Errorf("repaired yml ChatID = %q, want %q (the chat that jumped in)", c.ChatID, "chat-btw")
+	}
 
 	// The branch comes from the worktree listing — the extra
 	// `git branch --show-current` call is gone.

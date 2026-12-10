@@ -2149,7 +2149,21 @@ func (cs *ChatSession) DropAgentSession(as *AgentSession) {
 type DropResult struct {
 	Agent string
 	Cwd   string
+	// Err is why the session did not close cleanly: the bridge
+	// reported an error, or it never reported back at all
+	// (ErrEvictUnreported). Nil means the session is gone.
+	//
+	// A caller that is about to delete the session's working
+	// directory needs the difference: a failed close can leave the
+	// agent process running in a directory that is about to
+	// disappear.
+	Err error
 }
+
+// ErrEvictUnreported marks a session whose close goroutine never
+// reported back before the straggler bound. The pool entry is
+// dropped, but the agent process may still be running.
+var ErrEvictUnreported = errors.New("chatsession: the agent close did not report back")
 
 // evictGraceTotal bounds the close phase of
 // EvictAgentSessionsInCwd. Wedged bridges that bypass
@@ -2250,9 +2264,9 @@ func drainCloseOutcomes(closeCh <-chan evictOutcome, alive int, timedOut bool) [
 // leaked (it will exit on its own once the bridge unwedges),
 // but the pool entry is removed so the chat's view of the
 // world is consistent. The returned count includes wedged
-// ASes; the returned results slice only contains the ones
-// whose close goroutine responded before the straggler
-// timeout.
+// ASes; the returned results carry one entry per session whose
+// close was attempted, and DropResult.Err says which of them
+// did not close cleanly.
 //
 // Filtering by cwd keeps the operation scoped to a known
 // workspace; the helper does not consult cs.selectedCwd.
@@ -2277,7 +2291,7 @@ func (cs *ChatSession) EvictAgentSessionsInCwd(cwd string) (int, []DropResult) {
 
 	closeCh := make(chan evictOutcome, len(snapshot))
 	var wg sync.WaitGroup
-	alive := 0
+	var closing []*AgentSession
 	for _, as := range snapshot {
 		st := as.Status()
 		handle := as.Handle()
@@ -2288,13 +2302,14 @@ func (cs *ChatSession) EvictAgentSessionsInCwd(cwd string) (int, []DropResult) {
 			cs.DropAgentSession(as)
 			continue
 		}
-		alive++
+		closing = append(closing, as)
 		wg.Add(1)
 		go func(as *AgentSession) {
 			defer wg.Done()
 			closeCh <- evictOutcome{as: as, err: as.Close()}
 		}(as)
 	}
+	alive := len(closing)
 
 	// Phase 1 — outer timeout on the close phase. If every
 	// bridge reports back before evictGraceTotal we set
@@ -2332,12 +2347,19 @@ func (cs *ChatSession) EvictAgentSessionsInCwd(cwd string) (int, []DropResult) {
 		}
 	}
 
-	results := make([]DropResult, 0, len(outcomes))
+	results := make([]DropResult, 0, len(closing))
+	reported := make(map[*AgentSession]error, len(outcomes))
 	for _, oc := range outcomes {
-		results = append(results, DropResult{
-			Agent: oc.as.Agent,
-			Cwd:   oc.as.Cwd,
-		})
+		reported[oc.as] = oc.err
+	}
+	for _, as := range closing {
+		err, ok := reported[as]
+		if !ok {
+			// The close was attempted but never reported back —
+			// the bridge wedged past the straggler bound.
+			err = ErrEvictUnreported
+		}
+		results = append(results, DropResult{Agent: as.Agent, Cwd: as.Cwd, Err: err})
 	}
 	// The user-facing count includes wedged ASes — they
 	// were pinned to the now-gone worktree and were dropped

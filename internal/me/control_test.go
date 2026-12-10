@@ -31,6 +31,28 @@ func waitForStatus(t *testing.T, svc *Service, chatID string, phase Phase) {
 	t.Fatalf("the run is %q, want %q", svc.Snapshot(chatID).Phase, phase)
 }
 
+// waitForSettled waits until the run of a chat stops working: it has
+// ended, or it waits for the operator.
+//
+// The phase of a run is a moment, not a place: a run whose last step
+// is done goes on to the next thing and may be over before the next
+// look. An assertion about such a phase is a race — a slow machine
+// loses it. The state a run settles into is not a moment: a run that
+// waits for the operator stays there until the operator answers.
+func waitForSettled(t *testing.T, svc *Service, chatID string) Snapshot {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.Snapshot(chatID)
+		if st.Phase != PhaseRunning {
+			return st
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("the run is still %q, want it to settle", svc.Snapshot(chatID).Phase)
+	return Snapshot{}
+}
+
 // TestPause_DoesNotInterruptTheRunningStep — a pause stops the run
 // after the step it is on: that step's outcome is recorded.
 func TestPause_DoesNotInterruptTheRunningStep(t *testing.T) {
@@ -2071,7 +2093,17 @@ func TestTakeover_AMessageOfTheRunIsNotATakeover(t *testing.T) {
 	if err := op.answer("obs-1", "", ""); err != nil {
 		t.Fatalf("settle the step: %v", err)
 	}
-	waitForStatus(t, svc, "obs-1", PhaseRunning)
+	// The run goes on with its work: what the run says is not
+	// somebody taking the chat back, so the run does not stop and
+	// wait for a human. Its only step is done, so the run may well
+	// be over by now — what it must not be is paused.
+	st := waitForSettled(t, svc, "obs-1")
+	if st.Paused {
+		t.Fatalf("the message of the run paused the run: %s", st.PauseReason)
+	}
+	if st.Error != "" {
+		t.Fatalf("the run failed: %s", st.Error)
+	}
 }
 
 // TestStop_EndsTheRun — only the run's own command ends it.

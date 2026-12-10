@@ -149,3 +149,15 @@ func TestStarter_Detect_PassForRealBinary(t *testing.T) {
 		t.Errorf("Detect() error = %v, want nil", err)
 	}
 }
+
+// TestStarter_DoesNotAnnounceElicitation pins that this bridge leaves
+// the elicitation capability unannounced: the capability decides
+// whether the agent sends its questionnaires as elicitation/create
+// requests, and only the bridge that answers them may ask for it.
+func TestStarter_DoesNotAnnounceElicitation(t *testing.T) {
+	s := NewStarter("copilot", "copilot", DefaultACPArgs)
+	caps := s.acpStarter().Capabilities()
+	if _, ok := caps["elicitation"]; ok {
+		t.Errorf("capabilities = %v, want no elicitation key", caps)
+	}
+}

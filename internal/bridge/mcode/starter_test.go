@@ -112,3 +112,20 @@ func TestStarter_Start_RequiresWorkspace(t *testing.T) {
 		t.Errorf("Start() error = %v, want it to name the workspace requirement", err)
 	}
 }
+
+// TestStarter_AnnouncesElicitation pins that the handshake announces
+// the elicitation form capability: MiniMax Code picks the
+// questionnaire channel by that capability, and only a client that
+// announces it gets the questionnaires as elicitation/create
+// requests.
+func TestStarter_AnnouncesElicitation(t *testing.T) {
+	s := NewStarter("mcode", "mcode", DefaultACPArgs)
+	caps := s.acpStarter("").Capabilities()
+	elicitation, ok := caps["elicitation"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities[elicitation] = %v, want an object", caps["elicitation"])
+	}
+	if _, ok := elicitation["form"]; !ok {
+		t.Errorf("capabilities[elicitation] = %v, want a form key", elicitation)
+	}
+}

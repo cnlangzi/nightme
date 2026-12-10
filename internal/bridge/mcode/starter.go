@@ -15,11 +15,12 @@
 // Start: it opens a fresh session and closes it again when the turn
 // ends.
 //
-// No per-bridge UpdateHandler / MethodHandler is installed: MiniMax
-// Code's wire is ACP-spec conformant, and the vendor-private
-// mcode/* methods it advertises are never sent by the generic
-// bridge. See docs/bridge/mcode.md for the differences between
-// MiniMax Code's ACP surface and the generic one.
+// No per-bridge UpdateHandler is installed: MiniMax Code's wire is
+// ACP-spec conformant, and the vendor-private mcode/* methods it
+// advertises are never sent by the generic bridge. One MethodHandler
+// is installed — the one that answers MiniMax Code's questionnaires
+// over elicitation/create. See docs/bridge/mcode.md for the
+// differences between MiniMax Code's ACP surface and the generic one.
 package mcode
 
 import (
@@ -102,9 +103,9 @@ func (s *Starter) Command() string { return s.command }
 // *agent.Agent.
 //
 // The runtime state (transport / rpc / events / driver) lives inside
-// the generic acp bridge. This package adds two behaviours on top:
-// the full-access permission injection and the notification-shaped
-// session/cancel.
+// the generic acp bridge. This package adds three behaviours on top:
+// the full-access permission injection, the notification-shaped
+// session/cancel and the questionnaire channel.
 //
 // cfg.Workspace is the child's cwd and is required: nightme's CWD is
 // the project, and a child spawned without one would run in
@@ -121,6 +122,22 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: spawn: %w", s.Info().Name, err)
 	}
+	return s.attachMethodHandler(a)
+}
+
+// attachMethodHandler installs the handler that answers MiniMax
+// Code's questionnaires (elicitation/create). Tolerates a missing
+// DriverHandle so the bridge returns the live *Agent either way —
+// the questionnaires then fall back to the permission channel, which
+// is what the agent did before the capability was announced.
+func (s *Starter) attachMethodHandler(a *agent.Agent) (*agent.Agent, error) {
+	drv, ok := a.Driver().(*acp.DriverHandle)
+	if !ok {
+		cLog("Start: driver type assert failed; questionnaires disabled",
+			"type", fmt.Sprintf("%T", a.Driver()))
+		return a, nil
+	}
+	drv.SetMethodHandler(NewMethodHandler(drv.View()))
 	return a, nil
 }
 
@@ -131,12 +148,20 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 // one, the bridge's full-access posture otherwise — and the cancel
 // opt-in makes /stop send session/cancel as a notification, the shape
 // MiniMax Code registers the method under.
+//
+// The elicitation opt-in announces that the client answers form-mode
+// elicitation requests. MiniMax Code picks the questionnaire channel
+// by that capability: with it, a questionnaire arrives as one
+// elicitation/create request the chat can answer as a question card;
+// without it, every step degrades into a permission request and a
+// multi-select step is abandoned.
 func (s *Starter) acpStarter(permissionMode string) *acp.Starter {
 	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
 		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
 			return injectPermissionMode(d, permissionMode)
 		}),
 		acp.WithCancelAsNotification(),
+		acp.WithElicitation(),
 	)
 }
 

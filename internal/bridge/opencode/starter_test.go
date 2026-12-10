@@ -5,6 +5,7 @@
 package opencode
 
 import (
+	"context"
 	"os/exec"
 	"testing"
 
@@ -67,5 +68,17 @@ func TestStarter_Detect_PassForRealBinary(t *testing.T) {
 	s := NewStarter("opencode", "opencode", nil)
 	if err := s.Detect(); err != nil {
 		t.Errorf("Detect() error = %v, want nil", err)
+	}
+}
+
+// TestStarter_DoesNotAnnounceElicitation pins that this bridge leaves
+// the elicitation capability unannounced: the capability decides
+// whether the agent sends its questionnaires as elicitation/create
+// requests, and only the bridge that answers them may ask for it.
+func TestStarter_DoesNotAnnounceElicitation(t *testing.T) {
+	s := NewStarter("opencode", "opencode", []string{"acp"})
+	caps := s.acpStarter(context.Background(), agent.StartConfig{}).Capabilities()
+	if _, ok := caps["elicitation"]; ok {
+		t.Errorf("capabilities = %v, want no elicitation key", caps)
 	}
 }

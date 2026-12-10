@@ -116,6 +116,8 @@ CLI 保持自己的默认行为。
 | `session_end` | A→C | EventAgentDone{ExitCode:0} |
 | `initialize` / `session/new` / `session/prompt` | C→A echo | 忽略（PTY echo 兜底）|
 
+`elicitation/create` 不在上表里：通用层不认这个 method，声明了 elicitation 能力的 bridge 自己装 `MethodHandler` 应答（见 §6.2）。
+
 ### 2.3 vendor-private → UpdateHandler / MethodHandler 扩展点
 
 只有**vendor 私有协议**（ACP spec + 通用 vendor 扩展**之外**的）才走扩展点。例如：
@@ -329,6 +331,10 @@ driver.SetConfigOption(id, value string) (json.RawMessage, error)
 // StarterOpt：构造时的行为开关
 acp.WithSessionIDHook(fn OnSessionID) StarterOpt
 acp.WithCancelAsNotification() StarterOpt
+acp.WithElicitation() StarterOpt
+
+// Starter：声明该 starter 会 announce 的能力集
+starter.Capabilities() map[string]any
 ```
 
 **Lifetime 约束**：`SetXxxHandler` 必须在 readPump 观察到第一个相关事件**之前**调用；调用之后改 handler 仍然 race-safe（atomic.Pointer），但事件已经 race 过了。建议在 `Starter.Start()` 返回后立即 set。
@@ -344,6 +350,28 @@ ACP spec 把 `session/cancel` 定义为 notification。有些 agent 严格按 sp
 `WithCancelAsNotification()` 让 `Stop()` 改发 notification（帧里没有 `id`）：没有应答可等，也够不到 SIGINT 兜底。opt-in **默认关闭**，其他 agent 的 `Stop()` 行为不变。
 
 用它的包装层：`internal/bridge/mcode`（mcode 把 `session/cancel` 注册为 notification）。
+
+### 6.2 elicitation opt-in
+
+`initialize` 的 `clientCapabilities` 里有一项 `elicitation`：
+
+```json
+{"clientCapabilities":{"fs":{...},"terminal":false,"elicitation":{"form":{}}}}
+```
+
+声明了 `elicitation.form` 的 agent 会改用 **elicitation/create** 通道发问卷：一次请求带全部字段（多选、自由文本、required 都在 `requestedSchema` 里）。没声明的 agent 走自己的降级通道（通常是每个字段一次权限请求）。
+
+opt-in 是 **每个 bridge 自己决定** 的：
+
+```go
+acp.WithElicitation() StarterOpt
+```
+
+opt-in **默认关闭**，不打开的 bridge 的 `initialize` 负载与打开之前完全一致。打开它的 bridge 必须自己应答 `elicitation/create` —— 通用层不认识这个 method，它会落到 `SetMethodHandler` 装的那个 handler（见 §2.3），handler 答不了的请求要让 mcode 这类 agent 退回自己的降级通道（用 JSON-RPC error 应答，不是 decline）。
+
+`Starter.Capabilities()` 返回该 starter 会声明的能力集，便于断言某个包装层有没有打开这个 opt-in。
+
+用它的包装层：`internal/bridge/mcode`（mcode 的问卷走这条通道）。
 
 ---
 

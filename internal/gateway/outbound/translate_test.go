@@ -426,6 +426,90 @@ func TestTranslate_EventPermission_ApprovalCard(t *testing.T) {
 	}
 }
 
+// TestTranslate_EventPermission_OptionIDs — the button shows the
+// agent's label, the click answers with the option id.
+func TestTranslate_EventPermission_OptionIDs(t *testing.T) {
+	msg, ok := Translate("chat1", agent.AgentEvent{
+		Kind: agent.EventAgentPermission,
+		Permission: &agent.AgentPermissionRequest{
+			Tool:      "Bash",
+			Action:    "run ls",
+			Options:   []string{"Allow once", "Deny"},
+			OptionIDs: []string{"allow-once", "deny"},
+			Kind:      agent.PermissionKindApproval,
+		},
+	})
+	if !ok || msg.Choice == nil {
+		t.Fatal("want OutChoice")
+	}
+	if len(msg.Choice.Options) != 2 {
+		t.Fatalf("Options = %v, want 2", msg.Choice.Options)
+	}
+	if msg.Choice.Options[0].Label != "Allow once" || msg.Choice.Options[1].Label != "Deny" {
+		t.Errorf("labels = %v, want the agent's wording", msg.Choice.Options)
+	}
+	if msg.Choice.Options[0].ID != "allow-once" || msg.Choice.Options[1].ID != "deny" {
+		t.Errorf("ids = %v, want the option ids", msg.Choice.Options)
+	}
+}
+
+// TestTranslate_EventPermission_OptionIDsFallback — an agent that
+// offers no ids (or a mismatched list) is answered with the label.
+func TestTranslate_EventPermission_OptionIDsFallback(t *testing.T) {
+	tests := []struct {
+		name string
+		ids  []string
+		want []string
+	}{
+		{name: "no ids", ids: nil, want: []string{"Allow once", "Deny"}},
+		{name: "idless option", ids: []string{"", "deny"}, want: []string{"Allow once", "deny"}},
+		{name: "mismatched ids", ids: []string{"allow-once"}, want: []string{"Allow once", "Deny"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, ok := Translate("chat1", agent.AgentEvent{
+				Kind: agent.EventAgentPermission,
+				Permission: &agent.AgentPermissionRequest{
+					Tool:      "Bash",
+					Options:   []string{"Allow once", "Deny"},
+					OptionIDs: tc.ids,
+					Kind:      agent.PermissionKindApproval,
+				},
+			})
+			if !ok || msg.Choice == nil {
+				t.Fatal("want OutChoice")
+			}
+			for i, opt := range msg.Choice.Options {
+				if opt.ID != tc.want[i] {
+					t.Errorf("option %d = %+v, want id %q", i, opt, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// TestTranslate_EventPermission_BodyWithoutAction — a request that
+// describes no action has nothing to separate from the tool name.
+func TestTranslate_EventPermission_BodyWithoutAction(t *testing.T) {
+	msg, ok := Translate("chat1", agent.AgentEvent{
+		Kind: agent.EventAgentPermission,
+		Permission: &agent.AgentPermissionRequest{
+			Tool:    "tokio-tungstenite 这条依赖线怎么走？",
+			Options: []string{"继续"},
+			Kind:    agent.PermissionKindApproval,
+		},
+	})
+	if !ok || msg.Choice == nil {
+		t.Fatal("want OutChoice")
+	}
+	if msg.Choice.Body != "tokio-tungstenite 这条依赖线怎么走？" {
+		t.Errorf("Body = %q, want the tool alone", msg.Choice.Body)
+	}
+	if strings.Contains(msg.Choice.Body, ": ") {
+		t.Errorf("Body = %q, want no dangling separator", msg.Choice.Body)
+	}
+}
+
 func TestTranslate_EventPermissionSettled_PatchesCard(t *testing.T) {
 	msg, ok := Translate("chat1", agent.AgentEvent{
 		Kind: agent.EventAgentPermissionSettled,

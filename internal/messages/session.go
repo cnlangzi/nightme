@@ -278,8 +278,9 @@ const (
 )
 
 // ChoiceOption is one selectable answer. ID is what comes back on
-// pick (permission: the option label; gtw: act:/gtw/...). Emoji is
-// an optional identity (gtw reaction key), not button chrome.
+// pick (permission: the id the agent asked for, or the label when
+// the bridge offers no ids; gtw: act:/gtw/...). Emoji is an optional
+// identity (gtw reaction key), not button chrome.
 type ChoiceOption struct {
 	ID    string
 	Label string

@@ -72,8 +72,9 @@ const (
 	mergedReaperCandidateTimeout = 90 * time.Second
 )
 
-// The five states the worker reports to the owning chat. Each names
-// something only a human can resolve.
+// The five faults the worker tells the owning chat about. The
+// constants are the category: the dedup key and the log use them,
+// and the notice shows the scene's own error text instead.
 //
 // Everything else is a state, not an event, and stays in the log: a
 // clean reap, a branch that is not merged, a worktree that is still
@@ -86,28 +87,14 @@ const (
 	reasonEvictFailed        = "工作树里的 agent 会话没能停止"
 )
 
-// reaperAdvice is what the owning chat can do about each reason.
-var reaperAdvice = map[string]string{
-	reasonDirty:              "先在工作树里提交或丢弃改动；也可以直接运行 `/gtw close`",
-	reasonLocalCommits:       "确认这些提交是否还要保留：推送它们，或直接运行 `/gtw close`",
-	reasonRemoveFailed:       "工作树可能还被占用（运行中的 agent、未跟踪文件）；处理后重试，或直接运行 `/gtw close`",
-	reasonBranchDeleteFailed: "该分支可能仍被另一个工作树检出；解除后重试，或手动 `git branch -D`",
-	reasonEvictFailed:        "有 agent 会话没能停止；手动结束后重试，或直接运行 `/gtw close`",
-}
+// reaperNoticeHeader is the only fixed line of a notice. A notice
+// exists only when a cleanup did not finish, so the line states
+// that result.
+const reaperNoticeHeader = "🧹 NightMe worktree cleanup failed"
 
-// adviceBranchLeftBehind is the advice for a branch that outlived
-// its worktree: `/gtw close` reads the worktree's state file, which
-// is gone with the directory, so the branch is the user's to remove.
-const adviceBranchLeftBehind = "分支仍在本地（含 PR 之外的提交）：确认后手动 `git branch -D`"
-
-// reaperNoticeHeader opens every notice the worker sends. It is a
-// fixed string so the chat can tell a background task's report apart
-// from an answer to the message the user just sent.
-const reaperNoticeHeader = "🧹 NightMe 后台清理 · 自动任务，无需回复"
-
-// reaperNoticeDisclaimer says what the message is not: an answer to
-// whatever the user wrote last.
-const reaperNoticeDisclaimer = "这不是对你上一条消息的回复"
+// reaperNoticeDetailLines is how many lines of a command's output
+// the notice keeps. Git puts the reason on the last lines.
+const reaperNoticeDetailLines = 5
 
 // ReaperDeps are the daemon-wide resources the merged-worktree
 // reaper reads beyond the gtw package's own dependencies.
@@ -129,18 +116,17 @@ type ReaperDeps struct {
 	ASFile *registry.AgentSessionFile
 }
 
-// reaperFault is one thing the worker could not do, in a form the
-// owning chat can read.
+// reaperFault is one cleanup the worker could not finish.
+// reason is the category the dedup key and the log use. detail is
+// the error text the notice shows: the command output from the
+// scene, or a statement of the two tips when the scene has no
+// command output.
 type reaperFault struct {
 	owner    string
 	worktree string
 	branch   string
 	reason   string
-	// advice is what the chat can do about it. Empty means the
-	// reason's standing advice; a fault whose remedy differs from
-	// the standing one — a branch that outlived its worktree —
-	// carries its own.
-	advice string
+	detail   string
 }
 
 type mergedWorktreeReaper struct {
@@ -815,9 +801,9 @@ func (r *mergedWorktreeReaper) processCandidate(
 	worktree := cand.entry.Path
 	branch := cand.snap.Branch
 
-	merged, blocked, tip := r.mergedIntoDefault(ctx, cand, def)
+	merged, blocked, tip, detail := r.mergedIntoDefault(ctx, cand, def)
 	if blocked != "" {
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: blocked})
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: blocked, detail: detail})
 		return
 	}
 	if !merged {
@@ -832,7 +818,11 @@ func (r *mergedWorktreeReaper) processCandidate(
 		return
 	}
 	if strings.TrimSpace(out) != "" {
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonDirty})
+		r.addFault(reaperFault{
+			owner: owner, worktree: worktree, branch: branch,
+			reason: reasonDirty,
+			detail: sceneText(out),
+		})
 		return
 	}
 
@@ -849,7 +839,11 @@ func (r *mergedWorktreeReaper) processCandidate(
 		return
 	}
 	if now != tip {
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonLocalCommits})
+		r.addFault(reaperFault{
+			owner: owner, worktree: worktree, branch: branch,
+			reason: reasonLocalCommits,
+			detail: provenTipDetail(now, tip),
+		})
 		return
 	}
 	if r.chatInside(worktree, sessions) {
@@ -862,9 +856,9 @@ func (r *mergedWorktreeReaper) processCandidate(
 // mergedIntoDefault reports whether the candidate's branch landed in
 // the default branch, and — when the merge is confirmed but the
 // local branch cannot be proven to hold nothing extra — the reason
-// that blocks the teardown. The third result is the commit the proof
-// was taken against; the teardown deletes the branch only while it
-// still points there.
+// that blocks the teardown and the error text naming the two tips.
+// The third result is the commit the proof was taken against; the
+// teardown deletes the branch only while it still points there.
 //
 // Two independent proofs, either of which is enough:
 //
@@ -881,7 +875,7 @@ func (r *mergedWorktreeReaper) processCandidate(
 // closed, and a base that is not the default branch all fall through
 // to the git proof without a word to the chats: none of them says the
 // work is merged.
-func (r *mergedWorktreeReaper) mergedIntoDefault(ctx context.Context, cand reaperCandidate, def string) (bool, string, string) {
+func (r *mergedWorktreeReaper) mergedIntoDefault(ctx context.Context, cand reaperCandidate, def string) (bool, string, string, string) {
 	repoRoot := cand.snap.RepoRoot
 	branch := cand.snap.Branch
 
@@ -891,12 +885,12 @@ func (r *mergedWorktreeReaper) mergedIntoDefault(ctx context.Context, cand reape
 			if err != nil {
 				r.logger.Warn("gtw: merged-worktree reaper could not read the local branch tip",
 					"branch", branch, "repo", repoRoot, "err", err)
-				return false, "", ""
+				return false, "", "", ""
 			}
 			if tip == pr.HeadSHA {
-				return true, "", tip
+				return true, "", tip, ""
 			}
-			return false, reasonLocalCommits, ""
+			return false, reasonLocalCommits, "", provenTipDetail(tip, pr.HeadSHA)
 		}
 	}
 
@@ -904,18 +898,18 @@ func (r *mergedWorktreeReaper) mergedIntoDefault(ctx context.Context, cand reape
 	if err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not read the local branch tip",
 			"branch", branch, "repo", repoRoot, "err", err)
-		return false, "", ""
+		return false, "", "", ""
 	}
 	ancestor, err := r.isAncestorOfDefault(ctx, repoRoot, branch, def)
 	if err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not run the ancestry proof",
 			"branch", branch, "repo", repoRoot, "default", def, "err", err)
-		return false, "", ""
+		return false, "", "", ""
 	}
 	if ancestor {
-		return true, "", tip
+		return true, "", tip, ""
 	}
-	return false, "", ""
+	return false, "", "", ""
 }
 
 func (r *mergedWorktreeReaper) branchTip(ctx context.Context, dir, branch string) (string, error) {
@@ -995,15 +989,23 @@ func (r *mergedWorktreeReaper) reap(
 
 	if failed := r.evictSessions(worktree, sessions); len(failed) > 0 {
 		r.logger.Warn("gtw: merged-worktree reaper could not stop every agent session in the worktree",
-			"worktree", worktree, "cwds", failed)
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonEvictFailed})
+			"worktree", worktree, "cwds", sessionCloseCwds(failed))
+		r.addFault(reaperFault{
+			owner: owner, worktree: worktree, branch: branch,
+			reason: reasonEvictFailed,
+			detail: sessionCloseDetail(failed),
+		})
 		return
 	}
 
 	if err := WorktreeRemove(ctx, repo.primary, worktree, false, r.deps.Git); err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not remove the worktree",
 			"worktree", worktree, "branch", branch, "err", err)
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonRemoveFailed})
+		r.addFault(reaperFault{
+			owner: owner, worktree: worktree, branch: branch,
+			reason: reasonRemoveFailed,
+			detail: worktreeRemoveDetail(err),
+		})
 		return
 	}
 
@@ -1017,20 +1019,23 @@ func (r *mergedWorktreeReaper) reap(
 	if now != tip {
 		r.logger.Warn("gtw: merged-worktree reaper left a branch that moved past the proven commit",
 			"worktree", worktree, "branch", branch, "proven", tip, "tip", now)
+		// The worktree is already gone, so there is no git error
+		// to quote. The notice states the two tips instead.
 		r.addFault(reaperFault{
 			owner: owner, worktree: worktree, branch: branch,
 			reason: reasonLocalCommits,
-			// The worktree is gone, and with it the state file
-			// `/gtw close` reads. The branch is the user's to
-			// remove.
-			advice: adviceBranchLeftBehind,
+			detail: branchLeftInPlaceDetail(now, tip),
 		})
 		return
 	}
 	if _, stderr, err := r.deps.Git.Run(ctx, repo.primary, "branch", "-D", branch); err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not delete the branch",
 			"worktree", worktree, "branch", branch, "err", err, "stderr", strings.TrimSpace(stderr))
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonBranchDeleteFailed})
+		r.addFault(reaperFault{
+			owner: owner, worktree: worktree, branch: branch,
+			reason: reasonBranchDeleteFailed,
+			detail: gitFailureDetail(stderr, err),
+		})
 		r.remember(pendingTeardown{primary: repo.primary, worktree: worktree, branch: branch, tip: tip, owner: owner})
 		return
 	}
@@ -1046,12 +1051,12 @@ func (r *mergedWorktreeReaper) reap(
 // from `<worktree>/internal` holds a live CLI whose cwd disappears
 // with the directory.
 //
-// It returns the cwds whose sessions did not close cleanly. The
-// eviction drops the pool entry either way, so the outcome is read
-// from the eviction's own report — a session whose bridge refused
-// to close may still have a live process in the directory the
-// teardown is about to delete.
-func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatsession.ChatSession) []string {
+// It returns the sessions that did not close cleanly. The eviction
+// drops the pool entry either way, so the outcome is read from the
+// eviction's own report — a session whose bridge refused to close
+// may still have a live process in the directory the teardown is
+// about to delete.
+func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatsession.ChatSession) []sessionCloseFailure {
 	cwds := []string{worktree}
 	seen := map[string]struct{}{pathutil.Clean(worktree): {}}
 	if pool := r.pool(); pool != nil {
@@ -1067,8 +1072,7 @@ func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatse
 			cwds = append(cwds, as.Cwd)
 		}
 	}
-	var failed []string
-	failedSeen := map[string]struct{}{}
+	var failed []sessionCloseFailure
 	for _, cwd := range cwds {
 		for _, cs := range sessions {
 			if cs == nil {
@@ -1081,15 +1085,44 @@ func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatse
 				}
 				r.logger.Warn("gtw: merged-worktree reaper could not stop an agent session",
 					"cwd", cwd, "agent", res.Agent, "err", res.Err)
-				if _, dup := failedSeen[cwd]; dup {
-					continue
-				}
-				failedSeen[cwd] = struct{}{}
-				failed = append(failed, cwd)
+				failed = append(failed, sessionCloseFailure{agent: res.Agent, cwd: cwd, err: res.Err})
 			}
 		}
 	}
 	return failed
+}
+
+// sessionCloseFailure is one agent session evictSessions could not
+// stop. cwd is what the summary log lists; the notice quotes agent
+// and err.
+type sessionCloseFailure struct {
+	agent string
+	cwd   string
+	err   error
+}
+
+func sessionCloseCwds(failed []sessionCloseFailure) []string {
+	var cwds []string
+	seen := map[string]struct{}{}
+	for _, f := range failed {
+		if _, ok := seen[f.cwd]; ok {
+			continue
+		}
+		seen[f.cwd] = struct{}{}
+		cwds = append(cwds, f.cwd)
+	}
+	return cwds
+}
+
+func sessionCloseDetail(failed []sessionCloseFailure) string {
+	var b strings.Builder
+	for i, f := range failed {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%s: %s", f.agent, f.err)
+	}
+	return b.String()
 }
 
 // clearPRCache drops every workspace entry the registry holds inside
@@ -1164,7 +1197,11 @@ func (r *mergedWorktreeReaper) retryOne(ctx context.Context, p pendingTeardown, 
 		if _, stderr, err := r.deps.Git.Run(ctx, p.primary, "branch", "-D", p.branch); err != nil {
 			r.logger.Warn("gtw: merged-worktree reaper could not delete a pending branch",
 				"repo", p.primary, "branch", p.branch, "err", err, "stderr", strings.TrimSpace(stderr))
-			r.addFault(reaperFault{owner: p.owner, worktree: p.worktree, branch: p.branch, reason: reasonBranchDeleteFailed})
+			r.addFault(reaperFault{
+				owner: p.owner, worktree: p.worktree, branch: p.branch,
+				reason: reasonBranchDeleteFailed,
+				detail: gitFailureDetail(stderr, err),
+			})
 			return false
 		}
 	}
@@ -1184,9 +1221,6 @@ func (r *mergedWorktreeReaper) addFault(f reaperFault) {
 		r.logger.Warn("gtw: merged-worktree reaper left a merged worktree in place",
 			"worktree", f.worktree, "branch", f.branch, "reason", f.reason)
 		return
-	}
-	if f.advice == "" {
-		f.advice = reaperAdvice[f.reason]
 	}
 	r.mu.Lock()
 	r.faults = append(r.faults, f)
@@ -1287,23 +1321,110 @@ func (r *mergedWorktreeReaper) chatByID(chatID string) *chatsession.ChatSession 
 	return nil
 }
 
-// renderReaperNotice renders the faults of one chat as a single
-// background-task message.
+// sceneText is command output carried into a notice. A trailing
+// newline only terminates the last line. Whitespace-only output is
+// empty so the caller can fall back to the error string.
+func sceneText(s string) string {
+	text := strings.TrimRight(s, "\n")
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	return text
+}
+
+// gitFailureDetail is the error text of a failed git command: its
+// stderr, or the underlying error when stderr is empty.
+func gitFailureDetail(stderr string, err error) string {
+	if text := sceneText(stderr); text != "" {
+		return text
+	}
+	if err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// worktreeRemoveDetail reads the git stderr WorktreeRemove captured.
+// The wrapper's own Error string adds a prefix the user did not see
+// from git, so the notice quotes Stderr, then the underlying error.
+func worktreeRemoveDetail(err error) string {
+	var we *WorktreeError
+	if errors.As(err, &we) {
+		if text := gitFailureDetail(we.Stderr, we.Err); text != "" {
+			return text
+		}
+	}
+	return gitFailureDetail("", err)
+}
+
+func provenTipDetail(now, proven string) string {
+	return fmt.Sprintf("now %s, proven %s", now, proven)
+}
+
+func branchLeftInPlaceDetail(now, proven string) string {
+	return fmt.Sprintf("worktree already removed; branch left in place — it moved past the commit the cleanup was proven against (now %s, proven %s)", now, proven)
+}
+
+// renderReaperNotice renders one chat's faults as a single message.
+// Faults that share an error text are one block: the text, then the
+// branches it blocked. The text is the tail of the scene's output.
 func renderReaperNotice(faults []reaperFault) string {
 	var b strings.Builder
-	b.WriteString(reaperNoticeHeader + "\n")
-	b.WriteString(reaperNoticeDisclaimer + "\n")
+	b.WriteString(reaperNoticeHeader)
+	b.WriteByte('\n')
+
+	type group struct {
+		detail   string
+		branches []string
+	}
+	var groups []group
+	at := make(map[string]int, len(faults))
 	for _, f := range faults {
-		advice := f.advice
-		if advice == "" {
-			advice = reaperAdvice[f.reason]
+		detail := reaperDetailTail(f.detail, reaperNoticeDetailLines)
+		i, ok := at[detail]
+		if !ok {
+			i = len(groups)
+			at[detail] = i
+			groups = append(groups, group{detail: detail})
 		}
-		fmt.Fprintf(&b, "\n→ 分支: %s\n", f.branch)
-		fmt.Fprintf(&b, "→ 工作树: %s\n", f.worktree)
-		fmt.Fprintf(&b, "→ 原因: %s\n", f.reason)
-		fmt.Fprintf(&b, "→ 建议: %s\n", advice)
+		groups[i].branches = append(groups[i].branches, f.branch)
+	}
+	for _, g := range groups {
+		b.WriteByte('\n')
+		writeReaperDetail(&b, g.detail)
+		for _, branch := range g.branches {
+			b.WriteString("→ ")
+			b.WriteString(branch)
+			b.WriteByte('\n')
+		}
 	}
 	return b.String()
+}
+
+// A multi-line error is indented so the branch lines under it stay
+// distinct from the command output.
+func writeReaperDetail(b *strings.Builder, detail string) {
+	lines := strings.Split(detail, "\n")
+	prefix := ""
+	if len(lines) > 1 {
+		prefix = "  "
+	}
+	for _, line := range lines {
+		b.WriteString(prefix)
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+}
+
+func reaperDetailTail(text string, n int) string {
+	if text == "" || n <= 0 {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) <= n {
+		return text
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
 }
 
 // chatsInRepo returns the chats whose workspace sits in the

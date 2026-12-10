@@ -38,21 +38,26 @@ type reaperWorktree struct {
 type reaperGit struct {
 	mu sync.Mutex
 
-	calls             []string
-	nonInteractive    []string
-	deadlineOnFetch   bool
-	worktrees         []reaperWorktree
-	statusResp        string
-	defaultBranch     string
-	remoteURL         string
-	revParseTip       string
-	revParseSeq       []string
-	revParseErr       error
-	ancestorErr       error
-	fetchErr          error
-	worktreeRemoveErr error
-	branchDeleteErr   error
-	branchExists      bool
+	calls                []string
+	nonInteractive       []string
+	deadlineOnFetch      bool
+	worktrees            []reaperWorktree
+	statusResp           string
+	defaultBranch        string
+	remoteURL            string
+	revParseTip          string
+	revParseSeq          []string
+	revParseErr          error
+	ancestorErr          error
+	fetchErr             error
+	worktreeRemoveErr    error
+	worktreeRemoveStderr string
+	branchDeleteErr      error
+	branchDeleteStderr   string
+	branchExists         bool
+	// statusByDir overrides statusResp for one worktree, so two
+	// dirty worktrees can fail with different porcelain.
+	statusByDir map[string]string
 
 	// gitDir is what `rev-parse --absolute-git-dir` answers: the
 	// git directory of the linked worktree.
@@ -88,7 +93,7 @@ func (g *reaperGit) RunNonInteractive(ctx context.Context, dir string, args ...s
 	return g.respond(dir, args)
 }
 
-func (g *reaperGit) respond(_ string, args []string) (string, string, error) {
+func (g *reaperGit) respond(dir string, args []string) (string, string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	switch {
@@ -111,15 +116,18 @@ func (g *reaperGit) respond(_ string, args []string) (string, string, error) {
 		if g.worktreeRemoveErr == nil && len(args) >= 3 {
 			g.dropWorktree(args[len(args)-1])
 		}
-		return "", "", g.worktreeRemoveErr
+		return "", g.worktreeRemoveStderr, g.worktreeRemoveErr
 	case len(args) >= 2 && args[0] == "branch" && args[1] == "-D":
-		return "", "", g.branchDeleteErr
+		return "", g.branchDeleteStderr, g.branchDeleteErr
 	case len(args) >= 1 && args[0] == "show-ref":
 		if !g.branchExists {
 			return "", "", errors.New("exit status 1")
 		}
 		return "", "", nil
 	case gitSubcommand(args) == "status":
+		if s, ok := g.statusByDir[dir]; ok {
+			return s, "", nil
+		}
 		return g.statusResp, "", nil
 	case len(args) >= 1 && args[0] == "symbolic-ref":
 		return g.defaultBranch + "\n", "", nil
@@ -393,7 +401,8 @@ func (r *reaperRig) notifications() []messages.OutboundMessage {
 }
 
 // assertNotice checks the shape every notice the worker sends has:
-// an orphan reply that says what it is.
+// one orphan reply whose first line is the cleanup-failed header
+// and whose body is the scene's error text, not a category or a guess.
 func assertNotice(t *testing.T, m messages.OutboundMessage) {
 	t.Helper()
 	if m.Kind != messages.OutReply {
@@ -402,11 +411,30 @@ func assertNotice(t *testing.T, m messages.OutboundMessage) {
 	if m.ReplyTo != "" {
 		t.Errorf("ReplyTo = %q, want an orphan reply", m.ReplyTo)
 	}
-	if !strings.HasPrefix(m.Text, reaperNoticeHeader+"\n") {
-		t.Errorf("the notice does not open with the background-task header:\n%s", m.Text)
+	lines := strings.Split(m.Text, "\n")
+	if lines[0] != reaperNoticeHeader {
+		t.Errorf("notice first line = %q, want %q\n%s", lines[0], reaperNoticeHeader, m.Text)
 	}
-	if !strings.Contains(m.Text, reaperNoticeDisclaimer) {
-		t.Errorf("the notice does not say it is not a reply:\n%s", m.Text)
+	if len(lines) < 2 || lines[1] != "" {
+		t.Errorf("the notice has a second header line:\n%s", m.Text)
+	}
+	for _, banned := range []string{
+		"no reply needed",
+		reasonDirty,
+		reasonLocalCommits,
+		reasonRemoveFailed,
+		reasonBranchDeleteFailed,
+		reasonEvictFailed,
+		"/gtw close",
+		"git branch -D",
+		"工作树:",
+		"原因:",
+		"建议:",
+		"分支:",
+	} {
+		if strings.Contains(m.Text, banned) {
+			t.Errorf("the notice contains %q:\n%s", banned, m.Text)
+		}
 	}
 }
 
@@ -754,8 +782,15 @@ func TestMergedWorktreeReaper_LeavesABranchThatMovedPastTheProof(t *testing.T) {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
 	assertNotice(t, sends[0])
-	if !strings.Contains(sends[0].Text, reasonLocalCommits) {
-		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
+	proven := rig.git.revParseTip
+	now := "4444444444444444444444444444444444444444"
+	for _, want := range []string{rig.branch, "now " + now, "proven " + proven} {
+		if !strings.Contains(sends[0].Text, want) {
+			t.Errorf("notification text missing %q:\n%s", want, sends[0].Text)
+		}
+	}
+	if strings.Contains(sends[0].Text, rig.worktree) {
+		t.Errorf("the notice names the worktree path:\n%s", sends[0].Text)
 	}
 }
 
@@ -834,8 +869,10 @@ func (f *failingEmitter) Send(context.Context, messages.OutboundMessage) (string
 // saw — nothing may be removed, and the owning chat hears about it.
 func TestMergedWorktreeReaper_PlatformHeadMismatch(t *testing.T) {
 	rig := newReaperRig(t)
+	proven := rig.git.revParseTip
 	rig.mergedPR()
-	rig.git.revParseTip = "3333333333333333333333333333333333333333"
+	now := "3333333333333333333333333333333333333333"
+	rig.git.revParseTip = now
 
 	rig.scan()
 
@@ -845,10 +882,13 @@ func TestMergedWorktreeReaper_PlatformHeadMismatch(t *testing.T) {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
 	assertNotice(t, sends[0])
-	for _, want := range []string{rig.branch, rig.worktree, reasonLocalCommits, "/gtw close"} {
+	for _, want := range []string{rig.branch, "now " + now, "proven " + proven} {
 		if !strings.Contains(sends[0].Text, want) {
 			t.Errorf("notification text missing %q:\n%s", want, sends[0].Text)
 		}
+	}
+	if strings.Contains(sends[0].Text, rig.worktree) {
+		t.Errorf("the notice names the worktree path:\n%s", sends[0].Text)
 	}
 }
 
@@ -950,8 +990,13 @@ func TestMergedWorktreeReaper_DirtyWorktreeGate(t *testing.T) {
 		t.Fatalf("notifications = %d, want exactly 1 across two scans: %+v", len(sends), sends)
 	}
 	assertNotice(t, sends[0])
-	if !strings.Contains(sends[0].Text, reasonDirty) {
-		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
+	for _, want := range []string{"   M foo.go\n", "  ?? untracked.txt\n", "→ " + rig.branch} {
+		if !strings.Contains(sends[0].Text, want) {
+			t.Errorf("notification text missing %q:\n%s", want, sends[0].Text)
+		}
+	}
+	if strings.Contains(sends[0].Text, rig.worktree) {
+		t.Errorf("the notice names the worktree path:\n%s", sends[0].Text)
 	}
 }
 
@@ -1285,7 +1330,8 @@ func TestMergedWorktreeReaper_AggregatesTheFaultsOfOneChat(t *testing.T) {
 	rig.mergedPR()
 	rig.git.statusResp = " M foo.go\n"
 
-	second := rig.addWorktree("43-fix-other", reaperChatID)
+	secondBranch := "43-fix-other"
+	second := rig.addWorktree(secondBranch, reaperChatID)
 
 	rig.scan()
 
@@ -1294,10 +1340,16 @@ func TestMergedWorktreeReaper_AggregatesTheFaultsOfOneChat(t *testing.T) {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
 	assertNotice(t, sends[0])
-	for _, want := range []string{rig.branch, second} {
-		if !strings.Contains(sends[0].Text, want) {
-			t.Errorf("the notice does not mention %q:\n%s", want, sends[0].Text)
+	if strings.Count(sends[0].Text, " M foo.go") != 1 {
+		t.Errorf("the shared error text was repeated:\n%s", sends[0].Text)
+	}
+	for _, branch := range []string{rig.branch, secondBranch} {
+		if strings.Count(sends[0].Text, "→ "+branch) != 1 {
+			t.Errorf("the notice does not list %q once:\n%s", branch, sends[0].Text)
 		}
+	}
+	if strings.Contains(sends[0].Text, second) || strings.Contains(sends[0].Text, rig.worktree) {
+		t.Errorf("the notice names a worktree path:\n%s", sends[0].Text)
 	}
 }
 
@@ -1338,14 +1390,15 @@ func (r *reaperRig) addWorktreeAt(branch, path, chatID string) string {
 }
 
 // TestMergedWorktreeReaper_DedupesTheSameFault: an unresolved fault
-// is reported once. A worktree that comes back dirty after a clean
-// reap is news again.
+// is reported once, even when the error text changes. A worktree
+// that comes back dirty after a clean reap is news again.
 func TestMergedWorktreeReaper_DedupesTheSameFault(t *testing.T) {
 	rig := newReaperRig(t)
 	rig.mergedPR()
 	rig.git.statusResp = " M foo.go\n"
 
 	rig.scan()
+	rig.git.statusResp = " M other.go\n"
 	rig.scan()
 	rig.scan()
 
@@ -1540,8 +1593,15 @@ func TestMergedWorktreeReaper_WorktreeRemoveFails(t *testing.T) {
 	if len(sends) != 1 {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
-	if !strings.Contains(sends[0].Text, reasonRemoveFailed) {
-		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
+	assertNotice(t, sends[0])
+	if !strings.Contains(sends[0].Text, "\nexit status 128\n") {
+		t.Errorf("the notification does not quote the empty-stderr fallback:\n%s", sends[0].Text)
+	}
+	if strings.Contains(sends[0].Text, "\n  exit status 128\n") {
+		t.Errorf("a one-line error was indented:\n%s", sends[0].Text)
+	}
+	if !strings.Contains(sends[0].Text, "→ "+rig.branch) {
+		t.Errorf("the notification does not name the branch:\n%s", sends[0].Text)
 	}
 
 	rig.git.worktreeRemoveErr = nil
@@ -1573,8 +1633,12 @@ func TestMergedWorktreeReaper_BranchDeleteFails(t *testing.T) {
 	if len(sends) != 1 {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
-	if !strings.Contains(sends[0].Text, reasonBranchDeleteFailed) {
-		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
+	assertNotice(t, sends[0])
+	if !strings.Contains(sends[0].Text, "\nexit status 1\n") {
+		t.Errorf("the notification does not quote the empty-stderr fallback:\n%s", sends[0].Text)
+	}
+	if !strings.Contains(sends[0].Text, "→ "+rig.branch) {
+		t.Errorf("the notification does not name the branch:\n%s", sends[0].Text)
 	}
 
 	// The worktree left the listing, so no candidate rediscovers
@@ -1765,8 +1829,8 @@ func TestMergedWorktreeReaper_ReportsAFailedEviction(t *testing.T) {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
 	assertNotice(t, sends[0])
-	if !strings.Contains(sends[0].Text, reasonEvictFailed) {
-		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
+	if !strings.Contains(sends[0].Text, "test-agent: the bridge refused to close") {
+		t.Errorf("the notification does not quote the agent and its close error:\n%s", sends[0].Text)
 	}
 }
 
@@ -1803,18 +1867,20 @@ func TestMergedWorktreeReaper_ReportsAFaultThatCameBack(t *testing.T) {
 	}
 }
 
-// TestMergedWorktreeReaper_BranchLeftBehindAdvisesTheBranch: the
-// worktree is gone by then, so `/gtw close` — which reads the
-// worktree's state file — cannot act. The advice names the branch.
-func TestMergedWorktreeReaper_BranchLeftBehindAdvisesTheBranch(t *testing.T) {
+// TestMergedWorktreeReaper_BranchLeftBehindStatesTheTips: the
+// worktree is already gone, so the notice states the two tips
+// instead of quoting a git error.
+func TestMergedWorktreeReaper_BranchLeftBehindStatesTheTips(t *testing.T) {
 	rig := newReaperRig(t)
 	rig.mergedPR()
+	proven := rig.git.revParseTip
+	now := "4444444444444444444444444444444444444444"
 	// The proof sees the merged commit; the re-read after the
 	// worktree was removed sees a newer one.
 	rig.git.revParseSeq = []string{
-		rig.git.revParseTip,
-		rig.git.revParseTip,
-		"4444444444444444444444444444444444444444",
+		proven,
+		proven,
+		now,
 	}
 
 	rig.scan()
@@ -1829,10 +1895,185 @@ func TestMergedWorktreeReaper_BranchLeftBehindAdvisesTheBranch(t *testing.T) {
 	if len(sends) != 1 {
 		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
 	}
-	if !strings.Contains(sends[0].Text, adviceBranchLeftBehind) {
-		t.Errorf("the advice does not name the branch remedy:\n%s", sends[0].Text)
+	assertNotice(t, sends[0])
+	want := fmt.Sprintf("worktree already removed; branch left in place — it moved past the commit the cleanup was proven against (now %s, proven %s)", now, proven)
+	if !strings.Contains(sends[0].Text, want) {
+		t.Errorf("the notice does not state the two tips:\n%s", sends[0].Text)
 	}
-	if strings.Contains(sends[0].Text, "/gtw close") {
-		t.Errorf("the advice points at a command that cannot work any more:\n%s", sends[0].Text)
+	if !strings.Contains(sends[0].Text, "→ "+rig.branch) {
+		t.Errorf("the notice does not name the branch:\n%s", sends[0].Text)
+	}
+}
+
+func TestMergedWorktreeReaper_WorktreeRemoveReportsStderr(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	const stderr = "fatal: '/home/小明/repo' contains modified or untracked files, use --force to delete it\n"
+	rig.git.worktreeRemoveStderr = stderr
+	rig.git.worktreeRemoveErr = errors.New("exit status 128")
+
+	rig.scan()
+
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	assertNotice(t, sends[0])
+	if !strings.Contains(sends[0].Text, strings.TrimRight(stderr, "\n")) {
+		t.Errorf("the notice does not quote git stderr:\n%s", sends[0].Text)
+	}
+	if strings.Contains(sends[0].Text, "exit status 128") || strings.Contains(sends[0].Text, "gtw: git worktree") {
+		t.Errorf("the notice rewrote the git error:\n%s", sends[0].Text)
+	}
+}
+
+func TestMergedWorktreeReaper_BranchDeleteReportsStderr(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	const stderr = "error: the branch '42-fix-login' is not fully merged\n"
+	rig.git.branchDeleteStderr = stderr
+	rig.git.branchDeleteErr = errors.New("exit status 1")
+
+	rig.scan()
+
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	assertNotice(t, sends[0])
+	if !strings.Contains(sends[0].Text, strings.TrimRight(stderr, "\n")) {
+		t.Errorf("the notice does not quote git stderr:\n%s", sends[0].Text)
+	}
+	if strings.Contains(sends[0].Text, "exit status 1") {
+		t.Errorf("the notice fell back to the error string although stderr was set:\n%s", sends[0].Text)
+	}
+}
+
+func TestMergedWorktreeReaper_TruncatesALongGitError(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	var lines []string
+	for i := 1; i <= 8; i++ {
+		lines = append(lines, fmt.Sprintf("git-line-%d", i))
+	}
+	rig.git.worktreeRemoveStderr = strings.Join(lines, "\n") + "\n"
+	rig.git.worktreeRemoveErr = errors.New("exit status 128")
+
+	rig.scan()
+
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	assertNotice(t, sends[0])
+	for _, keep := range []string{"  git-line-4\n", "  git-line-5\n", "  git-line-6\n", "  git-line-7\n", "  git-line-8\n"} {
+		if !strings.Contains(sends[0].Text, keep) {
+			t.Errorf("the notice dropped %q:\n%s", keep, sends[0].Text)
+		}
+	}
+	for _, drop := range []string{"git-line-1", "git-line-2", "git-line-3"} {
+		if strings.Contains(sends[0].Text, drop) {
+			t.Errorf("the notice kept %q:\n%s", drop, sends[0].Text)
+		}
+	}
+}
+
+func TestMergedWorktreeReaper_SeparatesDifferentErrors(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	secondBranch := "43-fix-other"
+	second := rig.addWorktree(secondBranch, reaperChatID)
+	rig.git.statusByDir = map[string]string{
+		rig.worktree: " M foo.go\n",
+		second:       "?? bar.txt\n",
+	}
+
+	rig.scan()
+
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	assertNotice(t, sends[0])
+	text := sends[0].Text
+	foo := strings.Index(text, " M foo.go")
+	bar := strings.Index(text, "?? bar.txt")
+	brA := strings.Index(text, "→ "+rig.branch)
+	brB := strings.Index(text, "→ "+secondBranch)
+	if foo < 0 || bar < 0 || brA < 0 || brB < 0 {
+		t.Fatalf("notice is missing an error or a branch:\n%s", text)
+	}
+	if !(foo < brA && brA < bar && bar < brB) {
+		t.Errorf("errors were merged or reordered:\n%s", text)
+	}
+}
+
+func TestMergedWorktreeReaper_ReportsEveryFailedSession(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	rig.pool.Delete(rig.cs.ChatID, rig.worktree, "test-agent")
+	putStubborn := func(id, name string, err error) {
+		t.Helper()
+		as := chatsession.NewAgentSession(id, rig.cs.ID, name, rig.worktree, nil)
+		agentstest.SetHandle(as, agent.NewAgent(
+			agent.NewInfo("fake", agent.ModePTY, "fake", nil, nil),
+			os.Getpid(),
+			make(chan agent.AgentEvent, 4),
+			stubbornDriver{err: err},
+		))
+		agentstest.SetStatus(as, chatsession.StatusRunning)
+		rig.pool.Put(rig.cs.ChatID, as)
+	}
+	putStubborn("as-claude", "claude", errors.New("the bridge refused to close"))
+	putStubborn("as-codex", "codex", errors.New("close timed out"))
+
+	rig.scan()
+
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	assertNotice(t, sends[0])
+	for _, want := range []string{
+		"claude: the bridge refused to close",
+		"codex: close timed out",
+		"→ " + rig.branch,
+	} {
+		if !strings.Contains(sends[0].Text, want) {
+			t.Errorf("notification text missing %q:\n%s", want, sends[0].Text)
+		}
+	}
+	if strings.Count(sends[0].Text, "→ ") != 1 {
+		t.Errorf("two sessions of one worktree became two entries:\n%s", sends[0].Text)
+	}
+}
+
+func TestRenderReaperNotice_GroupsTailsAndBranches(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 8; i++ {
+		lines = append(lines, fmt.Sprintf("l%d", i))
+	}
+	text := renderReaperNotice([]reaperFault{
+		{branch: "branch-a", detail: strings.Join(lines, "\n"), reason: reasonRemoveFailed},
+		{branch: "branch-b", detail: strings.Join(lines, "\n"), reason: reasonRemoveFailed},
+		{branch: "branch-c", detail: "now abc, proven def", reason: reasonLocalCommits},
+	})
+	want := strings.Join([]string{
+		reaperNoticeHeader,
+		"",
+		"  l4",
+		"  l5",
+		"  l6",
+		"  l7",
+		"  l8",
+		"→ branch-a",
+		"→ branch-b",
+		"",
+		"now abc, proven def",
+		"→ branch-c",
+		"",
+	}, "\n")
+	if text != want {
+		t.Errorf("notice =\n%s\nwant =\n%s", text, want)
 	}
 }

@@ -252,6 +252,59 @@ func TestGTWYml_RoundTrip_LocalMode(t *testing.T) {
 	}
 }
 
+// TestGTWYml_RoundTrip_ChatID: the yml names the chat that created
+// the fix, so the daemon's background reaper knows who to report a
+// worktree it could not reclaim to.
+func TestGTWYml_RoundTrip_ChatID(t *testing.T) {
+	wt := t.TempDir()
+
+	in := Context{
+		Mode:     ModeRemote,
+		Issue:    42,
+		Branch:   "fix/42-foo",
+		Worktree: wt,
+		RepoRoot: wt,
+		ChatID:   "tg_12345",
+		State:    StateFixing,
+	}
+	if err := WriteGTWYml(wt, in, fixedNow); err != nil {
+		t.Fatalf("WriteGTWYml: %v", err)
+	}
+
+	out, err := ReadGTWYml(wt)
+	if err != nil {
+		t.Fatalf("ReadGTWYml: %v", err)
+	}
+	if out.ChatID != in.ChatID {
+		t.Errorf("ChatID = %q, want %q", out.ChatID, in.ChatID)
+	}
+}
+
+// TestGTWYml_ChatIDIsOptional: a yml written before the field
+// existed parses fine — the chat id is simply empty.
+func TestGTWYml_ChatIDIsOptional(t *testing.T) {
+	wt := t.TempDir()
+
+	if err := WriteGTWYml(wt, Context{
+		Mode:     ModeRemote,
+		Issue:    42,
+		Branch:   "fix/42-foo",
+		Worktree: wt,
+		RepoRoot: wt,
+		State:    StateFixing,
+	}, fixedNow); err != nil {
+		t.Fatalf("WriteGTWYml: %v", err)
+	}
+
+	out, err := ReadGTWYml(wt)
+	if err != nil {
+		t.Fatalf("ReadGTWYml: %v", err)
+	}
+	if out.ChatID != "" {
+		t.Errorf("ChatID = %q, want empty for a yml that never carried one", out.ChatID)
+	}
+}
+
 // TestWriteGTWYml_RefusesWhenExists verifies the single-fix-
 // per-repo invariant. Pre-existing yml → ErrGtwYmlExists so the
 // caller can surface "first run /gtw close" instead of silently

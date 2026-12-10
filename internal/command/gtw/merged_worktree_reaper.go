@@ -5,10 +5,10 @@ package gtw
 //
 // `/gtw fix` creates a worktree + branch under <repo>.nightme/,
 // `/gtw pr` opens the pull request, and `/gtw back` leaves all of it
-// on disk on purpose — only `/gtw close` tears it down, and only when
-// a human runs it. A pull request nobody closes by hand therefore
-// leaves four things behind: the worktree directory, the local
-// branch, the warm AgentSessions pinned to that cwd, and the
+// on disk on purpose — `/gtw close` is the teardown, and it only runs
+// when a human asks for it. A pull request nobody closes by hand
+// therefore leaves four things behind: the worktree directory, the
+// local branch, the warm AgentSessions pinned to that cwd, and the
 // workspace's PR cache entry.
 //
 // This worker finds the worktrees nightme itself created, decides
@@ -16,19 +16,28 @@ package gtw
 // safety gate passes — removes those four. It never touches the
 // tracker: issue and pull request labels are the queue's and the
 // human's state.
+//
+// The worker reports to the chat that owns the worktree and to nobody
+// else. Every other outcome — a clean reap, a branch that is not
+// merged, a worktree that is still in use, an unreachable platform —
+// is silent.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cnlangzi/nightme/internal/chatsession"
+	"github.com/cnlangzi/nightme/internal/chatstore"
 	"github.com/cnlangzi/nightme/internal/messages"
 	"github.com/cnlangzi/nightme/internal/pathutil"
+	"github.com/cnlangzi/nightme/internal/registry"
 )
 
 const (
@@ -38,9 +47,16 @@ const (
 	mergedReaperFirstDelay = 60 * time.Second
 
 	// mergedReaperInterval is the cadence after the first scan. A
-	// merge is a minute-scale event and ten minutes of residue is
-	// harmless, so the worker stays out of the way.
-	mergedReaperInterval = 10 * time.Minute
+	// merge is a minute-scale event, and the idle gate already
+	// holds a worktree back for a day, so an hourly scan costs the
+	// machine almost nothing.
+	mergedReaperInterval = time.Hour
+
+	// mergedReaperIdleThreshold is how long a worktree must go
+	// without a trace of activity before the worker may reclaim it.
+	// A fix that was merged minutes ago and whose worktree the user
+	// is still poking at stays until the next day.
+	mergedReaperIdleThreshold = 24 * time.Hour
 
 	// mergedReaperFetchTimeout bounds one `git fetch origin
 	// <default>`. It is deliberately far below timeouts.CLI: the
@@ -56,18 +72,71 @@ const (
 	mergedReaperCandidateTimeout = 90 * time.Second
 )
 
-// Blocked reasons the worker reports to the chats. Each names the
-// state that stopped a confirmed-merged worktree from being reaped.
+// The five states the worker reports to the owning chat. Each names
+// something only a human can resolve.
+//
+// Everything else is a state, not an event, and stays in the log: a
+// clean reap, a branch that is not merged, a worktree that is still
+// in use, a platform that cannot be reached.
 const (
-	reasonDirty        = "the worktree has uncommitted changes"
-	reasonLocalCommits = "the local branch tip is not the commit that was proven merged"
-	reasonChatInside   = "a chat's workspace is still inside the worktree"
+	reasonDirty              = "工作树有未提交改动"
+	reasonLocalCommits       = "本地分支有 PR 之外的提交"
+	reasonRemoveFailed       = "工作树删除失败"
+	reasonBranchDeleteFailed = "本地分支删除失败"
+	reasonEvictFailed        = "工作树里的 agent 会话没能停止"
 )
+
+// reaperAdvice is what the owning chat can do about each reason.
+var reaperAdvice = map[string]string{
+	reasonDirty:              "先在工作树里提交或丢弃改动；也可以直接运行 `/gtw close`",
+	reasonLocalCommits:       "确认这些提交是否还要保留：推送它们，或直接运行 `/gtw close`",
+	reasonRemoveFailed:       "工作树可能还被占用（运行中的 agent、未跟踪文件）；处理后重试，或直接运行 `/gtw close`",
+	reasonBranchDeleteFailed: "该分支可能仍被另一个工作树检出；解除后重试，或直接运行 `/gtw close`",
+	reasonEvictFailed:        "有 agent 会话没能停止；手动结束后重试，或直接运行 `/gtw close`",
+}
+
+// reaperNoticeHeader opens every notice the worker sends. It is a
+// fixed string so the chat can tell a background task's report apart
+// from an answer to the message the user just sent.
+const reaperNoticeHeader = "🧹 NightMe 后台清理 · 自动任务，无需回复"
+
+// reaperNoticeDisclaimer says what the message is not: an answer to
+// whatever the user wrote last.
+const reaperNoticeDisclaimer = "这不是对你上一条消息的回复"
+
+// ReaperDeps are the daemon-wide resources the merged-worktree
+// reaper reads beyond the gtw package's own dependencies.
+type ReaperDeps struct {
+	// Mgrs hands the worker the daemon's per-channel chatsession
+	// managers — the chats whose workspaces name the repositories
+	// worth scanning, and whose agent sessions say which chat owns
+	// a worktree. It is called once per scan, so a channel that
+	// starts later is picked up without restarting the worker.
+	Mgrs func() []*chatsession.Manager
+
+	// ChatStore maps a ChatSession id onto the chat id. The
+	// persisted agent-session rows carry the ChatSession id, not
+	// the chat id.
+	ChatStore *chatstore.Store
+
+	// ASFile is the persisted agent-session registry: the rows of
+	// the sessions that outlived the daemon that created them.
+	ASFile *registry.AgentSessionFile
+}
+
+// reaperFault is one thing the worker could not do, in a form the
+// owning chat can read.
+type reaperFault struct {
+	owner    string
+	worktree string
+	branch   string
+	reason   string
+}
 
 type mergedWorktreeReaper struct {
 	mgr    *Manager
 	deps   HandlerDeps
-	mgrs   func() []*chatsession.Manager
+	daemon ReaperDeps
 	logger *slog.Logger
 
 	firstDelay time.Duration
@@ -80,7 +149,9 @@ type mergedWorktreeReaper struct {
 
 	mu       sync.Mutex
 	notified map[string]struct{}
+	owners   map[string]string
 	pending  []pendingTeardown
+	faults   []reaperFault
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -101,12 +172,13 @@ type pendingTeardown struct {
 	worktree string
 	branch   string
 	tip      string
+	owner    string
 }
 
 func newMergedWorktreeReaper(
 	mgr *Manager,
 	deps HandlerDeps,
-	mgrs func() []*chatsession.Manager,
+	daemon ReaperDeps,
 	logger *slog.Logger,
 ) *mergedWorktreeReaper {
 	if logger == nil {
@@ -115,11 +187,12 @@ func newMergedWorktreeReaper(
 	r := &mergedWorktreeReaper{
 		mgr:        mgr,
 		deps:       deps,
-		mgrs:       mgrs,
+		daemon:     daemon,
 		logger:     logger,
 		firstDelay: mergedReaperFirstDelay,
 		interval:   mergedReaperInterval,
 		notified:   make(map[string]struct{}),
+		owners:     make(map[string]string),
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
 	}
@@ -193,6 +266,7 @@ func (r *mergedWorktreeReaper) scan(ctx context.Context) {
 	for _, repo := range repos {
 		r.processRepo(ctx, repo, sessions)
 	}
+	r.flushFaults(ctx)
 }
 
 // sessions returns every ChatSession the daemon holds, across all
@@ -206,11 +280,11 @@ func (r *mergedWorktreeReaper) sessions() []*chatsession.ChatSession {
 }
 
 func (r *mergedWorktreeReaper) managers() []*chatsession.Manager {
-	if r.mgrs == nil {
+	if r.daemon.Mgrs == nil {
 		return nil
 	}
 	var out []*chatsession.Manager
-	for _, m := range r.mgrs() {
+	for _, m := range r.daemon.Mgrs() {
 		if m != nil {
 			out = append(out, m)
 		}
@@ -308,8 +382,9 @@ func knownRepo(repos []reaperRepo, primary string) bool {
 // delete).
 //
 // The yml is a claim, not a fact: its branch has to be the branch the
-// listing says the worktree holds, and its repository root has to be
-// the repository that owns the worktree. A worktree the user checked
+// listing says the worktree holds, its repository root has to be the
+// repository that owns the worktree, and the worktree it names has to
+// be the directory the listing reports. A worktree the user checked
 // another branch out in is not the fix the yml describes, and
 // deleting it on the yml branch's merge proof would take an unrelated
 // checkout with it.
@@ -323,10 +398,13 @@ func ownedCandidates(primary string, entries []WorktreeEntry) []reaperCandidate 
 			continue
 		}
 		snap, err := ReadGTWYml(e.Path)
-		if err != nil || snap.Branch == "" {
+		if err != nil || snap.Branch == "" || snap.Worktree == "" || snap.RepoRoot == "" {
 			continue
 		}
 		if snap.Branch != e.Branch || !sameWorktreePath(snap.RepoRoot, primary) {
+			continue
+		}
+		if !sameWorktreePath(snap.Worktree, e.Path) {
 			continue
 		}
 		out = append(out, reaperCandidate{entry: e, snap: snap})
@@ -334,15 +412,47 @@ func ownedCandidates(primary string, entries []WorktreeEntry) []reaperCandidate 
 	return out
 }
 
-// processRepo handles one repository: it takes the run locks of the
-// chats that live in it, refreshes origin's default branch once, and
-// then decides every candidate.
+// processRepo handles one repository.
+//
+// The order is deliberate. The run lock comes first: a /gtw command
+// running in one of the chats owns the worktree for now, and the
+// worker must neither race it nor block on it. The local gates come
+// next — they are cheap reads, and a worktree they skip needs no
+// fetch and no platform call. The fetch comes last, once per
+// repository, and only for the repositories that still hold a
+// candidate worth proving.
 func (r *mergedWorktreeReaper) processRepo(ctx context.Context, repo reaperRepo, sessions []*chatsession.ChatSession) {
 	unlock, ok := r.lockChats(repo, sessions)
 	if !ok {
 		return
 	}
 	defer unlock()
+
+	type survivor struct {
+		cand  reaperCandidate
+		owner string
+	}
+	var survivors []survivor
+	for _, cand := range repo.candidates {
+		worktree := cand.entry.Path
+
+		if !r.idleFor(ctx, cand) {
+			continue
+		}
+		if r.chatInside(worktree, sessions) {
+			continue
+		}
+		owner := r.ownerOf(cand)
+		if owner == "" {
+			r.logger.Info("gtw: merged-worktree reaper skipped a worktree — no chat owns it",
+				"repo", repo.primary, "worktree", worktree, "branch", cand.snap.Branch)
+			continue
+		}
+		survivors = append(survivors, survivor{cand: cand, owner: owner})
+	}
+	if len(survivors) == 0 {
+		return
+	}
 
 	def, err := DefaultBranch(ctx, repo.primary, nonInteractiveGit{r.deps.Git})
 	if err != nil {
@@ -356,9 +466,9 @@ func (r *mergedWorktreeReaper) processRepo(ctx context.Context, repo reaperRepo,
 		return
 	}
 
-	for _, cand := range repo.candidates {
+	for _, item := range survivors {
 		cctx, cancel := context.WithTimeout(ctx, mergedReaperCandidateTimeout)
-		r.processCandidate(cctx, repo, cand, def, sessions)
+		r.processCandidate(cctx, repo, item.cand, item.owner, def, sessions)
 		cancel()
 	}
 }
@@ -425,11 +535,212 @@ func (r *mergedWorktreeReaper) fetchDefault(ctx context.Context, dir, branch str
 	return nil
 }
 
+// idleFor reports whether the worktree has been quiet for long
+// enough to be reclaimed.
+//
+// Three signals, the newest of which wins: the mtime of the
+// worktree root, the mtime of the worktree's git directory (which
+// moves when the index changes), and the timestamp of the branch's
+// last commit. A signal that cannot be read counts as activity —
+// "cannot tell" must never read as "safe to delete", and neither
+// must a timestamp from the future.
+func (r *mergedWorktreeReaper) idleFor(ctx context.Context, cand reaperCandidate) bool {
+	latest, ok := r.lastActivity(ctx, cand)
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if latest.After(now) {
+		return false
+	}
+	return now.Sub(latest) >= mergedReaperIdleThreshold
+}
+
+// lastActivity returns the newest of the worktree's activity
+// signals. The second result is false when a signal could not be
+// read at all.
+func (r *mergedWorktreeReaper) lastActivity(ctx context.Context, cand reaperCandidate) (time.Time, bool) {
+	var latest time.Time
+	have := false
+	note := func(t time.Time) {
+		if t.IsZero() {
+			return
+		}
+		if !have || t.After(latest) {
+			latest = t
+			have = true
+		}
+	}
+
+	info, err := os.Stat(cand.entry.Path)
+	if err != nil {
+		return time.Time{}, false
+	}
+	note(info.ModTime())
+
+	out, _, err := r.deps.Git.Run(ctx, cand.entry.Path, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return time.Time{}, false
+	}
+	gitdir := strings.TrimSpace(out)
+	if gitdir == "" {
+		return time.Time{}, false
+	}
+	gitInfo, err := os.Stat(gitdir)
+	if err != nil {
+		return time.Time{}, false
+	}
+	note(gitInfo.ModTime())
+
+	logOut, _, err := r.deps.Git.Run(ctx, cand.snap.RepoRoot, "log", "-1", "--format=%ct", cand.snap.Branch)
+	if err != nil {
+		return time.Time{}, false
+	}
+	secs, err := strconv.ParseInt(strings.TrimSpace(logOut), 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	note(time.Unix(secs, 0))
+
+	return latest, true
+}
+
+// chatInside reports whether any chat's workspace sits inside the
+// worktree. Such a worktree is in use — pulling it out from under
+// the chat would take the user's workspace away.
+func (r *mergedWorktreeReaper) chatInside(worktree string, sessions []*chatsession.ChatSession) bool {
+	for _, cs := range sessions {
+		if cs == nil || cs.SelectedCwd() == "" {
+			continue
+		}
+		if isUnderPath(cs.SelectedCwd(), worktree) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownerOf resolves the chat that owns a worktree: the chat that
+// created the fix. It is the only chat the worker reports to.
+//
+// Three sources, in order:
+//
+//  1. the yml's chatId — the fix's own record of who created it.
+//  2. the owner a previous scan inferred. The inference reads the
+//     agent sessions rooted in the worktree, and the teardown evicts
+//     exactly those sessions — so without the memory the second scan
+//     of a worktree whose removal failed would find no owner and
+//     never retry.
+//  3. the agent sessions rooted in the worktree: the chat whose
+//     session ran there most recently. This is how a worktree
+//     created before the yml carried a chat id is still claimed.
+//
+// A worktree nobody can be attributed to is not the worker's to tear
+// down: the report has nowhere to go, and a teardown nobody owns is
+// a teardown nobody can audit.
+func (r *mergedWorktreeReaper) ownerOf(cand reaperCandidate) string {
+	if cand.snap.ChatID != "" {
+		return cand.snap.ChatID
+	}
+	key := pathutil.Clean(cand.entry.Path)
+	r.mu.Lock()
+	owner, cached := r.owners[key]
+	r.mu.Unlock()
+	if cached {
+		return owner
+	}
+	owner = r.inferOwner(cand.entry.Path)
+	if owner == "" {
+		return ""
+	}
+	r.mu.Lock()
+	r.owners[key] = owner
+	r.mu.Unlock()
+	return owner
+}
+
+// inferOwner attributes a worktree to the chat whose agent session
+// ran in it most recently.
+func (r *mergedWorktreeReaper) inferOwner(worktree string) string {
+	type candidate struct {
+		chatID string
+		at     time.Time
+	}
+	var cands []candidate
+
+	for _, m := range r.managers() {
+		for _, cs := range m.List() {
+			ass := cs.AgentSessionsForCwd(worktree)
+			if len(ass) == 0 {
+				continue
+			}
+			var latest time.Time
+			for _, as := range ass {
+				if at := as.LastRunAt(); at.After(latest) {
+					latest = at
+				}
+			}
+			cands = append(cands, candidate{chatID: cs.ChatID, at: latest})
+		}
+	}
+
+	if r.daemon.ASFile != nil {
+		bySessionID := r.chatIDBySessionID()
+		for _, e := range r.daemon.ASFile.List() {
+			if e == nil || !pathutil.Equal(e.Cwd, worktree) {
+				continue
+			}
+			chatID := bySessionID[e.ChatSessionID]
+			if chatID == "" {
+				continue
+			}
+			cands = append(cands, candidate{chatID: chatID, at: e.LastRunAt})
+		}
+	}
+
+	if len(cands) == 0 {
+		return ""
+	}
+	best := cands[0]
+	tied := false
+	for _, c := range cands[1:] {
+		switch {
+		case c.at.After(best.at):
+			best = c
+			tied = false
+		case c.at.Equal(best.at) && c.chatID != best.chatID:
+			tied = true
+		}
+	}
+	if tied {
+		return ""
+	}
+	return best.chatID
+}
+
+// chatIDBySessionID maps a ChatSession id onto the chat id. The
+// persisted agent-session rows carry the ChatSession id; the chat
+// id is what the channels and the run locks speak.
+func (r *mergedWorktreeReaper) chatIDBySessionID() map[string]string {
+	out := map[string]string{}
+	if r.daemon.ChatStore == nil {
+		return out
+	}
+	for _, e := range r.daemon.ChatStore.List() {
+		if e == nil || e.ID == "" {
+			continue
+		}
+		out[e.ID] = e.ChatID
+	}
+	return out
+}
+
 // processCandidate decides one worktree and acts on the decision.
 func (r *mergedWorktreeReaper) processCandidate(
 	ctx context.Context,
 	repo reaperRepo,
 	cand reaperCandidate,
+	owner string,
 	def string,
 	sessions []*chatsession.ChatSession,
 ) {
@@ -438,21 +749,22 @@ func (r *mergedWorktreeReaper) processCandidate(
 
 	merged, blocked, tip := r.mergedIntoDefault(ctx, cand, def)
 	if blocked != "" {
-		r.notifyBlocked(ctx, repo, sessions, worktree, branch, blocked)
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: blocked})
 		return
 	}
 	if !merged {
 		return
 	}
 
-	reason, err := r.blockedByGate(ctx, worktree, sessions)
+	// The worktree must be clean. Uncommitted work is the user's.
+	out, stderr, err := r.deps.Git.Run(ctx, worktree, "--no-optional-locks", "status", "--porcelain")
 	if err != nil {
-		r.logger.Warn("gtw: merged-worktree reaper could not read the worktree state",
-			"worktree", worktree, "branch", branch, "err", err)
+		r.logger.Warn("gtw: merged-worktree reaper could not read the worktree status",
+			"worktree", worktree, "err", err, "stderr", strings.TrimSpace(stderr))
 		return
 	}
-	if reason != "" {
-		r.notifyBlocked(ctx, repo, sessions, worktree, branch, reason)
+	if strings.TrimSpace(out) != "" {
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonDirty})
 		return
 	}
 
@@ -469,15 +781,14 @@ func (r *mergedWorktreeReaper) processCandidate(
 		return
 	}
 	if now != tip {
-		r.notifyBlocked(ctx, repo, sessions, worktree, branch, reasonLocalCommits)
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonLocalCommits})
 		return
 	}
 	if r.chatInside(worktree, sessions) {
-		r.notifyBlocked(ctx, repo, sessions, worktree, branch, reasonChatInside)
 		return
 	}
 
-	r.reap(ctx, repo, cand, tip, sessions)
+	r.reap(ctx, repo, cand, owner, tip, sessions)
 }
 
 // mergedIntoDefault reports whether the candidate's branch landed in
@@ -590,36 +901,6 @@ func (r *mergedWorktreeReaper) platformPR(ctx context.Context, snap Context) *me
 	return pr
 }
 
-// blockedByGate runs the safety gates that must pass before anything
-// is removed. An error means a gate could not be evaluated at all —
-// the caller then leaves the worktree alone without notifying,
-// because nothing was proven.
-func (r *mergedWorktreeReaper) blockedByGate(ctx context.Context, worktree string, sessions []*chatsession.ChatSession) (string, error) {
-	out, stderr, err := r.deps.Git.Run(ctx, worktree, "--no-optional-locks", "status", "--porcelain")
-	if err != nil {
-		return "", fmt.Errorf("git status in %s: %w: %s", worktree, err, strings.TrimSpace(stderr))
-	}
-	if strings.TrimSpace(out) != "" {
-		return reasonDirty, nil
-	}
-	if r.chatInside(worktree, sessions) {
-		return reasonChatInside, nil
-	}
-	return "", nil
-}
-
-func (r *mergedWorktreeReaper) chatInside(worktree string, sessions []*chatsession.ChatSession) bool {
-	for _, cs := range sessions {
-		if cs == nil || cs.SelectedCwd() == "" {
-			continue
-		}
-		if isUnderPath(cs.SelectedCwd(), worktree) {
-			return true
-		}
-	}
-	return false
-}
-
 // reap removes the four local resources a merged fix leaves behind,
 // in the only order that is safe: the agent sessions go first (an
 // agent still running in the worktree would dirty it between the
@@ -637,17 +918,24 @@ func (r *mergedWorktreeReaper) reap(
 	ctx context.Context,
 	repo reaperRepo,
 	cand reaperCandidate,
+	owner string,
 	tip string,
 	sessions []*chatsession.ChatSession,
 ) {
 	worktree := cand.entry.Path
 	branch := cand.snap.Branch
 
-	r.evictSessions(worktree, sessions)
+	if failed := r.evictSessions(worktree, sessions); len(failed) > 0 {
+		r.logger.Warn("gtw: merged-worktree reaper could not stop every agent session in the worktree",
+			"worktree", worktree, "cwds", failed)
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonEvictFailed})
+		return
+	}
 
 	if err := WorktreeRemove(ctx, repo.primary, worktree, false, r.deps.Git); err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not remove the worktree",
 			"worktree", worktree, "branch", branch, "err", err)
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonRemoveFailed})
 		return
 	}
 
@@ -655,21 +943,24 @@ func (r *mergedWorktreeReaper) reap(
 	if err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not re-read the branch before deleting it",
 			"worktree", worktree, "branch", branch, "err", err)
-		r.remember(pendingTeardown{primary: repo.primary, worktree: worktree, branch: branch, tip: tip})
+		r.remember(pendingTeardown{primary: repo.primary, worktree: worktree, branch: branch, tip: tip, owner: owner})
 		return
 	}
 	if now != tip {
 		r.logger.Warn("gtw: merged-worktree reaper left a branch that moved past the proven commit",
 			"worktree", worktree, "branch", branch, "proven", tip, "tip", now)
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonLocalCommits})
 		return
 	}
 	if _, stderr, err := r.deps.Git.Run(ctx, repo.primary, "branch", "-D", branch); err != nil {
 		r.logger.Warn("gtw: merged-worktree reaper could not delete the branch",
 			"worktree", worktree, "branch", branch, "err", err, "stderr", strings.TrimSpace(stderr))
-		r.remember(pendingTeardown{primary: repo.primary, worktree: worktree, branch: branch, tip: tip})
+		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonBranchDeleteFailed})
+		r.remember(pendingTeardown{primary: repo.primary, worktree: worktree, branch: branch, tip: tip, owner: owner})
 		return
 	}
 	r.clearPRCache(worktree)
+	r.forgetWorktree(worktree)
 
 	r.logger.Info("gtw: merged-worktree reaper reclaimed a merged fix worktree",
 		"repo", repo.primary, "worktree", worktree, "branch", branch)
@@ -679,7 +970,9 @@ func (r *mergedWorktreeReaper) reap(
 // worktree, not only the ones rooted at its root: an agent spawned
 // from `<worktree>/internal` holds a live CLI whose cwd disappears
 // with the directory.
-func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatsession.ChatSession) {
+//
+// It returns the cwds whose sessions survived the eviction.
+func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatsession.ChatSession) []string {
 	cwds := []string{worktree}
 	seen := map[string]struct{}{pathutil.Clean(worktree): {}}
 	if pool := r.pool(); pool != nil {
@@ -695,14 +988,19 @@ func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatse
 			cwds = append(cwds, as.Cwd)
 		}
 	}
+	var failed []string
 	for _, cwd := range cwds {
 		for _, cs := range sessions {
 			if cs == nil {
 				continue
 			}
 			cs.EvictAgentSessionsInCwd(cwd)
+			if left := cs.AgentSessionsForCwd(cwd); len(left) > 0 {
+				failed = append(failed, cwd)
+			}
 		}
 	}
+	return failed
 }
 
 // clearPRCache drops every workspace entry the registry holds inside
@@ -777,84 +1075,151 @@ func (r *mergedWorktreeReaper) retryOne(ctx context.Context, p pendingTeardown, 
 		if _, stderr, err := r.deps.Git.Run(ctx, p.primary, "branch", "-D", p.branch); err != nil {
 			r.logger.Warn("gtw: merged-worktree reaper could not delete a pending branch",
 				"repo", p.primary, "branch", p.branch, "err", err, "stderr", strings.TrimSpace(stderr))
+			r.addFault(reaperFault{owner: p.owner, worktree: p.worktree, branch: p.branch, reason: reasonBranchDeleteFailed})
 			return false
 		}
 	}
 
 	r.clearPRCache(p.worktree)
+	r.forgetWorktree(p.worktree)
 	r.logger.Info("gtw: merged-worktree reaper finished a pending teardown",
 		"repo", p.primary, "worktree", p.worktree, "branch", p.branch)
 	return true
 }
 
-// notifyBlocked tells the chats that live in the repository why a
-// merged worktree was left in place. The same (worktree, reason)
-// pair is reported once per process: the blocker is a state the user
-// has to resolve, not an event.
-func (r *mergedWorktreeReaper) notifyBlocked(
-	ctx context.Context,
-	repo reaperRepo,
-	sessions []*chatsession.ChatSession,
-	worktree, branch, reason string,
-) {
-	targets := chatsInRepo(repo, sessions)
-	if len(targets) == 0 {
+// addFault records one thing the worker could not do. The faults of
+// a scan are aggregated at the end of the scan and reported to the
+// owning chat, one message per chat.
+func (r *mergedWorktreeReaper) addFault(f reaperFault) {
+	if f.owner == "" {
 		r.logger.Warn("gtw: merged-worktree reaper left a merged worktree in place",
-			"worktree", worktree, "branch", branch, "reason", reason)
+			"worktree", f.worktree, "branch", f.branch, "reason", f.reason)
 		return
 	}
-
-	key := pathutil.Clean(worktree) + "\x00" + reason
 	r.mu.Lock()
-	_, done := r.notified[key]
+	r.faults = append(r.faults, f)
 	r.mu.Unlock()
-	if done {
+}
+
+// flushFaults reports the scan's faults: one message per owning
+// chat, listing every fault that chat has not been told about yet.
+//
+// A fault that was already reported stays quiet while its reason is
+// unchanged — the user has the information, and an hourly re-report
+// would be noise. The reason changing, or the worktree coming back
+// after a successful reap, makes it news again.
+func (r *mergedWorktreeReaper) flushFaults(ctx context.Context) {
+	r.mu.Lock()
+	faults := r.faults
+	r.faults = nil
+	r.mu.Unlock()
+	if len(faults) == 0 {
 		return
 	}
 
-	text := fmt.Sprintf(
-		"⚠️ merged branch `%s` was left in place\n"+
-			"→ worktree: %s\n"+
-			"→ reason: %s\n"+
-			"↳ clean it up yourself with `/gtw close`, or commit / clear the worktree first",
-		branch, worktree, reason)
+	byChat := map[string][]reaperFault{}
+	var order []string
+	r.mu.Lock()
+	for _, f := range faults {
+		if _, seen := r.notified[faultKey(f)]; seen {
+			continue
+		}
+		if _, ok := byChat[f.owner]; !ok {
+			order = append(order, f.owner)
+		}
+		byChat[f.owner] = append(byChat[f.owner], f)
+	}
+	r.mu.Unlock()
 
-	delivered := false
-	for _, cs := range targets {
+	for _, owner := range order {
+		items := byChat[owner]
+		cs := r.chatByID(owner)
+		if cs == nil {
+			r.logger.Warn("gtw: merged-worktree reaper could not reach the chat that owns a worktree",
+				"chat", owner, "worktrees", len(items))
+			continue
+		}
 		em := cs.Emitter()
 		if em == nil {
+			r.logger.Warn("gtw: merged-worktree reaper could not reach the chat that owns a worktree",
+				"chat", owner, "worktrees", len(items))
 			continue
 		}
 		if _, err := em.Send(ctx, messages.OutboundMessage{
 			ChatID:  cs.ChatID,
 			Kind:    messages.OutReply,
 			ReplyTo: "",
-			Text:    text,
+			Text:    renderReaperNotice(items),
 		}); err != nil {
 			r.logger.Warn("gtw: merged-worktree reaper could not notify a chat",
-				"chat", cs.ChatID, "worktree", worktree, "err", err)
+				"chat", owner, "err", err)
 			continue
 		}
-		delivered = true
-	}
-	// A notice that never reached a chat is not a notice: the
-	// blocker stays, so the next scan has to say it again.
-	if delivered {
+		// A notice that never reached a chat is not a notice: the
+		// fault stays, so the next scan has to say it again.
 		r.mu.Lock()
-		r.notified[key] = struct{}{}
+		for _, f := range items {
+			r.notified[faultKey(f)] = struct{}{}
+		}
 		r.mu.Unlock()
 	}
 }
 
+// faultKey is the identity of a fault: the worktree it is about and
+// why. A different reason is a different fault.
+func faultKey(f reaperFault) string {
+	return pathutil.Clean(f.worktree) + "\x00" + f.reason
+}
+
+// forgetWorktree drops the reported faults of a worktree that was
+// reaped, and the owner it was attributed to. The worktree can come
+// back — a new fix on the same branch — and its next fault is news
+// again.
+func (r *mergedWorktreeReaper) forgetWorktree(worktree string) {
+	key := pathutil.Clean(worktree)
+	r.mu.Lock()
+	for k := range r.notified {
+		if strings.HasPrefix(k, key+"\x00") {
+			delete(r.notified, k)
+		}
+	}
+	delete(r.owners, key)
+	r.mu.Unlock()
+}
+
+// chatByID finds the chat session of a chat id across the daemon's
+// managers.
+func (r *mergedWorktreeReaper) chatByID(chatID string) *chatsession.ChatSession {
+	for _, m := range r.managers() {
+		if cs := m.Get(chatID); cs != nil {
+			return cs
+		}
+	}
+	return nil
+}
+
+// renderReaperNotice renders the faults of one chat as a single
+// background-task message.
+func renderReaperNotice(faults []reaperFault) string {
+	var b strings.Builder
+	b.WriteString(reaperNoticeHeader + "\n")
+	b.WriteString(reaperNoticeDisclaimer + "\n")
+	for _, f := range faults {
+		fmt.Fprintf(&b, "\n→ 分支: %s\n", f.branch)
+		fmt.Fprintf(&b, "→ 工作树: %s\n", f.worktree)
+		fmt.Fprintf(&b, "→ 原因: %s\n", f.reason)
+		fmt.Fprintf(&b, "→ 建议: %s\n", reaperAdvice[f.reason])
+	}
+	return b.String()
+}
+
 // chatsInRepo returns the chats whose workspace sits in the
 // repository — the primary checkout or any of its worktrees. Those
-// are the chats whose /gtw commands can race this worker, and the
-// chats that hear about a blocked teardown.
+// are the chats whose /gtw commands can race this worker.
 //
 // One entry per chat id: two managers reporting the same chat must
 // not make the worker take that chat's run lock twice (a second
-// TryLock on a mutex this scan already holds would read as "busy")
-// or notify it twice.
+// TryLock on a mutex this scan already holds would read as "busy").
 func chatsInRepo(repo reaperRepo, sessions []*chatsession.ChatSession) []*chatsession.ChatSession {
 	var out []*chatsession.ChatSession
 	seen := make(map[string]struct{})

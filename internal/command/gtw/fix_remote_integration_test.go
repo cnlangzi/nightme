@@ -336,6 +336,32 @@ func TestFixRemote_RecordsTheInitialHead(t *testing.T) {
 	}
 }
 
+// TestFixRemote_RecordsTheOwningChat covers the ownership half of
+// the state file: it names the chat that created the fix, so the
+// daemon's background reaper knows who to report a worktree it could
+// not reclaim to.
+func TestFixRemote_RecordsTheOwningChat(t *testing.T) {
+	rig := newFixRemoteRig(t)
+	rig.prov.SetIssue(42, &Issue{
+		ID:     42,
+		Title:  "feat: the owned one",
+		State:  "open",
+		Labels: []string{LabelAssigned},
+	})
+
+	if _, err := rig.drive(t, "42"); err != nil {
+		t.Fatalf("RunFix: %v", err)
+	}
+
+	c, err := ReadGTWYml(rig.cs.SelectedCwd())
+	if err != nil {
+		t.Fatalf("ReadGTWYml: %v", err)
+	}
+	if c.ChatID != rig.cs.ChatID {
+		t.Errorf("yml chat id = %q, want %q", c.ChatID, rig.cs.ChatID)
+	}
+}
+
 // TestFixRemote_HappyPath exercises the canonical flow:
 //
 //	/gtw fix 42

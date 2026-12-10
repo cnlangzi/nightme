@@ -200,6 +200,12 @@ type Context struct {
 	// caller then falls back to the local default branch.
 	InitialHead string
 
+	// ChatID is the chat that created the fix. The daemon's
+	// background reaper reports a worktree it could not reclaim to
+	// this chat and to nobody else. Optional: a yml written before
+	// the field existed leaves it empty.
+	ChatID string
+
 	State     State
 	UpdatedAt time.Time
 }

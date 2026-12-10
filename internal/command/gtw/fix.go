@@ -775,6 +775,7 @@ func completeFixAndDispatch(
 		Repo:        repo,
 		Provider:    provider,
 		InitialHead: initialHead,
+		ChatID:      chatID,
 	}, deps.Now); err != nil && !errors.Is(err, ErrGtwYmlExists) {
 		slog.Default().Warn("gtw: WriteGTWYml failed",
 			"worktree", worktreePath,

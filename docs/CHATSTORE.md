@@ -104,7 +104,7 @@ AgentEvent 出站 footer / AgentBar 必须用 **envelope 里的 `AgentSession`**
 4. 切回同一 key `chatID+cwd+agent` → 同一 `as.ID` + live handle（**进程内**；跨 daemon 重启无 live warm，只能 asFile→Detached→spawn）。
 5. 不向 warm AS 主动发新用户回合；warm 被动事件不丢弃。
 6. AS 身份 `(ChatSessionID, Agent, Cwd)` 不可变；任一变化即新 AS。
-7. daemon 级 idle 回收（`AgentReaper`）是唯一主动动 warm AS 的路径：只关底层 CLI + 置 exited，不提交回合，不改会话身份。
+7. daemon 级主动动 warm AS 的路径只有两条：`AgentReaper` 的 idle 回收（只关底层 CLI + 置 exited，不提交回合，不改会话身份）与 gtw 后台回收器回收已合并工作树时的 `Evict(worktree)`（销毁该 cwd 上的会话身份）。
 8. **Evict / Kill(cwd) 以 asPool 为准**，不能只扫 `cs.pool`。
 
 ---
@@ -228,6 +228,7 @@ func (p *AgentSessionPool) ListByChatCwd(chatID, cwd string) []*AgentSession
 - `EvictAgentSessionsInCwd(cwd)` / 按 cwd 的 Kill：受害者 = **`asPool.ListByChatCwd(cs.ChatID, cwd)`**（并清理仍在 `cs.pool` 的引用），**不是**只 `cs.AgentSessionsInCwd`。
 - 对每个：Close（若活）→ 移出 `cs.pool` → `asPool.Delete` → asFile.Delete → 清 `cs.subs`（仅销毁路径）。
 - `/gtw close`：`Evict(worktree)` → `SetSelectedCwd(repoRoot)`。
+- gtw 后台回收器：`Evict(worktree)` → `worktree remove` → `branch -D` → 清 PR cache（仅在分支已并入默认分支、且工作树无改动、无 chat 占用时）。
 - `/cwd`、`/gtw fix`：**禁止** Evict。
 
 ### 7.5 命令调用点

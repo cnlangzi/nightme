@@ -408,11 +408,13 @@ type DriverHandle = driver
 // SendPermission can route the answer back to the right JSON-RPC
 // call. encode, when set, builds the result for extension methods
 // (cursor/ask_question, cursor/create_plan). Nil keeps the ACP
-// session/request_permission outcome shape.
+// session/request_permission outcome shape. optionIDs holds the ids
+// the agent offered, so an answer it never offered can be reported.
 type permissionCall struct {
-	id     json.RawMessage
-	legacy bool
-	encode func(answer string) (any, error)
+	id        json.RawMessage
+	legacy    bool
+	encode    func(answer string) (any, error)
+	optionIDs map[string]struct{}
 }
 
 // initializeParams / newSessionParams / promptParams / contentBlock /
@@ -1124,6 +1126,10 @@ func (d *driver) translatePromptResponse(raw json.RawMessage) {
 // session/request_permission request. ACP represents the selected
 // option as the optionId supplied by the agent; callers pass that
 // opaque value through unchanged.
+//
+// An answer the agent never offered still goes out — refusing it
+// would leave the agent blocked — but it is logged so the mismatch is
+// visible.
 func (d *driver) SendPermission(response string) error {
 	d.permissionMu.Lock()
 	if len(d.permissions) == 0 {
@@ -1145,6 +1151,13 @@ func (d *driver) SendPermission(response string) error {
 		return d.rpc.requestAsync("permission_response", map[string]any{
 			"response": response,
 		})
+	}
+	if len(call.optionIDs) > 0 {
+		if _, ok := call.optionIDs[response]; !ok {
+			slog.Warn("acp: permission answer is not one of the offered option ids",
+				"option_id", response,
+				"session_id", d.sessionID)
+		}
 	}
 	return d.rpc.respond(call.id, map[string]any{
 		"outcome": map[string]any{
@@ -2201,13 +2214,10 @@ func configOptionString(v any) (string, bool) {
 
 func (d *driver) handlePermission(id json.RawMessage, raw json.RawMessage) {
 	var params struct {
-		Tool       json.RawMessage `json:"toolCall"`
-		ToolLegacy string          `json:"tool"`
-		Options    []struct {
-			OptionID string `json:"optionId"`
-			Name     string `json:"name"`
-		} `json:"options"`
-		Action string `json:"action"`
+		Tool       json.RawMessage    `json:"toolCall"`
+		ToolLegacy string             `json:"tool"`
+		Options    []permissionOption `json:"options"`
+		Action     string             `json:"action"`
 	}
 	if json.Unmarshal(raw, &params) != nil {
 		return
@@ -2225,20 +2235,52 @@ func (d *driver) handlePermission(id json.RawMessage, raw json.RawMessage) {
 	if toolName == "" {
 		toolName = params.ToolLegacy
 	}
-	options := make([]string, 0, len(params.Options))
-	for _, option := range params.Options {
-		if option.OptionID != "" {
-			options = append(options, option.OptionID)
-		} else {
-			options = append(options, option.Name)
-		}
-	}
+	options, optionIDs, offered := permissionOptions(params.Options)
 	d.permissionMu.Lock()
-	d.permissions = append(d.permissions, permissionCall{id: append(json.RawMessage(nil), id...), legacy: len(id) == 0})
+	d.permissions = append(d.permissions, permissionCall{
+		id:        append(json.RawMessage(nil), id...),
+		legacy:    len(id) == 0,
+		optionIDs: offered,
+	})
 	d.permissionMu.Unlock()
 	d.emit(agent.AgentEvent{Kind: agent.EventAgentPermission, Permission: &agent.AgentPermissionRequest{
-		Tool: toolName, Action: params.Action, Options: options, ResponseCh: make(chan string, 1),
+		Tool: toolName, Action: params.Action, Options: options, OptionIDs: optionIDs, ResponseCh: make(chan string, 1),
 	}})
+}
+
+// permissionOption is one option of a session/request_permission
+// request. optionId is the answer the agent expects back, name is
+// the text a human reads.
+type permissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+}
+
+// permissionOptions splits the agent's options into the text a human
+// reads and the ids it wants back. ACP names every option twice:
+// optionId is the answer, name is the label. An option without a name
+// falls back to its id, so the label is never empty while an id
+// exists.
+//
+// The third return value is the set of ids the agent offered, so
+// SendPermission can tell an answer the agent never offered from one
+// it did. It is nil when the request carried no id at all.
+func permissionOptions(raw []permissionOption) (labels []string, ids []string, offered map[string]struct{}) {
+	for _, option := range raw {
+		label := option.Name
+		if label == "" {
+			label = option.OptionID
+		}
+		labels = append(labels, label)
+		ids = append(ids, option.OptionID)
+		if option.OptionID != "" {
+			if offered == nil {
+				offered = make(map[string]struct{})
+			}
+			offered[option.OptionID] = struct{}{}
+		}
+	}
+	return labels, ids, offered
 }
 
 func (d *driver) handleToolStart(raw json.RawMessage) {

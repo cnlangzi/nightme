@@ -142,8 +142,8 @@ func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bo
 			RequestID: fmt.Sprintf("perm:%s:%d", chatID, time.Now().UnixNano()),
 			Kind:      kind,
 			Title:     title,
-			Body:      req.Tool + ": " + req.Action,
-			Options:   messages.ChoiceOptionsFromLabels(req.Options),
+			Body:      permissionBody(req),
+			Options:   permissionOptions(req),
 		}
 		if n := len(req.Questions); n > 0 {
 			card.Title = "Action Needed"
@@ -350,4 +350,38 @@ func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bo
 		}, true
 	}
 	return messages.OutboundMessage{}, false
+}
+
+// permissionBody is the card's text line: the tool, plus the action
+// when the agent described one. A request without an action (ACP's
+// questionnaire-over-permission path) has nothing to add, so the
+// separator would dangle.
+func permissionBody(req *agent.AgentPermissionRequest) string {
+	if req.Action == "" {
+		return req.Tool
+	}
+	return req.Tool + ": " + req.Action
+}
+
+// permissionOptions maps a permission request onto card buttons: the
+// label is what the agent calls the option, the id is what it wants
+// back. A bridge that offers one string per option leaves OptionIDs
+// empty and the answer is the label itself.
+func permissionOptions(req *agent.AgentPermissionRequest) []messages.ChoiceOption {
+	if len(req.Options) == 0 {
+		return nil
+	}
+	ids := req.OptionIDs
+	if len(ids) != len(req.Options) {
+		ids = nil
+	}
+	out := make([]messages.ChoiceOption, len(req.Options))
+	for i, label := range req.Options {
+		id := label
+		if ids != nil && ids[i] != "" {
+			id = ids[i]
+		}
+		out[i] = messages.ChoiceOption{ID: id, Label: label}
+	}
+	return out
 }

@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -397,6 +399,9 @@ func TestAcpSession_ParseMessageChunkEvent(t *testing.T) {
 	}
 }
 
+// TestAcpSession_ParsePermissionRequest verifies that the option id
+// the agent expects back travels apart from the label a human reads,
+// and that the answer keeps the id.
 func TestAcpSession_ParsePermissionRequest(t *testing.T) {
 	var output bytes.Buffer
 	a := &driver{ctx: context.Background(), events: make(chan agent.AgentEvent, 1), rpc: newRPCClient(&output)}
@@ -404,20 +409,131 @@ func TestAcpSession_ParsePermissionRequest(t *testing.T) {
 		JSONRPC: jsonRPCVersion,
 		ID:      json.RawMessage(`7`),
 		Method:  "session/request_permission",
-		Params:  json.RawMessage(`{"action":"run ls","toolCall":{"title":"Bash"},"options":[{"optionId":"allow_once"},{"optionId":"deny"}]}`),
+		Params:  json.RawMessage(`{"action":"run ls","toolCall":{"title":"Bash"},"options":[{"optionId":"allow_once","name":"Allow once"},{"optionId":"deny","name":"Deny"}]}`),
 	})
 	event := receiveEvent(t, a.events)
 	if event.Kind != agent.EventAgentPermission || event.Permission == nil {
 		t.Fatalf("event = %+v", event)
 	}
-	if event.Permission.Tool != "Bash" || len(event.Permission.Options) != 2 {
-		t.Fatalf("permission = %+v", event.Permission)
+	if event.Permission.Tool != "Bash" {
+		t.Fatalf("tool = %q, want Bash", event.Permission.Tool)
+	}
+	if got := event.Permission.Options; !slices.Equal(got, []string{"Allow once", "Deny"}) {
+		t.Fatalf("options = %v, want the labels", got)
+	}
+	if got := event.Permission.OptionIDs; !slices.Equal(got, []string{"allow_once", "deny"}) {
+		t.Fatalf("option ids = %v, want the option ids", got)
 	}
 	if err := a.SendPermission("allow_once"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(output.String(), `"optionId":"allow_once"`) {
 		t.Fatalf("response = %s", output.String())
+	}
+}
+
+// TestAcpSession_PermissionOptionFallbacks covers the two halves an
+// option can be missing: a nameless option falls back to its id, an
+// idless option answers with its label.
+func TestAcpSession_PermissionOptionFallbacks(t *testing.T) {
+	tests := []struct {
+		name   string
+		params string
+		labels []string
+		ids    []string
+	}{
+		{
+			name:   "name missing",
+			params: `{"options":[{"optionId":"allow-once"}]}`,
+			labels: []string{"allow-once"},
+			ids:    []string{"allow-once"},
+		},
+		{
+			name:   "option id missing",
+			params: `{"options":[{"name":"Allow"}]}`,
+			labels: []string{"Allow"},
+			ids:    []string{""},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &driver{ctx: context.Background(), events: make(chan agent.AgentEvent, 1), rpc: newRPCClient(io.Discard)}
+			a.handleMethod(rpcMessage{
+				JSONRPC: jsonRPCVersion,
+				ID:      json.RawMessage(`7`),
+				Method:  "session/request_permission",
+				Params:  json.RawMessage(tc.params),
+			})
+			event := receiveEvent(t, a.events)
+			if event.Permission == nil {
+				t.Fatalf("event = %+v", event)
+			}
+			if got := event.Permission.Options; !slices.Equal(got, tc.labels) {
+				t.Errorf("options = %v, want %v", got, tc.labels)
+			}
+			if got := event.Permission.OptionIDs; !slices.Equal(got, tc.ids) {
+				t.Errorf("option ids = %v, want %v", got, tc.ids)
+			}
+		})
+	}
+}
+
+// TestAcpSession_SendPermissionUnknownOptionID — an answer the agent
+// never offered still goes out (refusing it wedges the agent) and is
+// reported.
+func TestAcpSession_SendPermissionUnknownOptionID(t *testing.T) {
+	var output bytes.Buffer
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prev)
+
+	a := &driver{ctx: context.Background(), events: make(chan agent.AgentEvent, 1), rpc: newRPCClient(&output)}
+	a.handleMethod(rpcMessage{
+		JSONRPC: jsonRPCVersion,
+		ID:      json.RawMessage(`7`),
+		Method:  "session/request_permission",
+		Params:  json.RawMessage(`{"options":[{"optionId":"allow-once","name":"Allow once"},{"optionId":"deny","name":"Deny"}]}`),
+	})
+	receiveEvent(t, a.events)
+
+	if err := a.SendPermission("Allow once"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"optionId":"Allow once"`) {
+		t.Fatalf("response = %s", output.String())
+	}
+	if !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "Allow once") {
+		t.Fatalf("logs = %s, want a warning about the unknown option id", logs.String())
+	}
+}
+
+// TestAcpSession_LegacyPermissionRequest — the id-less permission_request
+// notification answers with permission_response, not the ACP outcome.
+func TestAcpSession_LegacyPermissionRequest(t *testing.T) {
+	var output bytes.Buffer
+	a := &driver{ctx: context.Background(), events: make(chan agent.AgentEvent, 1), rpc: newRPCClient(&output)}
+	a.handleMethod(rpcMessage{
+		JSONRPC: jsonRPCVersion,
+		Method:  "permission_request",
+		Params:  json.RawMessage(`{"tool":"Bash","options":[{"optionId":"allow_once"}]}`),
+	})
+	event := receiveEvent(t, a.events)
+	if event.Permission == nil {
+		t.Fatalf("event = %+v", event)
+	}
+	if got := event.Permission.Options; !slices.Equal(got, []string{"allow_once"}) {
+		t.Fatalf("options = %v", got)
+	}
+	if err := a.SendPermission("allow_once"); err != nil {
+		t.Fatal(err)
+	}
+	got := output.String()
+	if !strings.Contains(got, `"method":"permission_response"`) || !strings.Contains(got, `"response":"allow_once"`) {
+		t.Fatalf("response = %s", got)
+	}
+	if strings.Contains(got, "optionId") {
+		t.Fatalf("response = %s, want the legacy shape", got)
 	}
 }
 

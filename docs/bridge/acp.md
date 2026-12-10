@@ -110,7 +110,7 @@ CLI 保持自己的默认行为。
 | method | 方向 | 处理 |
 |---|---|---|
 | `session/update` | A→C | 走 §2.1 表 |
-| `session/request_permission` / `permission_request` | A→C | EventAgentPermission |
+| `session/request_permission` / `permission_request` | A→C | EventAgentPermission（option 的回传值与文案分开承载）|
 | `message_chunk`（top-level） | A→C | legacy EventAgentText |
 | `tool_start` / `tool_end` | A→C | legacy EventAgentTool{Start,End} |
 | `session_end` | A→C | EventAgentDone{ExitCode:0} |
@@ -142,6 +142,21 @@ driver.SetFlushHandler(myFlushHook)
 ```
 
 **All-or-nothing 语义**：装了 UpdateHandler 就 100% 接管 sessionUpdate 流（防止双发）；装了 MethodHandler 仅接管**未识别的**method，已识别的（§2.2）继续走 fallback。
+
+### 2.4 权限请求的 option 映射
+
+`session/request_permission` 的每个 option 同时带两个字段：`optionId` 是回传值（点击后必须原样还给 agent），`name` 是给人看的文案。
+
+| wire 字段 | 承载 | 用途 |
+|---|---|---|
+| `optionId` | `AgentPermissionRequest.OptionIDs[i]` | 点击回传值；`SendPermission` 把它写进 `{"outcome":{"outcome":"selected","optionId":…}}` |
+| `name` | `AgentPermissionRequest.Options[i]` | 权限卡按钮上显示的文案 |
+
+两者下标对齐。`name` 为空时回落到 `optionId`；`optionId` 为空时按钮的回传值等于文案。`OptionIDs` 为 nil 的 bridge（claudecode / codex / dsh / cursor / pi / omp）每个选项只有一条文案，回传值等于文案。
+
+应答帧的形状不随映射改变：`{"outcome":{"outcome":"selected","optionId":<回传值>}}`。
+
+回传值不在该请求的 option id 集合里时，`SendPermission` 仍然原样转发 —— 拒答会让 agent 一直挂起 —— 并记一条 warn。
 
 ---
 

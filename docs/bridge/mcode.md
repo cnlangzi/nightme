@@ -77,7 +77,7 @@ session/set_config_option {sessionId, configId: "permissionMode", value: "bypass
 
 ## 2. mcode 侧实测的协议事实
 
-以下是实现与测试的依据（`mcode` 0.8.3，裸 stdio 与 PTY 两种载体下结论一致）。
+以下是实现与测试的依据（`mcode` 0.8.8，裸 stdio 与 PTY 两种载体下结论一致）。
 
 ### 2.1 `initialize`
 
@@ -86,9 +86,10 @@ session/set_config_option {sessionId, configId: "permissionMode", value: "bypass
   "protocolVersion":1,
   "agentCapabilities":{
     "loadSession":true,
+    "mcpCapabilities":{"http":true,"sse":true},
     "promptCapabilities":{"image":true,"audio":false,"embeddedContext":false},
     "sessionCapabilities":{"list":{},"fork":{},"resume":{},"close":{}}},
-  "agentInfo":{"name":"minimax-code","title":"MiniMax Code","version":"0.8.3"},
+  "agentInfo":{"name":"minimax-code","title":"MiniMax Code","version":"0.8.8"},
   "_meta":{"minimax-code/extensions":{"version":1,
     "methods":["session/activate","mcode/session/activate","mcode/session/steer", "..."],
     "notifications":["mcode/session/current_session_update","mcode/session/queue_update",
@@ -134,9 +135,22 @@ session/set_config_option {sessionId, configId: "permissionMode", value: "bypass
  {"optionId":"deny","name":"Deny","kind":"reject_once"}]
 ```
 
+`optionId` 是回传值，`name` 是文案：权限卡的按钮显示 `name`，点击回传 `optionId`。
+
 nightme 的应答体 `{"outcome":{"outcome":"selected","optionId":…}}` 与 mcode 匹配。
 
 `permissionMode` 为 `default` 时，workspace 内的 `write` 与安全的 `bash` **不发**权限请求；外网 `curl` 这类风险操作才发。
+
+#### 2.4.1 问卷退化成的权限请求
+
+客户端不声明 elicitation 能力时（nightme 不声明），mcode 的问卷走权限通道：
+
+- option id 前缀：单步问卷是 `questionnaire:<requestId>:`，多步问卷是 `questionnaire:<requestId>:<stepId>:`
+- 每个选项：`optionId` = 前缀 + 选项自身的 id，`name` = 选项文案
+- 末尾追加一个取消项：`optionId` = 前缀 + `cancel`，`name` 在该步允许自由输入时是 `Reply in chat instead`，否则是 `Cancel`
+- `toolCall.title` 是问句文本，params 里没有 `action`
+
+这种请求在 nightme 侧仍然是权限卡（标题 `Waiting for approval`）：权限通道每步只能回一个 optionId，问句卡的自由输入与批量应答在权限通道上回传不了。
 
 ### 2.5 `session/cancel`
 
@@ -211,7 +225,7 @@ type configOptionSetter interface {
 }
 ```
 
-**注入失败是软失败**：`SetConfigOption` 报错时记一条 bridge 日志并返回 nil，session 照常启动。此时退回用户自己的 `permissionMode` —— 风险操作变成聊天里的权限卡片；无人值守的一次性 turn 由通用 `RunSession` 的 `Options[0] = allow-once` 自动放行。这与 opencode 的 `applyConfiguredModel` 是同一条策略。
+**注入失败是软失败**：`SetConfigOption` 报错时记一条 bridge 日志并返回 nil，session 照常启动。此时退回用户自己的 `permissionMode` —— 风险操作变成聊天里的权限卡片；无人值守的一次性 turn 由通用 `RunSession` 的 `OptionIDs[0] = allow-once` 自动放行。这与 opencode 的 `applyConfiguredModel` 是同一条策略。
 
 注入的值是调用方指定的模式，没有指定就是 `bypassPermissions`（bridge 自己的姿态）。server 拒绝一个它不认识的模式时同样走软失败：session 留在用户自己的模式上，不会因此升级成全权限。
 

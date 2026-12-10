@@ -312,15 +312,19 @@ func sessionText(terminal *AgentResultEvent, streamed []string) string {
 //
 // There is no interactive user on this path, so an unanswered
 // approval wedges the turn until the bridge's decline watchdog fires.
-// Options[0] is the bridge's own default choice — "Allow once" for
-// approvals, the first question label for AskUserQuestion — so the
-// turn proceeds the way it would with a user present.
+// The first option is the bridge's own default choice — "Allow once"
+// for approvals, the first question label for AskUserQuestion — so
+// the turn proceeds the way it would with a user present. An agent
+// that names its options twice (ACP) is answered with the option id,
+// not the label.
 func autoAllowSessionPermission(a *Agent, ev AgentEvent) error {
 	if ev.Permission == nil {
 		return nil
 	}
 	resp := permissionAllowOnce
-	if len(ev.Permission.Options) > 0 {
+	if len(ev.Permission.OptionIDs) > 0 && ev.Permission.OptionIDs[0] != "" {
+		resp = ev.Permission.OptionIDs[0]
+	} else if len(ev.Permission.Options) > 0 && ev.Permission.Options[0] != "" {
 		resp = ev.Permission.Options[0]
 	}
 	return a.SendPermission(resp)

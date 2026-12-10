@@ -435,6 +435,76 @@ func TestRunSession_AutoAllowsPermission(t *testing.T) {
 	}
 }
 
+// TestRunSession_AutoAllowsPermissionWithOptionIDs: an agent that
+// names its options twice is answered with the option id, not the
+// label.
+func TestRunSession_AutoAllowsPermissionWithOptionIDs(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-5", "model-v"),
+			{
+				Kind: EventAgentPermission,
+				Permission: &AgentPermissionRequest{
+					Tool:      "Bash",
+					Action:    "run ls",
+					Options:   []string{"Allow once", "Reject"},
+					OptionIDs: []string{"allow-once", "reject"},
+				},
+			},
+			{
+				Kind:   EventAgentResult,
+				Result: &AgentResultEvent{Text: "after approval"},
+			},
+		}
+	})
+	s := &sessionFakeStarter{name: "fake", newDriver: func(StartConfig) *sessionFakeDriver { return d }}
+
+	if _, err := RunSession(context.Background(), s, StartConfig{Workspace: "/ws"},
+		[]ContentBlock{{Type: ContentText, Text: "question"}}); err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	select {
+	case resp := <-d.perm:
+		if resp != "allow-once" {
+			t.Errorf("permission response = %q, want %q", resp, "allow-once")
+		}
+	default:
+		t.Error("permission was never answered")
+	}
+}
+
+// TestRunSession_AutoAllowsPermissionWithoutOptions: a request that
+// offers nothing falls back to the generic allow-once answer.
+func TestRunSession_AutoAllowsPermissionWithoutOptions(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-5", "model-v"),
+			{
+				Kind:       EventAgentPermission,
+				Permission: &AgentPermissionRequest{Tool: "Bash"},
+			},
+			{
+				Kind:   EventAgentResult,
+				Result: &AgentResultEvent{Text: "after approval"},
+			},
+		}
+	})
+	s := &sessionFakeStarter{name: "fake", newDriver: func(StartConfig) *sessionFakeDriver { return d }}
+
+	if _, err := RunSession(context.Background(), s, StartConfig{Workspace: "/ws"},
+		[]ContentBlock{{Type: ContentText, Text: "question"}}); err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	select {
+	case resp := <-d.perm:
+		if resp != permissionAllowOnce {
+			t.Errorf("permission response = %q, want %q", resp, permissionAllowOnce)
+		}
+	default:
+		t.Error("permission was never answered")
+	}
+}
+
 // ─── fresh session ────────────────────────────────────────────────
 
 // TestRunSession_ClearsSessionID: a one-shot turn always opens a

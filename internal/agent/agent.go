@@ -242,6 +242,13 @@ type AgentPermissionRequest struct {
 	// the full batch lives in Questions.
 	Options []string
 
+	// OptionIDs carries the answer each option expects, parallel to
+	// Options. A bridge that offers one string per option leaves it
+	// nil and the answer is the label itself. ACP names every option
+	// twice — optionId is what the agent wants back, name is what a
+	// human should read — so the two travel side by side.
+	OptionIDs []string
+
 	// Questions is the AskUserQuestion batch when the permission
 	// is a multi-choice prompt rather than a tool approval.
 	// Empty for allow/deny-style approvals. A single-question

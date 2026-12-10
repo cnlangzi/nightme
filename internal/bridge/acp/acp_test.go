@@ -508,6 +508,36 @@ func TestAcpSession_SendPermissionUnknownOptionID(t *testing.T) {
 	}
 }
 
+// TestAcpSession_SendPermissionIDlessOption — an option that carries
+// no id is answered with its label; that answer is sanctioned and
+// must not be reported as unknown.
+func TestAcpSession_SendPermissionIDlessOption(t *testing.T) {
+	var output bytes.Buffer
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prev)
+
+	a := &driver{ctx: context.Background(), events: make(chan agent.AgentEvent, 1), rpc: newRPCClient(&output)}
+	a.handleMethod(rpcMessage{
+		JSONRPC: jsonRPCVersion,
+		ID:      json.RawMessage(`7`),
+		Method:  "session/request_permission",
+		Params:  json.RawMessage(`{"options":[{"name":"Allow"},{"optionId":"deny","name":"Deny"}]}`),
+	})
+	receiveEvent(t, a.events)
+
+	if err := a.SendPermission("Allow"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"optionId":"Allow"`) {
+		t.Fatalf("response = %s", output.String())
+	}
+	if strings.Contains(logs.String(), "WARN") {
+		t.Fatalf("logs = %s, want no warning for a sanctioned answer", logs.String())
+	}
+}
+
 // TestAcpSession_LegacyPermissionRequest — the id-less permission_request
 // notification answers with permission_response, not the ACP outcome.
 func TestAcpSession_LegacyPermissionRequest(t *testing.T) {

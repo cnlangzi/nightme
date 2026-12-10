@@ -156,7 +156,7 @@ driver.SetFlushHandler(myFlushHook)
 
 应答帧的形状不随映射改变：`{"outcome":{"outcome":"selected","optionId":<回传值>}}`。
 
-回传值不在该请求的 option id 集合里时，`SendPermission` 仍然原样转发 —— 拒答会让 agent 一直挂起 —— 并记一条 warn。
+回传值不在该请求的选项对应的答案里时（选项的 `optionId`，没有 id 的选项则是它的文案），`SendPermission` 仍然原样转发 —— 拒答会让 agent 一直挂起 —— 并记一条 warn。
 
 ---
 

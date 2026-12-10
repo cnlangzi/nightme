@@ -143,7 +143,7 @@ func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bo
 			Kind:      kind,
 			Title:     title,
 			Body:      permissionBody(req),
-			Options:   permissionOptions(req),
+			Options:   permissionChoiceOptions(req),
 		}
 		if n := len(req.Questions); n > 0 {
 			card.Title = "Action Needed"
@@ -363,11 +363,11 @@ func permissionBody(req *agent.AgentPermissionRequest) string {
 	return req.Tool + ": " + req.Action
 }
 
-// permissionOptions maps a permission request onto card buttons: the
-// label is what the agent calls the option, the id is what it wants
-// back. A bridge that offers one string per option leaves OptionIDs
-// empty and the answer is the label itself.
-func permissionOptions(req *agent.AgentPermissionRequest) []messages.ChoiceOption {
+// permissionChoiceOptions maps a permission request onto card
+// buttons: the label is what the agent calls the option, the id is
+// what it wants back. A bridge that offers one string per option
+// leaves OptionIDs empty and the answer is the label itself.
+func permissionChoiceOptions(req *agent.AgentPermissionRequest) []messages.ChoiceOption {
 	if len(req.Options) == 0 {
 		return nil
 	}

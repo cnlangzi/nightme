@@ -1185,10 +1185,30 @@ ChoiceState.State == waiting_input
 
 - 单问题：`用户输入 → Action.Option = custom`
 - 多问题：`EncodeQuestionPicks()` → `Action.Option = nm-q:<JSON>`（最后一步生成）
+- 多选题：`nm-q:<JSON>`，该题的 `selected` 带全部选中项，可与 `custom` 并存
 
 `ActionPayload.Form` 已存在于统一消息模型中，但当前权限分发路径主要消费 `Action.Option`。第一版让 Telegram Adapter 按 Feishu 的既有方式生成 `Action.Option`，避免为了 ForceReply 立即修改所有 Bridge 的 permission 协议。
 
-### 12.4 ForceReply 期间处理普通消息
+### 12.4 多选题
+
+多选题（`ChoiceQuestion.Multi`）的选项按钮是 **toggle**，不是答案：
+
+```json
+{
+  "text": "✓ GPT-4",
+  "callback_data": "t:<shortID>:<optionIndex>"
+}
+```
+
+- 点一次选中、再点一次取消；点选 **不** 推进向导、**不** 产生 inbound。
+- 每次点选后重绘键盘（`editMessageText`）并把选中集合写回 `ChoiceState.Picks`（`nm-m:` 槽位）。状态存在 state store 里，重启后卡片仍显示已选状态。
+- 键盘末尾多一个 Submit 按钮：`callback_data = "s:<shortID>"`。Submit 才推进向导；最后一题 Submit 生成 `nm-q:` 批答。
+- `Required` 的多选题零选中时 Submit 被拒（`answerCallbackQuery` 弹提示），不产生 inbound。
+- `s:` 回调只对多选题有效；落到单选题上会被拒，上一题多选 Submit 的残留回调不会误答下一题。
+- 自由文本走 ForceReply，与已选中的选项合并进同一个 `QuestionPick`（`selected` + `custom`）。
+- 单选题若槽位里出现多个 `selected`，收敛成第一个并提示用户。
+
+### 12.5 ForceReply 期间处理普通消息
 
 用户可能忽略 ForceReply 提示，在群里直接发一条普通消息：
 

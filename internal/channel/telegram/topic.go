@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -196,21 +197,31 @@ func (a *Adapter) choiceKeyboard(state *ChoiceState) map[string]any {
 		return map[string]any{"inline_keyboard": []any{}}
 	}
 	options := state.Choice.Options
+	multi := false
 	if len(state.Choice.Questions) > state.Step {
 		options = state.Choice.Questions[state.Step].Options
+		multi = state.Choice.Questions[state.Step].Multi
 	}
 	if len(options) == 0 && len(state.Choice.Questions) == 0 {
 		return map[string]any{"inline_keyboard": []any{}}
 	}
-	rows := make([]any, 0, len(options)+1)
+	selected := multiSelection(state)
+	rows := make([]any, 0, len(options)+2)
 	for index, option := range options {
 		label := option.Label
 		if label == "" {
 			label = option.ID
 		}
+		if multi && slices.Contains(selected, option.ID) {
+			label = "✓ " + label
+		}
+		data := choiceCallbackData(state, index)
+		if multi {
+			data = toggleCallbackData(state, index)
+		}
 		button := map[string]any{
 			"text":          escapeInline(label),
-			"callback_data": choiceCallbackData(state, index),
+			"callback_data": data,
 		}
 		if len(state.Choice.Questions) > 0 {
 			rows = append(rows, []any{button})
@@ -229,11 +240,28 @@ func (a *Adapter) choiceKeyboard(state *ChoiceState) map[string]any {
 			"callback_data": inputCallbackData(state),
 		}})
 	}
+	if multi {
+		rows = append(rows, []any{map[string]any{
+			"text":          "Submit",
+			"callback_data": submitCallbackData(state),
+		}})
+	}
 	return map[string]any{"inline_keyboard": rows}
 }
 
 func choiceCallbackData(state *ChoiceState, optionIndex int) string {
 	return "c:" + shortID(state.RequestID) + ":" + strconv.Itoa(optionIndex)
+}
+
+// toggleCallbackData marks an option of a multi-select question. The
+// click flips the option instead of answering the question.
+func toggleCallbackData(state *ChoiceState, optionIndex int) string {
+	return "t:" + shortID(state.RequestID) + ":" + strconv.Itoa(optionIndex)
+}
+
+// submitCallbackData commits the picks of a multi-select question.
+func submitCallbackData(state *ChoiceState) string {
+	return "s:" + shortID(state.RequestID)
 }
 
 func inputCallbackData(state *ChoiceState) string {
@@ -271,6 +299,12 @@ func renderChoice(state *ChoiceState) string {
 		if state.Step < len(choice.Questions) {
 			body.WriteString("\n\n")
 			body.WriteString(escapeInline(choice.Questions[state.Step].Question))
+			if choice.Questions[state.Step].Multi {
+				if selected := multiSelection(state); len(selected) > 0 {
+					body.WriteString("\n\n")
+					body.WriteString(escapeInline("Selected: " + strings.Join(selected, ", ")))
+				}
+			}
 		}
 	} else if choice.Body != "" {
 		body.WriteString("\n\n")

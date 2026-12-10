@@ -25,7 +25,8 @@
 | 家族 | 标题 / 视觉 | 交互 | 点完去哪 |
 |------|-------------|------|----------|
 | **Receipt** | 无 👉；header 心跳 / 终态 | **无按钮** | PATCH 同一张 rolling-log |
-| **AskUserQuestion** | `👉 Action Needed`；多题 `· i/n` | 选项 + Type your answer + Skip + Submit | 单题立即 inbound；多题卡内翻页，最后一步 `nm-q:` |
+| **AskUserQuestion** | `👉 Action Needed`；多题 `· i/n` | 选项 + Type your answer + Skip + Submit（`Required` 题没有 Skip） | 单题立即 inbound；多题卡内翻页，最后一步 `nm-q:` |
+| **AskUserQuestion（多选）** | 同上 | 选项可反复点选 + Submit（`Required` 题没有 Skip） | 点选只重绘卡；Submit 才推进 |
 | **Approval** | **Waiting for approval** | Allow once / Reject **only** | `ApprovalResponse`；**不要**加 Type your answer |
 | **Decision (gtw)** | 无 👉；`ChoiceKindDecision` | `act:/gtw/...` 等宽 `column_set` | 合成 reaction → `gtw.HandleAction` → `OutChoicePatch` |
 
@@ -46,13 +47,19 @@ Dashboard 的 1/N 是 **host UI**：只有整批 `POST /api/respond` 之后才�
 
 ### 2.1 一击 vs 向导
 
-| `len(Questions)` | 卡面 | 点击 | inbound |
-|------------------|------|------|---------|
-| 0（approval / 旧 Options） | 选项按钮，无 input | `opt:<label>` | 立即，Option = 标签 |
-| 1 | 选项 + Type your answer + Skip + Submit | 选项 → 标签；Submit → `nm-q:` custom；Skip → `nm-q:` 空 selected | 立即 |
-| >1 | `👉 Action Needed · i/n`，每步同样 chrome | 中间：记 `Picks[i]`，`Step++`，**不 inbound**；最后一步 `nm-q:` 整批 | 仅最后一步 |
+| 题目形态 | 卡面 | 点击 | inbound |
+|----------|------|------|---------|
+| 0 题（approval / 旧 Options） | 选项按钮，无 input | `opt:<label>` | 立即，Option = 标签 |
+| 1 题，单选 | 选项 + Type your answer + Skip + Submit | 选项 → 标签；Submit → `nm-q:` custom；Skip → `nm-q:` 空 selected | 立即 |
+| 1 题，多选 | 选项（可反复点）+ Type your answer + Skip + Submit | 点选 → 只重绘卡，**不推进**；Submit → `nm-q:` 整批 | 仅 Submit |
+| 多题，全单选 | `👉 Action Needed · i/n`，每步同样 chrome | 中间：记 `Picks[i]`，`Step++`，**不 inbound**；最后一步 `nm-q:` 整批 | 仅最后一步 |
+| 多题，含多选 | 同上；多选那一步换多选 chrome | 多选题点选只重绘，Submit 才进下一题 | 仅最后一步 |
 
-### 2.2 三种答案形状
+多选题一律走向导：单题多选也要先点选、再 Submit。
+
+`Required` 题 **一律** 不渲染 Skip（单选、多选都一样），Submit 时零选中且无文本会被拒。`Required` 由 host 协议给出；dsh / cursor 的协议里还没有这个字段。
+
+### 2.2 答案形状
 
 Host 非 multi 题 **拒绝** `custom` 与 `selected` 同时有值。
 
@@ -61,6 +68,9 @@ Host 非 multi 题 **拒绝** `custom` 与 `selected` 同时有值。
 | 点选项 | `{id, selected:[label]}` | 选项原文 |
 | Skip this question | `{id, selected:[]}` | `""` |
 | Type your answer + Submit | `{id, selected:[], custom}` | `nm-c:` + 原文（encode 前剥前缀） |
+| 多选点选 + Submit | `{id, selected:[label, ...], custom?}` | `nm-m:` + `{"selected":[...],"custom":"..."}` |
+
+多选题可以同时带 `selected` 与 `custom`。单选题若槽位里出现多个 `selected`，收敛成第一个并提示用户。
 
 主聊天框里打的字 **不是** 当前题的答案。不要把普通 inbound text 当成 `custom`。
 
@@ -81,8 +91,8 @@ Host 非 multi 题 **拒绝** `custom` 与 `selected` 同时有值。
 1. **一张 form 包住全部可点控件**。同卡上、form **外面** 的 button **不会** 打 `card.action.trigger`（点了没日志、没 toast）。
 2. 每个 form 内控件要有 **ASCII `name`**（字母 / 数字 / 下划线）。中文 label 不能当 `name`。
 3. 要回调的 button 设 `form_action_type: "submit"`。普通 `value` button 在 form 里会被吞。
-4. 选项 `name` = `opt_0` / `opt_1` / …（下标，不是 label）。Skip = `skip_question`，Submit = `submit_custom`，input = `custom`。
-5. 向导每一步换 form 名：`question_form_<Step>`。Submit 之后飞书会把 **同名 form** 锁在已提交态，2/N 若仍叫 `question_form` 会点不动。
+4. 选项 `name` = `opt_0` / `opt_1` / …（下标，不是 label）。Skip = `skip_question`，Submit = `submit_custom`，input = `custom`。多选那一步的 Submit = `submit_multi`（`value.action = "submit:"`）。
+5. 向导每一步换 form 名：`question_form_<Step>`。Submit 之后飞书会把 **同名 form** 锁在已提交态，2/N 若仍叫 `question_form` 会点不动。多选那一步会原地重绘（点选、被拒的 Submit），form 名要再带一个修订号：`question_form_<Step>_<rev>`。
 6. **`card.action.trigger` 的 HTTP 响应里必须带回下一张卡**：
 
 ```json
@@ -118,8 +128,8 @@ form submit **经常省略** `value.action`，只带 `Action.Name`。
 
 `resolveCardAction` 顺序：
 
-1. `value.action` 若有，直接用（`opt:<label>` / `skip:` / `custom:` / `act:...`）
-2. 否则 `Name`：`submit_custom` → `custom:`，`skip_question` → `skip:`，`opt_N` → 当前题第 N 个 label
+1. `value.action` 若有，直接用（`opt:<label>` / `skip:` / `custom:` / `submit:` / `act:...`）
+2. 否则 `Name`：`submit_custom` → `custom:`，`submit_multi` → `submit:`，`skip_question` → `skip:`，`opt_N` → 当前题第 N 个 label
 3. 中文 label 从 `rememberOptCard` 记住的那张卡的 `cardOptionLabels` 取，**不要** 放进 `name`
 
 自定义文本：`Action.FormValue["custom"]`（string 或 `{value: string}`），不要只读 `InputValue`。
@@ -176,10 +186,10 @@ OutboundMessage{Kind: OutChoice, Choice}
         │
         ▼
 buildInteractiveCard          schema 2.0 + header 👉（Permission/Question）
-  ├ optWizards                Channel 私有 Step/Picks（不在 messages.Choice 上）
-  ├ questionStepOpen          → body 根 form question_form_<Step>
+  ├ optWizards                Channel 私有 Step/Picks/Rev（不在 messages.Choice 上）
+  ├ questionStepOpen          → body 根 form question_form_<Step>（多选那步带 _<rev>）
   │    ├ buildStackedButtons  opt_N + form_action_type=submit
-  │    └ questionCustomFields input name=custom / skip_question / submit_custom
+  │    └ questionCustomFields input name=custom / skip_question / submit_custom|submit_multi
   └ rememberOptCard(open_message_id)   供 opt_N → label
 
 用户点击
@@ -191,8 +201,8 @@ OnP2CardActionTrigger → handleCardAction
 resolveCardAction     value.action | Name(opt_N/skip/submit)
         │
         ├ act:  → handleActCardAction → inbound Reaction
-        ├ opt:/skip:/custom: → handleOptCardAction
-        │         applyOptClick / applyWizardClick
+        ├ opt:/skip:/custom:/submit: → handleOptCardAction
+        │         applyOptClick / applyWizardClick / applyMultiClick
         │         PATCH + 返回 callbackRawCard
         │         最后一步 inbound Option=nm-q:...
         └ else → toast "Recorded: <name>"
@@ -201,7 +211,7 @@ resolveCardAction     value.action | Name(opt_N/skip/submit)
 | 符号 | 文件 |
 |------|------|
 | `messages.Choice` / `ChoiceQuestion` / `ChoiceOption` | `internal/messages/session.go` |
-| `nm-q:` / `QuestionPick` | `internal/messages/question_picks.go` |
+| `nm-q:` / `nm-c:` / `nm-m:` / `QuestionPick` | `internal/messages/question_picks.go` |
 | 卡 JSON / form / 回调 | `internal/channel/feishu/adapter.go` |
 | host 批答 / custom | `internal/bridge/dsh/permissions.go` |
 | inbound 不把点击当新 prompt | `internal/gateway/inbound/action.go` |
@@ -222,6 +232,18 @@ go test ./internal/channel/feishu/ -count=1 -timeout 60s
 - 最后一步 inbound `nm-q:` 批答；终态回调卡无 form
 - `opt_0` 仅有 `Name`、没有 `value.action` 时仍能路由到 label
 - approval 卡没有 Type your answer / Skip
+
+`adapter_multiselect_test.go` 锁住的不变量：
+
+- 多选题卡渲染 `submit:` 按钮；`Required` 题不渲染 Skip
+- 点选只切换选中态并重绘卡，**不** inbound、不推进
+- 同一选项点两次回到未选中
+- Submit 后 inbound `nm-q:` 批答，该题 `Selected` 含全部选中项
+- 多选 + 自由文本同时进 `QuestionPick`
+- `Required` 多选零选中 Submit 被拒，无 inbound，卡片仍可交互
+- 多选题的 Skip 被拒（`Required` 题不能留空）
+- 上一题多选 Submit 的残留回调不会跳过下一题
+- 单选题槽位出现多个 `selected` 时收敛成第一个
 
 改回调结构或 form 名而不改这些测试，等于没锁。
 

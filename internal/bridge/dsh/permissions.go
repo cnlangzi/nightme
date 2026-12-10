@@ -146,10 +146,8 @@ func (d *driver) handleQuestionRequested(frameRpcID string, qr muxQuestionReques
 
 	// Render Action as "<header> — <question> [<opt1> | <opt2> | ...]"
 	// (matches codex §6.3 inline encoding so channels don't need
-	// to change). Multi-select questions use "[<multi>]" suffix
-	// (legacy from codex); we don't currently encode multi-select
-	// in our channel action string but the runtime can detect
-	// multi from options len.
+	// to change). Multi-select questions keep their own flag on the
+	// question; the action string stays the same for every kind.
 	var action strings.Builder
 	for i, q := range qr.Questions {
 		if i > 0 {
@@ -174,6 +172,7 @@ func (d *driver) handleQuestionRequested(frameRpcID string, qr muxQuestionReques
 			Header:   q.Header,
 			Question: q.Question,
 			Options:  optionLabels(q.Options),
+			Multi:    q.Multi,
 		}
 	}
 	firstOpts := qs[0].Options
@@ -235,9 +234,17 @@ func questionAnswerFromPicks(qs []questionPayload, picks []messages.QuestionPick
 		}
 		item := host.QuestionAnswerItem{ID: q.ID, Selected: []string{}}
 		if p, ok := byID[q.ID]; ok {
-			if p.Custom != "" {
+			switch {
+			case q.Multi:
+				// A multi-select question takes both the picked
+				// options and the free text.
+				if len(p.Selected) > 0 {
+					item.Selected = append([]string(nil), p.Selected...)
+				}
 				item.Custom = p.Custom
-			} else if len(p.Selected) > 0 {
+			case p.Custom != "":
+				item.Custom = p.Custom
+			case len(p.Selected) > 0:
 				item.Selected = append([]string(nil), p.Selected...)
 			}
 		}

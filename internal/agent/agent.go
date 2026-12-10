@@ -285,11 +285,16 @@ type AgentPermissionSettled struct {
 
 // AgentPermissionQuestion is one AskUserQuestion item on
 // EventAgentPermission. ID is echoed in the /api/respond batch.
+//
+// Multi means the user may pick more than one option; Required
+// means the question cannot be left empty.
 type AgentPermissionQuestion struct {
 	ID       string
 	Header   string
 	Question string
 	Options  []string
+	Multi    bool
+	Required bool
 }
 
 // AgentToolStartEvent carries metadata when a tool invocation begins.

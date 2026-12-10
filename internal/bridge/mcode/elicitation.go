@@ -74,9 +74,14 @@ func (h *elicitationHandler) handle(method string, params json.RawMessage, respo
 	case elicitationCreateMethod:
 		return h.handleCreate(params, respond)
 	case elicitationCompleteMethod:
-		// The questionnaire ended on the agent's side. It carries no
-		// id, so there is nothing to answer.
+		// The questionnaire ended on the agent's side. It is a
+		// notification and carries no id, so the answer is a no-op;
+		// answering anyway keeps an agent that sends it as a request
+		// from waiting for a reply that never comes.
 		cLog("elicitation complete")
+		if respond != nil {
+			respond(nil, map[string]any{}, nil)
+		}
 		return true
 	default:
 		return false
@@ -294,8 +299,19 @@ func parseElicitationSteps(raw json.RawMessage) ([]elicitationStep, error) {
 //
 // mcode names the companion after its step ("<stepId>__other") and
 // appends a "_" while that name is taken by another step, so the
-// companion is recognized by its name, never rebuilt. A property that
-// is itself the base of another companion is a step, not a companion.
+// companion is recognized by its name, never rebuilt.
+//
+// Three rules tell a companion from a step that merely looks like one:
+//
+//   - A property that offers choices is a step: mcode's companion is
+//     always a bare string.
+//   - A property another property is named after is a step: mcode
+//     names a companion after a step, never after another companion.
+//   - A step whose own id ends in "__other" leaves two properties
+//     claiming the same owner ("<id>__other" and "<id>__other_").
+//     mcode hands the padded name to the companion, so the most
+//     padded name of an owner is the companion and the others are
+//     steps.
 //
 // The first result marks the companion properties; the second maps a
 // step onto its companion.
@@ -310,16 +326,47 @@ func otherFieldOwners(names []string, props map[string]json.RawMessage) (map[str
 	for _, owner := range base {
 		isBase[owner] = true
 	}
-	companions := map[string]bool{}
-	companionOf := map[string]string{}
-	for name, owner := range base {
-		if isBase[name] {
+	// The candidates of every owner, in the order the schema lists
+	// them — the outcome must not depend on Go's map order.
+	candidates := map[string][]string{}
+	for _, name := range names {
+		owner, ok := base[name]
+		if !ok || isBase[name] {
 			continue
 		}
-		companions[name] = true
-		companionOf[owner] = name
+		if hasOptions(props[name]) {
+			continue
+		}
+		candidates[owner] = append(candidates[owner], name)
+	}
+	companions := map[string]bool{}
+	companionOf := map[string]string{}
+	for owner, cands := range candidates {
+		companion := cands[0]
+		for _, name := range cands {
+			if companionPadding(name) > companionPadding(companion) {
+				companion = name
+			}
+		}
+		companions[companion] = true
+		companionOf[owner] = companion
 	}
 	return companions, companionOf
+}
+
+// hasOptions reports whether a property offers choices.
+func hasOptions(raw json.RawMessage) bool {
+	var prop schemaProperty
+	if json.Unmarshal(raw, &prop) != nil {
+		return false
+	}
+	return len(prop.options()) > 0
+}
+
+// companionPadding counts the underscores mcode appended to a
+// companion name.
+func companionPadding(name string) int {
+	return len(name) - len(strings.TrimRight(name, "_"))
 }
 
 // otherFieldOwner reports the step a property is the free-text

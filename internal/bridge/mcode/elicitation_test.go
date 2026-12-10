@@ -90,6 +90,15 @@ type elicitationRun struct {
 // card with the given answer.
 func runElicitation(t *testing.T, params, answer string) elicitationRun {
 	t.Helper()
+	return runElicitationWithID(t, params, answer, "9")
+}
+
+// runElicitationWithID feeds one request that carries the given
+// JSON-RPC id. An empty id models a notification: the bridge's
+// respond callback falls back to the request's id and writes nothing
+// when there is none.
+func runElicitationWithID(t *testing.T, params, answer, requestID string) elicitationRun {
+	t.Helper()
 	var run elicitationRun
 	view := &acp.SessionView{
 		AskUser: func(req *agent.AgentPermissionRequest, encode func(string) (any, error)) bool {
@@ -105,6 +114,12 @@ func runElicitation(t *testing.T, params, answer string) elicitationRun {
 	}
 	handled := NewMethodHandler(view)(elicitationCreateMethod, json.RawMessage(params),
 		func(id json.RawMessage, result any, err error) bool {
+			if len(id) == 0 {
+				id = json.RawMessage(requestID)
+			}
+			if len(id) == 0 {
+				return true
+			}
 			run.responded = true
 			run.respondErr = err
 			return true
@@ -407,7 +422,8 @@ func TestElicitation_NoCardAvailableAnswersWithError(t *testing.T) {
 }
 
 // TestElicitation_CompleteIsNotAnswered pins that the notification
-// that ends a questionnaire is not answered: it carries no id.
+// that ends a questionnaire is not answered: it carries no id, so
+// the bridge writes no frame for it.
 func TestElicitation_CompleteIsNotAnswered(t *testing.T) {
 	view := &acp.SessionView{
 		AskUser: func(req *agent.AgentPermissionRequest, encode func(string) (any, error)) bool {
@@ -418,7 +434,11 @@ func TestElicitation_CompleteIsNotAnswered(t *testing.T) {
 	answered := false
 	handled := NewMethodHandler(view)(elicitationCompleteMethod, json.RawMessage(`{"elicitationId":"e1"}`),
 		func(id json.RawMessage, result any, err error) bool {
-			answered = true
+			// The bridge falls back to the request's id, which a
+			// notification does not have.
+			if len(id) > 0 {
+				answered = true
+			}
 			return true
 		})
 	if !handled {
@@ -426,6 +446,33 @@ func TestElicitation_CompleteIsNotAnswered(t *testing.T) {
 	}
 	if answered {
 		t.Error("the completion notification was answered")
+	}
+}
+
+// TestElicitation_CompleteAsRequestIsAnswered pins that an agent
+// that sends the completion as a request gets an answer: a claimed
+// request without a reply leaves the agent waiting.
+func TestElicitation_CompleteAsRequestIsAnswered(t *testing.T) {
+	view := &acp.SessionView{
+		AskUser: func(req *agent.AgentPermissionRequest, encode func(string) (any, error)) bool {
+			t.Error("the completion notification raised a question card")
+			return true
+		},
+	}
+	answered := false
+	handled := NewMethodHandler(view)(elicitationCompleteMethod, json.RawMessage(`{"elicitationId":"e1"}`),
+		func(id json.RawMessage, result any, err error) bool {
+			if len(id) == 0 {
+				id = json.RawMessage("11")
+			}
+			answered = true
+			return true
+		})
+	if !handled {
+		t.Error("the completion notification was not claimed")
+	}
+	if !answered {
+		t.Error("the completion request was not answered")
 	}
 }
 
@@ -442,13 +489,20 @@ func TestElicitation_OtherMethodIsNotClaimed(t *testing.T) {
 // step is recognized by the name the schema carries, not by one the
 // bridge rebuilds: mcode appends a "_" when the name it wants is
 // taken by another step.
+//
+// The schema is the shape mcode emits for two steps whose ids
+// collide: "env" and "env__other", both allowing a free-text answer.
+// The companion of "env" is "env__other_" and the companion of
+// "env__other" is "env__other__other".
 func TestElicitation_CompanionNameCollision(t *testing.T) {
 	request := `{"mode":"form","message":"m","requestedSchema":{"type":"object","properties":{
 	  "env":{"type":"string","title":"Which environment?","oneOf":[{"const":"dev","title":"Development"}]},
-	  "env__other":{"type":"string","title":"Which environment? — Other"},
-	  "env__other_":{"type":"string","title":"Which environment? — Other"}}}}`
+	  "env__other_":{"type":"string","title":"Which environment? — Other"},
+	  "env__other":{"type":"string","title":"Which other environment?","oneOf":[{"const":"stage","title":"Staging"}]},
+	  "env__other__other":{"type":"string","title":"Which other environment? — Other"}}}}`
 	run := runElicitation(t, request, answerBatch(t,
 		messages.QuestionPick{ID: "env", Custom: "staging"},
+		messages.QuestionPick{ID: "env__other", Custom: "canary"},
 	))
 	if run.encodeErr != nil {
 		t.Fatalf("encode: %v", run.encodeErr)
@@ -460,11 +514,111 @@ func TestElicitation_CompanionNameCollision(t *testing.T) {
 	if got := content["env__other_"]; got != "staging" {
 		t.Errorf("content[env__other_] = %v, want staging", got)
 	}
-	if len(run.request.Questions) != 1 {
-		t.Fatalf("card questions = %+v, want the step alone", run.request.Questions)
+	if got := content["env__other__other"]; got != "canary" {
+		t.Errorf("content[env__other__other] = %v, want canary", got)
 	}
-	if run.request.Questions[0].ID != "env" {
-		t.Errorf("card question id = %q, want env", run.request.Questions[0].ID)
+	want := []string{"env", "env__other"}
+	if len(run.request.Questions) != len(want) {
+		t.Fatalf("card questions = %+v, want %v", run.request.Questions, want)
+	}
+	for i, id := range want {
+		if run.request.Questions[i].ID != id {
+			t.Errorf("card question %d = %q, want %q", i, run.request.Questions[i].ID, id)
+		}
+	}
+}
+
+// TestElicitation_CompanionResolutionIsStable pins that the same
+// schema always yields the same companion: the outcome must not
+// depend on Go's map order.
+func TestElicitation_CompanionResolutionIsStable(t *testing.T) {
+	request := `{"mode":"form","message":"m","requestedSchema":{"type":"object","properties":{
+	  "env":{"type":"string","title":"Which environment?","oneOf":[{"const":"dev","title":"Development"}]},
+	  "env__other":{"type":"string","title":"Which environment? — Other"},
+	  "env__other_":{"type":"string","title":"Which environment? — Other"}}}}`
+	var first map[string]any
+	for range 200 {
+		run := runElicitation(t, request, answerBatch(t,
+			messages.QuestionPick{ID: "env", Custom: "staging"},
+		))
+		if run.encodeErr != nil {
+			t.Fatalf("encode: %v", run.encodeErr)
+		}
+		content, ok := run.result["content"].(map[string]any)
+		if !ok {
+			t.Fatalf("result = %v, want a content object", run.result)
+		}
+		if first == nil {
+			first = content
+			continue
+		}
+		if !reflect.DeepEqual(first, content) {
+			t.Fatalf("content = %v, want the same answer every time (%v)", content, first)
+		}
+	}
+}
+
+// TestElicitation_StepNamedLikeACompanion pins that a step whose own
+// id ends in "__other" is a question of its own: the name a property
+// carries says nothing about what it is.
+func TestElicitation_StepNamedLikeACompanion(t *testing.T) {
+	request := `{"mode":"form","message":"m","requestedSchema":{"type":"object","properties":{
+	  "env":{"type":"string","title":"Which environment?","oneOf":[{"const":"dev","title":"Development"}]},
+	  "env__other":{"type":"string","title":"Which other environment?","oneOf":[{"const":"stage","title":"Staging"}]},
+	  "env__other_":{"type":"string","title":"Which environment? — Other"}}}}`
+	run := runElicitation(t, request, answerBatch(t,
+		messages.QuestionPick{ID: "env__other", Selected: []string{"Staging"}},
+	))
+	if run.encodeErr != nil {
+		t.Fatalf("encode: %v", run.encodeErr)
+	}
+	want := []string{"env", "env__other"}
+	if len(run.request.Questions) != len(want) {
+		t.Fatalf("card questions = %+v, want %v", run.request.Questions, want)
+	}
+	for i, id := range want {
+		if run.request.Questions[i].ID != id {
+			t.Errorf("card question %d = %q, want %q", i, run.request.Questions[i].ID, id)
+		}
+	}
+	content, ok := run.result["content"].(map[string]any)
+	if !ok {
+		t.Fatalf("result = %v, want a content object", run.result)
+	}
+	if got := content["env__other"]; got != "stage" {
+		t.Errorf("content[env__other] = %v, want stage", got)
+	}
+}
+
+// TestElicitation_FreeTextStepNamedLikeACompanion pins that a step
+// whose own id ends in "__other" and that takes no choices is a
+// question too: only the name mcode padded is the companion.
+func TestElicitation_FreeTextStepNamedLikeACompanion(t *testing.T) {
+	request := `{"mode":"form","message":"m","requestedSchema":{"type":"object","properties":{
+	  "env":{"type":"string","title":"Which environment?","oneOf":[{"const":"dev","title":"Development"}]},
+	  "env__other_":{"type":"string","title":"Which environment? — Other"},
+	  "env__other":{"type":"string","title":"Which other environment?"}}}}`
+	run := runElicitation(t, request, answerBatch(t,
+		messages.QuestionPick{ID: "env__other", Custom: "canary"},
+	))
+	if run.encodeErr != nil {
+		t.Fatalf("encode: %v", run.encodeErr)
+	}
+	want := []string{"env", "env__other"}
+	if len(run.request.Questions) != len(want) {
+		t.Fatalf("card questions = %+v, want %v", run.request.Questions, want)
+	}
+	for i, id := range want {
+		if run.request.Questions[i].ID != id {
+			t.Errorf("card question %d = %q, want %q", i, run.request.Questions[i].ID, id)
+		}
+	}
+	content, ok := run.result["content"].(map[string]any)
+	if !ok {
+		t.Fatalf("result = %v, want a content object", run.result)
+	}
+	if got := content["env__other"]; got != "canary" {
+		t.Errorf("content[env__other] = %v, want canary", got)
 	}
 }
 

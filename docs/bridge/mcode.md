@@ -310,7 +310,7 @@ handler 认领两个 method：`elicitation/create`（应答）与 `elicitation/c
 | `type == "array"` | `Multi` |
 | 属性名出现在 `required` 里 | `Required` |
 
-问题顺序 = 属性在 JSON 里的出现顺序。自由输入伴随属性（`<stepId>__other`，冲突时 mcode 追加 `_`）不算独立问题，它是它那一步的伴随字段 —— 名字以 schema 里实际出现的为准，bridge 不自己拼。
+问题顺序 = 属性在 JSON 里的出现顺序。自由输入伴随属性（`<stepId>__other`，名字被占用时 mcode 追加 `_`）不算独立问题，它是它那一步的伴随字段 —— 名字以 schema 里实际出现的为准，bridge 不自己拼。区分伴随属性与同名步骤靠三条规则：带选项的属性永远是步骤（mcode 的伴随属性是纯字符串）；被别的属性以它为前缀的属性永远是步骤（mcode 只以步骤 id 给伴随属性命名）；一个步骤名下有多个候选时，取**下划线最多**的那个（mcode 是在名字被占用时追加 `_`），其余是 id 恰好以 `__other` 结尾的步骤。
 
 卡片本身：`Tool: "AskUserQuestion"`、`Kind: question`、`Action` = 请求的 `message`、`Options` = 第一题的选项文案。
 

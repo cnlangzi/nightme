@@ -91,9 +91,14 @@ var reaperAdvice = map[string]string{
 	reasonDirty:              "先在工作树里提交或丢弃改动；也可以直接运行 `/gtw close`",
 	reasonLocalCommits:       "确认这些提交是否还要保留：推送它们，或直接运行 `/gtw close`",
 	reasonRemoveFailed:       "工作树可能还被占用（运行中的 agent、未跟踪文件）；处理后重试，或直接运行 `/gtw close`",
-	reasonBranchDeleteFailed: "该分支可能仍被另一个工作树检出；解除后重试，或直接运行 `/gtw close`",
+	reasonBranchDeleteFailed: "该分支可能仍被另一个工作树检出；解除后重试，或手动 `git branch -D`",
 	reasonEvictFailed:        "有 agent 会话没能停止；手动结束后重试，或直接运行 `/gtw close`",
 }
+
+// adviceBranchLeftBehind is the advice for a branch that outlived
+// its worktree: `/gtw close` reads the worktree's state file, which
+// is gone with the directory, so the branch is the user's to remove.
+const adviceBranchLeftBehind = "分支仍在本地（含 PR 之外的提交）：确认后手动 `git branch -D`"
 
 // reaperNoticeHeader opens every notice the worker sends. It is a
 // fixed string so the chat can tell a background task's report apart
@@ -110,8 +115,8 @@ type ReaperDeps struct {
 	// Mgrs hands the worker the daemon's per-channel chatsession
 	// managers — the chats whose workspaces name the repositories
 	// worth scanning, and whose agent sessions say which chat owns
-	// a worktree. It is called once per scan, so a channel that
-	// starts later is picked up without restarting the worker.
+	// a worktree. It is read on demand, so a channel that starts
+	// later is picked up without restarting the worker.
 	Mgrs func() []*chatsession.Manager
 
 	// ChatStore maps a ChatSession id onto the chat id. The
@@ -131,6 +136,11 @@ type reaperFault struct {
 	worktree string
 	branch   string
 	reason   string
+	// advice is what the chat can do about it. Empty means the
+	// reason's standing advice; a fault whose remedy differs from
+	// the standing one — a branch that outlived its worktree —
+	// carries its own.
+	advice string
 }
 
 type mergedWorktreeReaper struct {
@@ -263,10 +273,52 @@ func (r *mergedWorktreeReaper) scan(ctx context.Context) {
 	sessions := r.sessions()
 	r.retryPending(ctx, sessions)
 	repos := r.discover(ctx, r.candidateDirs(sessions))
+	r.pruneForgotten(r.livePaths(repos))
+	// The persisted rows do not change under the worker's feet, so
+	// the map is built once per scan, not once per candidate.
+	chatIDs := r.chatIDBySessionID()
 	for _, repo := range repos {
-		r.processRepo(ctx, repo, sessions)
+		r.processRepo(ctx, repo, sessions, chatIDs)
 	}
 	r.flushFaults(ctx)
+}
+
+// livePaths collects the worktrees the worker still has business
+// with: the candidates it found, plus the teardowns it is still
+// finishing.
+func (r *mergedWorktreeReaper) livePaths(repos []reaperRepo) map[string]struct{} {
+	live := map[string]struct{}{}
+	for _, repo := range repos {
+		for _, cand := range repo.candidates {
+			live[pathutil.Clean(cand.entry.Path)] = struct{}{}
+		}
+	}
+	r.mu.Lock()
+	for _, p := range r.pending {
+		live[pathutil.Clean(p.worktree)] = struct{}{}
+	}
+	r.mu.Unlock()
+	return live
+}
+
+// pruneForgotten drops the state of worktrees that are no longer
+// candidates. A worktree the user closed by hand leaves its report
+// behind, and the next fix at the same path — the slugs are
+// deterministic, so the path repeats — would never be reported.
+func (r *mergedWorktreeReaper) pruneForgotten(live map[string]struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k := range r.notified {
+		path, _, _ := strings.Cut(k, "\x00")
+		if _, ok := live[path]; !ok {
+			delete(r.notified, k)
+		}
+	}
+	for path := range r.owners {
+		if _, ok := live[path]; !ok {
+			delete(r.owners, path)
+		}
+	}
 }
 
 // sessions returns every ChatSession the daemon holds, across all
@@ -421,7 +473,12 @@ func ownedCandidates(primary string, entries []WorktreeEntry) []reaperCandidate 
 // fetch and no platform call. The fetch comes last, once per
 // repository, and only for the repositories that still hold a
 // candidate worth proving.
-func (r *mergedWorktreeReaper) processRepo(ctx context.Context, repo reaperRepo, sessions []*chatsession.ChatSession) {
+func (r *mergedWorktreeReaper) processRepo(
+	ctx context.Context,
+	repo reaperRepo,
+	sessions []*chatsession.ChatSession,
+	chatIDs map[string]string,
+) {
 	unlock, ok := r.lockChats(repo, sessions)
 	if !ok {
 		return
@@ -436,13 +493,22 @@ func (r *mergedWorktreeReaper) processRepo(ctx context.Context, repo reaperRepo,
 	for _, cand := range repo.candidates {
 		worktree := cand.entry.Path
 
-		if !r.idleFor(ctx, cand) {
+		// The gates read git, and the run locks of the chats in
+		// this repository are held while they do: a /gtw command
+		// running there blocks on a lock the worker holds. The
+		// per-candidate budget keeps a wedged filesystem from
+		// parking the user's command for the CLI timeout, once
+		// per candidate.
+		cctx, cancel := context.WithTimeout(ctx, mergedReaperCandidateTimeout)
+		idle := r.idleFor(cctx, cand)
+		cancel()
+		if !idle {
 			continue
 		}
 		if r.chatInside(worktree, sessions) {
 			continue
 		}
-		owner := r.ownerOf(cand)
+		owner := r.ownerOf(cand, chatIDs)
 		if owner == "" {
 			r.logger.Info("gtw: merged-worktree reaper skipped a worktree — no chat owns it",
 				"repo", repo.primary, "worktree", worktree, "branch", cand.snap.Branch)
@@ -550,6 +616,9 @@ func (r *mergedWorktreeReaper) idleFor(ctx context.Context, cand reaperCandidate
 		return false
 	}
 	now := time.Now()
+	if r.deps.Now != nil {
+		now = r.deps.Now()
+	}
 	if latest.After(now) {
 		return false
 	}
@@ -638,7 +707,7 @@ func (r *mergedWorktreeReaper) chatInside(worktree string, sessions []*chatsessi
 // A worktree nobody can be attributed to is not the worker's to tear
 // down: the report has nowhere to go, and a teardown nobody owns is
 // a teardown nobody can audit.
-func (r *mergedWorktreeReaper) ownerOf(cand reaperCandidate) string {
+func (r *mergedWorktreeReaper) ownerOf(cand reaperCandidate, chatIDs map[string]string) string {
 	if cand.snap.ChatID != "" {
 		return cand.snap.ChatID
 	}
@@ -649,7 +718,7 @@ func (r *mergedWorktreeReaper) ownerOf(cand reaperCandidate) string {
 	if cached {
 		return owner
 	}
-	owner = r.inferOwner(cand.entry.Path)
+	owner = r.inferOwner(cand.entry.Path, chatIDs)
 	if owner == "" {
 		return ""
 	}
@@ -661,7 +730,7 @@ func (r *mergedWorktreeReaper) ownerOf(cand reaperCandidate) string {
 
 // inferOwner attributes a worktree to the chat whose agent session
 // ran in it most recently.
-func (r *mergedWorktreeReaper) inferOwner(worktree string) string {
+func (r *mergedWorktreeReaper) inferOwner(worktree string, chatIDs map[string]string) string {
 	type candidate struct {
 		chatID string
 		at     time.Time
@@ -685,12 +754,11 @@ func (r *mergedWorktreeReaper) inferOwner(worktree string) string {
 	}
 
 	if r.daemon.ASFile != nil {
-		bySessionID := r.chatIDBySessionID()
 		for _, e := range r.daemon.ASFile.List() {
 			if e == nil || !pathutil.Equal(e.Cwd, worktree) {
 				continue
 			}
-			chatID := bySessionID[e.ChatSessionID]
+			chatID := chatIDs[e.ChatSessionID]
 			if chatID == "" {
 				continue
 			}
@@ -949,7 +1017,14 @@ func (r *mergedWorktreeReaper) reap(
 	if now != tip {
 		r.logger.Warn("gtw: merged-worktree reaper left a branch that moved past the proven commit",
 			"worktree", worktree, "branch", branch, "proven", tip, "tip", now)
-		r.addFault(reaperFault{owner: owner, worktree: worktree, branch: branch, reason: reasonLocalCommits})
+		r.addFault(reaperFault{
+			owner: owner, worktree: worktree, branch: branch,
+			reason: reasonLocalCommits,
+			// The worktree is gone, and with it the state file
+			// `/gtw close` reads. The branch is the user's to
+			// remove.
+			advice: adviceBranchLeftBehind,
+		})
 		return
 	}
 	if _, stderr, err := r.deps.Git.Run(ctx, repo.primary, "branch", "-D", branch); err != nil {
@@ -971,7 +1046,11 @@ func (r *mergedWorktreeReaper) reap(
 // from `<worktree>/internal` holds a live CLI whose cwd disappears
 // with the directory.
 //
-// It returns the cwds whose sessions survived the eviction.
+// It returns the cwds whose sessions did not close cleanly. The
+// eviction drops the pool entry either way, so the outcome is read
+// from the eviction's own report — a session whose bridge refused
+// to close may still have a live process in the directory the
+// teardown is about to delete.
 func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatsession.ChatSession) []string {
 	cwds := []string{worktree}
 	seen := map[string]struct{}{pathutil.Clean(worktree): {}}
@@ -989,13 +1068,23 @@ func (r *mergedWorktreeReaper) evictSessions(worktree string, sessions []*chatse
 		}
 	}
 	var failed []string
+	failedSeen := map[string]struct{}{}
 	for _, cwd := range cwds {
 		for _, cs := range sessions {
 			if cs == nil {
 				continue
 			}
-			cs.EvictAgentSessionsInCwd(cwd)
-			if left := cs.AgentSessionsForCwd(cwd); len(left) > 0 {
+			_, results := cs.EvictAgentSessionsInCwd(cwd)
+			for _, res := range results {
+				if res.Err == nil {
+					continue
+				}
+				r.logger.Warn("gtw: merged-worktree reaper could not stop an agent session",
+					"cwd", cwd, "agent", res.Agent, "err", res.Err)
+				if _, dup := failedSeen[cwd]; dup {
+					continue
+				}
+				failedSeen[cwd] = struct{}{}
 				failed = append(failed, cwd)
 			}
 		}
@@ -1096,6 +1185,9 @@ func (r *mergedWorktreeReaper) addFault(f reaperFault) {
 			"worktree", f.worktree, "branch", f.branch, "reason", f.reason)
 		return
 	}
+	if f.advice == "" {
+		f.advice = reaperAdvice[f.reason]
+	}
 	r.mu.Lock()
 	r.faults = append(r.faults, f)
 	r.mu.Unlock()
@@ -1133,20 +1225,17 @@ func (r *mergedWorktreeReaper) flushFaults(ctx context.Context) {
 
 	for _, owner := range order {
 		items := byChat[owner]
-		cs := r.chatByID(owner)
-		if cs == nil {
-			r.logger.Warn("gtw: merged-worktree reaper could not reach the chat that owns a worktree",
-				"chat", owner, "worktrees", len(items))
-			continue
+		var em messages.Emitter
+		if cs := r.chatByID(owner); cs != nil {
+			em = cs.Emitter()
 		}
-		em := cs.Emitter()
 		if em == nil {
 			r.logger.Warn("gtw: merged-worktree reaper could not reach the chat that owns a worktree",
 				"chat", owner, "worktrees", len(items))
 			continue
 		}
 		if _, err := em.Send(ctx, messages.OutboundMessage{
-			ChatID:  cs.ChatID,
+			ChatID:  owner,
 			Kind:    messages.OutReply,
 			ReplyTo: "",
 			Text:    renderReaperNotice(items),
@@ -1205,10 +1294,14 @@ func renderReaperNotice(faults []reaperFault) string {
 	b.WriteString(reaperNoticeHeader + "\n")
 	b.WriteString(reaperNoticeDisclaimer + "\n")
 	for _, f := range faults {
+		advice := f.advice
+		if advice == "" {
+			advice = reaperAdvice[f.reason]
+		}
 		fmt.Fprintf(&b, "\n→ 分支: %s\n", f.branch)
 		fmt.Fprintf(&b, "→ 工作树: %s\n", f.worktree)
 		fmt.Fprintf(&b, "→ 原因: %s\n", f.reason)
-		fmt.Fprintf(&b, "→ 建议: %s\n", reaperAdvice[f.reason])
+		fmt.Fprintf(&b, "→ 建议: %s\n", advice)
 	}
 	return b.String()
 }

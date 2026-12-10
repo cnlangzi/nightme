@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cnlangzi/nightme/internal/agent"
+	"github.com/cnlangzi/nightme/internal/agentsession/agentstest"
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/chatstore"
 	"github.com/cnlangzi/nightme/internal/messages"
@@ -1303,21 +1305,27 @@ func TestMergedWorktreeReaper_AggregatesTheFaultsOfOneChat(t *testing.T) {
 // and returns its path.
 func (r *reaperRig) addWorktree(branch, chatID string) string {
 	r.t.Helper()
-	wt := WorktreePath(r.repoRoot, branch)
-	if err := os.MkdirAll(filepath.Join(wt, nightmedir.DirName), 0o755); err != nil {
+	return r.addWorktreeAt(branch, WorktreePath(r.repoRoot, branch), chatID)
+}
+
+// addWorktreeAt creates a nightme-owned worktree at path and adds it
+// to the repository's listing.
+func (r *reaperRig) addWorktreeAt(branch, path, chatID string) string {
+	r.t.Helper()
+	if err := os.MkdirAll(filepath.Join(path, nightmedir.DirName), 0o755); err != nil {
 		r.t.Fatalf("mkdir worktree: %v", err)
 	}
-	if err := WriteGTWYml(wt, Context{
+	if err := WriteGTWYml(path, Context{
 		Mode: ModeLocal, Issue: -1, Branch: branch,
-		Worktree: wt, RepoRoot: r.repoRoot, ChatID: chatID, State: StateFixing,
+		Worktree: path, RepoRoot: r.repoRoot, ChatID: chatID, State: StateFixing,
 	}, func() time.Time { return time.Now() }); err != nil {
 		r.t.Fatalf("write yml: %v", err)
 	}
 	old := time.Now().Add(-48 * time.Hour)
-	if err := os.Chtimes(wt, old, old); err != nil {
+	if err := os.Chtimes(path, old, old); err != nil {
 		r.t.Fatalf("chtimes: %v", err)
 	}
-	r.git.worktrees = append(r.git.worktrees, reaperWorktree{path: wt, branch: branch})
+	r.git.worktrees = append(r.git.worktrees, reaperWorktree{path: path, branch: branch})
 	// The new worktree's branch is merged into main as well, so the
 	// worker has a reason to look at it.
 	r.prov.SetPRForBranch(branch, &PR{
@@ -1326,7 +1334,7 @@ func (r *reaperRig) addWorktree(branch, chatID string) string {
 		HeadSHA: r.git.revParseTip,
 		Base:    "main",
 	})
-	return wt
+	return path
 }
 
 // TestMergedWorktreeReaper_DedupesTheSameFault: an unresolved fault
@@ -1707,5 +1715,124 @@ func TestMergedWorktreeReaper_LeavesTrackerAlone(t *testing.T) {
 		case "AddIssueLabel", "RemoveIssueLabel", "AddPRLabel", "RemovePRLabel", "ListPRLabels":
 			t.Errorf("the scan called %s — the tracker must stay untouched", c.Method)
 		}
+	}
+}
+
+// stubbornDriver is a bridge that refuses to close.
+type stubbornDriver struct{ err error }
+
+func (d stubbornDriver) SendBlocks(context.Context, []agent.ContentBlock) error { return nil }
+func (d stubbornDriver) SendPermission(string) error                            { return nil }
+func (d stubbornDriver) Reset(context.Context) error                            { return nil }
+func (d stubbornDriver) Close() error                                           { return d.err }
+func (d stubbornDriver) Stop(context.Context) error                             { return agent.ErrNotSupported }
+func (d stubbornDriver) Keepalive(context.Context, func(context.Context) error) error {
+	return nil
+}
+func (d stubbornDriver) Ping(context.Context) error { return nil }
+
+// TestMergedWorktreeReaper_ReportsAFailedEviction: an agent that
+// did not stop may still be running in the directory the teardown
+// is about to delete, so the worktree stays and the owning chat
+// hears about it.
+func TestMergedWorktreeReaper_ReportsAFailedEviction(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+
+	// Replace the parked session with a live one whose bridge
+	// refuses to close.
+	rig.pool.Delete(rig.cs.ChatID, rig.worktree, "test-agent")
+	as := chatsession.NewAgentSession("as-stubborn", rig.cs.ID, "test-agent", rig.worktree, nil)
+	agentstest.SetHandle(as, agent.NewAgent(
+		agent.NewInfo("fake", agent.ModePTY, "fake", nil, nil),
+		os.Getpid(),
+		make(chan agent.AgentEvent, 4),
+		stubbornDriver{err: errors.New("the bridge refused to close")},
+	))
+	agentstest.SetStatus(as, chatsession.StatusRunning)
+	rig.pool.Put(rig.cs.ChatID, as)
+
+	rig.scan()
+
+	if rig.git.saw("worktree remove") {
+		t.Errorf("the worktree was removed although an agent was still in it; calls=%v", rig.git.argv())
+	}
+	if rig.git.saw("branch -D") {
+		t.Errorf("the branch was deleted although an agent was still in the worktree; calls=%v", rig.git.argv())
+	}
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	assertNotice(t, sends[0])
+	if !strings.Contains(sends[0].Text, reasonEvictFailed) {
+		t.Errorf("the notification does not name the reason:\n%s", sends[0].Text)
+	}
+}
+
+// TestMergedWorktreeReaper_ReportsAFaultThatCameBack: the user
+// closed the worktree by hand, so the stale report is dropped — a
+// new fix at the same path (the slugs are deterministic) is news.
+func TestMergedWorktreeReaper_ReportsAFaultThatCameBack(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	rig.git.statusResp = " M foo.go\n"
+
+	rig.scan()
+	if n := len(rig.notifications()); n != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", n, rig.notifications())
+	}
+
+	// The user closes the worktree by hand.
+	rig.git.worktrees = []reaperWorktree{{path: rig.repoRoot, branch: "main"}}
+	if err := os.RemoveAll(rig.worktree); err != nil {
+		t.Fatalf("remove worktree: %v", err)
+	}
+	rig.scan()
+	if n := len(rig.notifications()); n != 1 {
+		t.Fatalf("notifications = %d, want the stale one to stay the only one: %+v", n, rig.notifications())
+	}
+
+	// A new fix at the same path is dirty again.
+	rig.addWorktreeAt(rig.branch, rig.worktree, "")
+	rig.git.statusResp = " M foo.go\n"
+	rig.scan()
+
+	if n := len(rig.notifications()); n != 2 {
+		t.Fatalf("notifications = %d, want 2 (the fault came back): %+v", n, rig.notifications())
+	}
+}
+
+// TestMergedWorktreeReaper_BranchLeftBehindAdvisesTheBranch: the
+// worktree is gone by then, so `/gtw close` — which reads the
+// worktree's state file — cannot act. The advice names the branch.
+func TestMergedWorktreeReaper_BranchLeftBehindAdvisesTheBranch(t *testing.T) {
+	rig := newReaperRig(t)
+	rig.mergedPR()
+	// The proof sees the merged commit; the re-read after the
+	// worktree was removed sees a newer one.
+	rig.git.revParseSeq = []string{
+		rig.git.revParseTip,
+		rig.git.revParseTip,
+		"4444444444444444444444444444444444444444",
+	}
+
+	rig.scan()
+
+	if !rig.git.saw("worktree remove") {
+		t.Fatalf("the worktree was not removed; calls=%v", rig.git.argv())
+	}
+	if rig.git.saw("branch -D") {
+		t.Errorf("the branch was deleted although it moved past the proof; calls=%v", rig.git.argv())
+	}
+	sends := rig.notifications()
+	if len(sends) != 1 {
+		t.Fatalf("notifications = %d, want 1: %+v", len(sends), sends)
+	}
+	if !strings.Contains(sends[0].Text, adviceBranchLeftBehind) {
+		t.Errorf("the advice does not name the branch remedy:\n%s", sends[0].Text)
+	}
+	if strings.Contains(sends[0].Text, "/gtw close") {
+		t.Errorf("the advice points at a command that cannot work any more:\n%s", sends[0].Text)
 	}
 }

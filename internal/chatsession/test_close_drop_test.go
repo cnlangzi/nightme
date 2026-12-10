@@ -1,6 +1,7 @@
 package chatsession
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/cnlangzi/nightme/internal/agentsession/agentstest"
@@ -159,5 +160,43 @@ func assertClosed(t *testing.T, spy *fakeAgentSession) {
 	defer spy.mu.Unlock()
 	if !spy.closed {
 		t.Errorf("fakeAgentSession: expected closed=true, got closed=false")
+	}
+}
+
+// TestEvictAgentSessionsInCwd_ReportsAFailedClose: a bridge that
+// refuses to die is reported, not swallowed. The caller is about to
+// delete the session's working directory, and the agent process may
+// still be running there.
+func TestEvictAgentSessionsInCwd_ReportsAFailedClose(t *testing.T) {
+	cs, _ := New("chat-test", "test-agent")
+
+	as := NewAgentSession(newAgentSessionID(), cs.ID, "stubborn", "/wt-a", nil)
+	spy := newFakeAgentSession(42)
+	spy.closeErr = errors.New("the bridge refused to close")
+	agentstest.SetHandle(as, spy.buildLive())
+	agentstest.SetStatus(as, StatusRunning)
+	agentstest.SetPID(as, 42)
+	cs.mu.Lock()
+	cs.pool[agentCwdKey{Agent: as.Agent, Cwd: as.Cwd}] = as
+	cs.mu.Unlock()
+
+	n, res := cs.EvictAgentSessionsInCwd("/wt-a")
+
+	if n != 1 {
+		t.Errorf("evicted count = %d, want 1", n)
+	}
+	if len(res) != 1 {
+		t.Fatalf("DropResult len = %d, want 1", len(res))
+	}
+	if res[0].Err == nil {
+		t.Error("DropResult.Err = nil, want the close failure")
+	}
+	if res[0].Err.Error() != "the bridge refused to close" {
+		t.Errorf("DropResult.Err = %v, want the bridge's own error", res[0].Err)
+	}
+	// The pool entry is dropped either way — the chat's view of
+	// the world stays consistent.
+	if n := len(cs.pool); n != 0 {
+		t.Errorf("pool after = %d, want 0", n)
 	}
 }

@@ -21,6 +21,9 @@ type fakeAgentSession struct {
 	pid    int
 	events chan agent.AgentEvent
 	closed bool
+	// closeErr is what Close reports: a bridge that refuses to
+	// die. Nil means the fake closes cleanly.
+	closeErr error
 }
 
 func newFakeAgentSession(pid int) *fakeAgentSession {
@@ -100,7 +103,7 @@ func (f *fakeAgentSession) Close() error {
 		f.closed = true
 		close(f.events)
 	}
-	return nil
+	return f.closeErr
 }
 
 // PushEvent delivers an event to the channel (used by tests to

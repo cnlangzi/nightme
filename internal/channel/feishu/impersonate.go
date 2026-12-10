@@ -97,7 +97,13 @@ func (a *Adapter) Act(ctx context.Context, chatID string, action messages.Action
 		return fmt.Errorf("feishu: no card is waiting for %q", action.RequestID)
 	}
 
-	option, _, _, err := a.applyOptClick(botMsgID, action.RequestID, action.Option, false, "")
+	if question := currentQuestion(a.getOptCard(botMsgID), a.getWizard(botMsgID)); question != nil && question.Multi {
+		// A multi-select question needs one pick per option and an
+		// explicit submit — one label cannot answer it.
+		return fmt.Errorf("feishu: the card asks a multi-select question; answer it on the card")
+	}
+
+	option, _, _, err := a.applyOptClick(botMsgID, action.RequestID, cardPick{option: action.Option})
 	if err != nil {
 		return fmt.Errorf("feishu: the card could not be answered: %w", err)
 	}

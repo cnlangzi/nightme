@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2525,6 +2526,11 @@ func toolSummary(m messages.OutboundMessage) string {
 type choiceWizard struct {
 	Step  int
 	Picks []string
+	// Rev counts the in-place redraws of the current step. Feishu
+	// locks a form in submitted state under its name, so a
+	// multi-select step that redraws itself (option toggle, rejected
+	// submit) needs a fresh form name every time.
+	Rev int
 }
 
 func newChoiceWizard(n int) *choiceWizard {
@@ -2686,14 +2692,10 @@ func interactiveCardMap(c *messages.Choice, wiz *choiceWizard) (map[string]any, 
 			formEls = append(formEls, md)
 		}
 		formEls = append(formEls, buttonEls...)
-		formEls = append(formEls, questionCustomFields(c)...)
-		step := 0
-		if wiz != nil {
-			step = wiz.Step
-		}
+		formEls = append(formEls, questionCustomFields(c, wiz)...)
 		elements = append(elements, map[string]any{
 			"tag":      "form",
-			"name":     fmt.Sprintf("question_form_%d", step),
+			"name":     questionFormName(c, wiz),
 			"elements": formEls,
 		})
 	} else {
@@ -2761,12 +2763,16 @@ func buildCardButtons(c *messages.Choice, wiz *choiceWizard) []map[string]any {
 		buttons = append(buttons, btn)
 	}
 	opts := cardOptions(c, wiz)
+	picked := multiSelection(wiz)
 	for _, opt := range opts {
 		label := opt.Label
 		if opt.Emoji != "" {
 			label = opt.Emoji + " " + label
 		}
 		isChosen := c.Settled && c.SelectedID != "" && opt.ID == c.SelectedID
+		if !isChosen {
+			isChosen = slices.Contains(picked, opt.ID)
+		}
 		if isChosen && label != "" {
 			label = "✓ " + label
 		}
@@ -2812,11 +2818,135 @@ func questionStepOpen(c *messages.Choice, wiz *choiceWizard) bool {
 	return wiz != nil && wiz.Step >= 0 && wiz.Step < len(c.Questions)
 }
 
-func questionCustomFields(c *messages.Choice) []map[string]any {
+// currentQuestion is the question the wizard is asking right now.
+func currentQuestion(c *messages.Choice, wiz *choiceWizard) *messages.ChoiceQuestion {
+	if c == nil {
+		return nil
+	}
+	wiz = wizardFor(c, wiz)
+	if wiz == nil || wiz.Step < 0 || wiz.Step >= len(c.Questions) {
+		return nil
+	}
+	return &c.Questions[wiz.Step]
+}
+
+// cardHasMulti reports whether any question on the card takes more
+// than one pick. Such a card always runs the wizard — a single
+// multi-select question still needs the toggle + submit round trip.
+func cardHasMulti(c *messages.Choice) bool {
+	if c == nil {
+		return false
+	}
+	for _, q := range c.Questions {
+		if q.Multi {
+			return true
+		}
+	}
+	return false
+}
+
+// currentMulti is the multi-select answer of the current step.
+func currentMulti(wiz *choiceWizard) messages.QuestionMulti {
+	if wiz == nil {
+		return messages.QuestionMulti{}
+	}
+	m, _ := messages.QuestionMultiAt(wiz.Picks, wiz.Step)
+	return m
+}
+
+// multiSelection is the set of options picked so far on the current
+// multi-select step.
+func multiSelection(wiz *choiceWizard) []string {
+	return currentMulti(wiz).Selected
+}
+
+// multiCustom is the free text typed on the current multi-select
+// step.
+func multiCustom(wiz *choiceWizard) string {
+	return currentMulti(wiz).Custom
+}
+
+// questionFormName is the form element name of the current step.
+// Feishu locks a form in submitted state under its name, so a
+// multi-select step that redraws itself needs a new name per redraw.
+func questionFormName(c *messages.Choice, wiz *choiceWizard) string {
+	step := 0
+	rev := 0
+	if wiz != nil {
+		step = wiz.Step
+		rev = wiz.Rev
+	}
+	if q := currentQuestion(c, wiz); q != nil && q.Multi {
+		return fmt.Sprintf("question_form_%d_%d", step, rev)
+	}
+	return fmt.Sprintf("question_form_%d", step)
+}
+
+// questionCustomFields are the free-text input plus the Skip /
+// Submit row of the current step. A multi-select step submits the
+// picked options through "submit:" instead of "custom:", and a
+// required question has no Skip.
+func questionCustomFields(c *messages.Choice, wiz *choiceWizard) []map[string]any {
 	reqID := ""
 	if c != nil {
 		reqID = c.RequestID
 	}
+	question := currentQuestion(c, wiz)
+	multi := question != nil && question.Multi
+	required := question != nil && question.Required
+
+	submitAction := "custom:"
+	submitName := "submit_custom"
+	if multi {
+		submitAction = "submit:"
+		submitName = "submit_multi"
+	}
+
+	columns := make([]map[string]any, 0, 2)
+	if !required {
+		columns = append(columns, map[string]any{
+			"tag":    "column",
+			"width":  "weighted",
+			"weight": 1,
+			"elements": []map[string]any{{
+				"tag":              "button",
+				"name":             "skip_question",
+				"type":             "default",
+				"width":            "fill",
+				"form_action_type": "submit",
+				"text":             map[string]any{"tag": "plain_text", "content": "Skip this question"},
+				"value": map[string]string{
+					"action":     "skip:",
+					"request_id": reqID,
+				},
+			}},
+		})
+	}
+	columns = append(columns, map[string]any{
+		"tag":    "column",
+		"width":  "weighted",
+		"weight": 1,
+		"elements": []map[string]any{{
+			"tag":              "button",
+			"name":             submitName,
+			"type":             "primary",
+			"width":            "fill",
+			"form_action_type": "submit",
+			"text":             map[string]any{"tag": "plain_text", "content": "Submit"},
+			"value": map[string]string{
+				"action":     submitAction,
+				"request_id": reqID,
+			},
+		}},
+	})
+
+	// A single column (a required question has no Skip) must stretch to
+	// the full width — bisect would give it half of the row.
+	flexMode := "bisect"
+	if len(columns) == 1 {
+		flexMode = "stretch"
+	}
+
 	return []map[string]any{
 		{
 			"tag":   "input",
@@ -2829,44 +2959,9 @@ func questionCustomFields(c *messages.Choice) []map[string]any {
 		},
 		{
 			"tag":              "column_set",
-			"flex_mode":        "bisect",
+			"flex_mode":        flexMode,
 			"horizontal_align": "right",
-			"columns": []map[string]any{
-				{
-					"tag":    "column",
-					"width":  "weighted",
-					"weight": 1,
-					"elements": []map[string]any{{
-						"tag":              "button",
-						"name":             "skip_question",
-						"type":             "default",
-						"width":            "fill",
-						"form_action_type": "submit",
-						"text":             map[string]any{"tag": "plain_text", "content": "Skip this question"},
-						"value": map[string]string{
-							"action":     "skip:",
-							"request_id": reqID,
-						},
-					}},
-				},
-				{
-					"tag":    "column",
-					"width":  "weighted",
-					"weight": 1,
-					"elements": []map[string]any{{
-						"tag":              "button",
-						"name":             "submit_custom",
-						"type":             "primary",
-						"width":            "fill",
-						"form_action_type": "submit",
-						"text":             map[string]any{"tag": "plain_text", "content": "Submit"},
-						"value": map[string]string{
-							"action":     "custom:",
-							"request_id": reqID,
-						},
-					}},
-				},
-			},
+			"columns":          columns,
 		},
 	}
 }
@@ -2923,13 +3018,7 @@ func renderActionNeededBody(c *messages.Choice, wiz *choiceWizard) string {
 			if i < len(picks) {
 				pick = picks[i]
 			}
-			if strings.HasPrefix(pick, messages.QuestionCustomPrefix) {
-				pick = strings.TrimPrefix(pick, messages.QuestionCustomPrefix)
-			}
-			if pick == "" {
-				pick = "跳过"
-			}
-			fmt.Fprintf(&b, "✓ **%s**：%s\n", heading, pick)
+			fmt.Fprintf(&b, "✓ **%s**：%s\n", heading, storedPickSummary(pick))
 			continue
 		}
 		if i == step {
@@ -2938,10 +3027,30 @@ func renderActionNeededBody(c *messages.Choice, wiz *choiceWizard) string {
 			} else {
 				fmt.Fprintf(&b, "%s\n", q.Question)
 			}
+			if q.Multi {
+				if selected := multiSelection(wiz); len(selected) > 0 {
+					fmt.Fprintf(&b, "已选：%s\n", strings.Join(selected, "、"))
+				}
+			}
 			break
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// storedPickSummary renders one answered slot for the card body:
+// the picked options plus the free text, or "跳过" for an empty slot.
+func storedPickSummary(stored string) string {
+	pick := messages.ParseStoredQuestionPick("", stored)
+	parts := make([]string, 0, len(pick.Selected)+1)
+	parts = append(parts, pick.Selected...)
+	if pick.Custom != "" {
+		parts = append(parts, pick.Custom)
+	}
+	if len(parts) == 0 {
+		return "跳过"
+	}
+	return strings.Join(parts, "、")
 }
 
 // buildStackedButtons puts each option on its own full-width row so
@@ -4565,9 +4674,10 @@ func (a *Adapter) handleReactionCreated(ctx context.Context, event *larkim.P2Mes
 //
 // Routing:
 //   - act:  gtw decision cards → handleActCardAction (Reaction)
-//   - opt: / skip: / custom:  permission / AskUserQuestion cards
-//     → handleOptCardAction (Action.Option is the clicked label,
-//     skip, or nm-q: batch; inbound routes it to Agent.SendPermission)
+//   - opt: / skip: / custom: / submit:  permission / AskUserQuestion
+//     cards → handleOptCardAction (Action.Option is the clicked
+//     label, skip, or nm-q: batch; inbound routes it to
+//     Agent.SendPermission)
 //   - else: toast ack so an unknown button doesn't look broken
 func (a *Adapter) handleCardAction(ctx context.Context, event *larkcallback.CardActionTriggerEvent) (*larkcallback.CardActionTriggerResponse, error) {
 	if event == nil || event.Event == nil {
@@ -4587,7 +4697,8 @@ func (a *Adapter) handleCardAction(ctx context.Context, event *larkcallback.Card
 		return a.handleActCardAction(ctx, event, actionStr)
 	case strings.HasPrefix(actionStr, "opt:"),
 		strings.HasPrefix(actionStr, "skip:"),
-		strings.HasPrefix(actionStr, "custom:"):
+		strings.HasPrefix(actionStr, "custom:"),
+		strings.HasPrefix(actionStr, "submit:"):
 		return a.handleOptCardAction(ctx, event, actionStr)
 	}
 
@@ -4609,12 +4720,13 @@ func (a *Adapter) handleCardAction(ctx context.Context, event *larkcallback.Card
 }
 
 // resolveCardAction maps a Feishu card.action.trigger onto nightme's
-// act:/opt:/skip:/custom: vocabulary.
+// act:/opt:/skip:/custom:/submit: vocabulary.
 //
 // Form-submit buttons (AskUserQuestion) often omit value.action and
-// only send Action.Name (opt_0, skip_question, submit_custom). opt_N
-// is the Nth label on the current question — Chinese labels cannot
-// live in Feishu's name field (letters/digits/underscore only).
+// only send Action.Name (opt_0, skip_question, submit_custom,
+// submit_multi). opt_N is the Nth label on the current question —
+// Chinese labels cannot live in Feishu's name field
+// (letters/digits/underscore only).
 func resolveCardAction(req *larkcallback.CardActionTriggerRequest, card *messages.Choice, wiz *choiceWizard) string {
 	if req == nil || req.Action == nil {
 		return ""
@@ -4631,6 +4743,8 @@ func resolveCardAction(req *larkcallback.CardActionTriggerRequest, card *message
 	switch action.Name {
 	case "submit_custom":
 		return "custom:"
+	case "submit_multi":
+		return "submit:"
 	case "skip_question":
 		return "skip:"
 	}
@@ -4727,11 +4841,12 @@ func (a *Adapter) handleActCardAction(
 // handleOptCardAction is the permission / AskUserQuestion button
 // path. buildCardButtons emits action="opt:<label>" for the current
 // question's options. The form under every question emits
-// "custom:" (Type your answer + Submit) and "skip:" (Skip this
-// question). One-shot cards inbound immediately. Wizard cards
-// PATCH until the last step, then inbound EncodeQuestionPicks so
-// inbound.dispatchAction can call Manager.SendPermission without
-// treating the click as a new user prompt.
+// "custom:" (Type your answer + Submit), "submit:" (the multi-select
+// step's Submit) and "skip:" (Skip this question). One-shot cards
+// inbound immediately. Wizard cards PATCH until the last step, then
+// inbound EncodeQuestionPicks so inbound.dispatchAction can call
+// Manager.SendPermission without treating the click as a new user
+// prompt.
 //
 // Feishu form cards stay on the clicker's "Submitted" toast unless
 // the callback HTTP body includes the next card (`card.type=raw`).
@@ -4747,20 +4862,21 @@ func (a *Adapter) handleOptCardAction(
 	}
 	skip := strings.HasPrefix(actionStr, "skip:")
 	customSubmit := strings.HasPrefix(actionStr, "custom:")
+	multiSubmit := strings.HasPrefix(actionStr, "submit:")
 	option := strings.TrimPrefix(actionStr, "opt:")
-	if skip || customSubmit {
+	if skip || customSubmit || multiSubmit {
 		option = ""
 	}
-	custom := ""
+	pick := cardPick{option: option, skip: skip, submit: multiSubmit}
 	if customSubmit {
-		custom = customTextFromAction(event.Event.Action)
-		if custom == "" {
+		pick.custom = customTextFromAction(event.Event.Action)
+		if pick.custom == "" {
 			return &larkcallback.CardActionTriggerResponse{
 				Toast: &larkcallback.Toast{Type: "warning", Content: "请输入回答"},
 			}, nil
 		}
 	}
-	if option == "" && !skip && !customSubmit {
+	if pick.option == "" && !skip && !customSubmit && !multiSubmit {
 		return &larkcallback.CardActionTriggerResponse{
 			Toast: &larkcallback.Toast{Type: "warning", Content: "空选项"},
 		}, nil
@@ -4776,6 +4892,15 @@ func (a *Adapter) handleOptCardAction(
 		return nil, nil
 	}
 
+	card := a.getOptCard(botMsgID)
+	question := currentQuestion(card, a.getWizard(botMsgID))
+	multi := question != nil && question.Multi
+	if multi || multiSubmit {
+		// A multi-select step keeps whatever the user typed next to
+		// the picked options.
+		pick.custom = customTextFromAction(event.Event.Action)
+	}
+
 	requestID := ""
 	if event.Event.Action != nil && event.Event.Action.Value != nil {
 		if v, ok := event.Event.Action.Value["request_id"].(string); ok {
@@ -4783,16 +4908,16 @@ func (a *Adapter) handleOptCardAction(
 		}
 	}
 	if requestID == "" {
-		if card := a.getOptCard(botMsgID); card != nil {
+		if card != nil {
 			requestID = card.RequestID
 		}
 	}
 
 	a.logger.Debug("feishu: opt card action",
 		"chat_id", chatID, "message_id", botMsgID, "action", actionStr,
-		"skip", skip, "custom", custom != "")
+		"skip", skip, "custom", pick.custom != "")
 
-	inboundOption, toast, patch, err := a.applyOptClick(botMsgID, requestID, option, skip, custom)
+	inboundOption, toast, patch, err := a.applyOptClick(botMsgID, requestID, pick)
 	if err != nil {
 		a.logger.Warn("feishu: apply option click",
 			"chat_id", chatID, "message_id", botMsgID, "err", err)
@@ -4865,41 +4990,60 @@ func formValueString(v any) string {
 	return ""
 }
 
+// cardPick is one user interaction with a question card.
+type cardPick struct {
+	// option is the clicked option label.
+	option string
+	// skip is the "Skip this question" button.
+	skip bool
+	// submit is the explicit "Submit" button of a multi-select step.
+	submit bool
+	// custom is the free text the user typed into the form.
+	custom string
+}
+
 // applyOptClick advances an Action Needed card. Wizard cards
-// (len(Questions)>1) build the next step for the callback body
-// and PATCH the IM copy in the background until the last pick;
-// then they return an EncodeQuestionPicks payload.
+// (len(Questions)>1, or any multi-select question) build the next
+// step for the callback body and PATCH the IM copy in the background
+// until the last pick; then they return an EncodeQuestionPicks
+// payload.
 // cardJSON is the next Card 2.0 body so the callback can redraw the
 // clicker's form. One-shot option clicks POST the plain label
 // immediately. Skip and Type your answer on a one-shot question POST
 // nm-q: so the host sees empty selected / custom rather than a fake
 // option label.
-func (a *Adapter) applyOptClick(botMsgID, requestID, option string, skip bool, custom string) (inboundOption, toast string, patch cardPatch, err error) {
+func (a *Adapter) applyOptClick(botMsgID, requestID string, pick cardPick) (inboundOption, toast string, patch cardPatch, err error) {
 	card := a.getOptCard(botMsgID)
-	if card != nil && len(card.Questions) > 1 {
-		return a.applyWizardClick(botMsgID, requestID, card, option, skip, custom)
+	if card != nil && (len(card.Questions) > 1 || cardHasMulti(card)) {
+		return a.applyWizardClick(botMsgID, requestID, card, pick)
 	}
 	switch {
-	case skip:
+	case pick.submit:
+		// "submit:" belongs to a multi-select step, so reaching here
+		// means the card is gone — there is nothing to submit.
+		return "", "空选项", cardPatch{}, nil
+	case pick.skip:
 		if card == nil || len(card.Questions) == 0 {
 			return "", "空选项", cardPatch{}, nil
 		}
-		inboundOption = encodeQuestionPicks(card, applyPick(a.wizardOrNew(botMsgID, card), card, "", true, ""))
-		option, toast = "跳过", "已跳过"
-	case custom != "":
-		inboundOption = custom
+		batch, _ := encodeQuestionPicks(card, applyPick(a.wizardOrNew(botMsgID, card), card, "", true, ""))
+		inboundOption = batch
+		pick.option, toast = "跳过", "已跳过"
+	case pick.custom != "":
+		inboundOption = pick.custom
 		if card != nil && len(card.Questions) > 0 {
-			inboundOption = encodeQuestionPicks(card, applyPick(a.wizardOrNew(botMsgID, card), card, "", false, custom))
+			batch, _ := encodeQuestionPicks(card, applyPick(a.wizardOrNew(botMsgID, card), card, "", false, pick.custom))
+			inboundOption = batch
 		}
-		option, toast = custom, "✅ 已提交"
+		pick.option, toast = pick.custom, "✅ 已提交"
 	default:
-		inboundOption, toast = option, "✅ 已选择 "+option
+		inboundOption, toast = pick.option, "✅ 已选择 "+pick.option
 	}
-	patch, err = a.patchOptCardSelected(botMsgID, requestID, option)
+	patch, err = a.patchOptCardSelected(botMsgID, requestID, pick.option)
 	return inboundOption, toast, patch, err
 }
 
-func (a *Adapter) applyWizardClick(botMsgID, requestID string, card *messages.Choice, option string, skip bool, custom string) (inboundOption, toast string, patch cardPatch, err error) {
+func (a *Adapter) applyWizardClick(botMsgID, requestID string, card *messages.Choice, pick cardPick) (inboundOption, toast string, patch cardPatch, err error) {
 	card = cloneChoice(card)
 	if card == nil {
 		return "", "", cardPatch{}, errors.New("feishu: missing wizard card")
@@ -4907,26 +5051,122 @@ func (a *Adapter) applyWizardClick(botMsgID, requestID string, card *messages.Ch
 	if card.RequestID == "" && requestID != "" {
 		card.RequestID = requestID
 	}
-	wiz := applyPick(a.wizardOrNew(botMsgID, card), card, option, skip, custom)
+	wiz := a.wizardOrNew(botMsgID, card)
+	if len(wiz.Picks) != len(card.Questions) {
+		picks := make([]string, len(card.Questions))
+		copy(picks, wiz.Picks)
+		wiz.Picks = picks
+	}
+	if question := currentQuestion(card, wiz); question != nil && question.Multi {
+		return a.applyMultiClick(botMsgID, card, wiz, question, pick)
+	}
+	if pick.submit {
+		// "submit:" belongs to a multi-select step. A Submit left
+		// over from the previous step must not skip this one.
+		return "", "请选择当前问题的答案", cardPatch{}, nil
+	}
+	wiz = applyPick(wiz, card, pick.option, pick.skip, pick.custom)
+	return a.finishWizardClick(botMsgID, card, wiz, pick)
+}
+
+// applyMultiClick handles the three interactions a multi-select step
+// allows. A toggle only flips the option and redraws the card — it
+// never advances the wizard and never produces an inbound answer.
+// Submit commits the picked options plus the free text and advances.
+func (a *Adapter) applyMultiClick(botMsgID string, card *messages.Choice, wiz *choiceWizard, question *messages.ChoiceQuestion, pick cardPick) (inboundOption, toast string, patch cardPatch, err error) {
+	switch {
+	case pick.option != "":
+		selected := messages.ToggleQuestionSelection(multiSelection(wiz), pick.option)
+		custom := pick.custom
+		if custom == "" {
+			custom = multiCustom(wiz)
+		}
+		wiz.Picks[wiz.Step] = messages.StoreQuestionMulti(selected, custom)
+		wiz.Rev++
+		patch, err := a.redrawWizard(botMsgID, card, wiz)
+		if err != nil {
+			return "", "", cardPatch{}, err
+		}
+		toast := "已选 " + pick.option
+		if !slices.Contains(selected, pick.option) {
+			toast = "已取消 " + pick.option
+		}
+		return "", toast, patch, nil
+	case pick.skip:
+		if question.Required {
+			wiz.Rev++
+			patch, err := a.redrawWizard(botMsgID, card, wiz)
+			if err != nil {
+				return "", "", cardPatch{}, err
+			}
+			return "", "这道题必须回答", patch, nil
+		}
+		wiz.Picks[wiz.Step] = ""
+		wiz.Step++
+		return a.finishWizardClick(botMsgID, card, wiz, pick)
+	case pick.submit:
+		selected := multiSelection(wiz)
+		custom := pick.custom
+		if custom == "" {
+			custom = multiCustom(wiz)
+		}
+		if len(selected) == 0 && custom == "" {
+			if question.Required {
+				wiz.Rev++
+				patch, err := a.redrawWizard(botMsgID, card, wiz)
+				if err != nil {
+					return "", "", cardPatch{}, err
+				}
+				return "", "请至少选择一个选项", patch, nil
+			}
+			wiz.Picks[wiz.Step] = ""
+			wiz.Step++
+			return a.finishWizardClick(botMsgID, card, wiz, pick)
+		}
+		wiz.Picks[wiz.Step] = messages.StoreQuestionMulti(selected, custom)
+		wiz.Step++
+		return a.finishWizardClick(botMsgID, card, wiz, pick)
+	}
+	return "", "", cardPatch{}, errors.New("feishu: empty multi-select action")
+}
+
+// redrawWizard re-renders the current step in place. The form name
+// carries the wizard revision so Feishu hands the user a form that is
+// not the one it just locked.
+func (a *Adapter) redrawWizard(botMsgID string, card *messages.Choice, wiz *choiceWizard) (cardPatch, error) {
 	a.storeOptCard("", botMsgID, card)
 	a.storeWizard(botMsgID, wiz)
-	patch, err = encodeInteractiveCard(card, wiz)
+	patch, err := encodeInteractiveCard(card, wiz)
+	if err != nil {
+		return cardPatch{}, err
+	}
+	a.patchCardForOtherClients(botMsgID, patch.JSON)
+	return patch, nil
+}
+
+// finishWizardClick stores the wizard state, redraws the card and
+// returns the nm-q: batch once the last question is answered.
+func (a *Adapter) finishWizardClick(botMsgID string, card *messages.Choice, wiz *choiceWizard, pick cardPick) (inboundOption, toast string, patch cardPatch, err error) {
+	patch, err = a.redrawWizard(botMsgID, card, wiz)
 	if err != nil {
 		return "", "", cardPatch{}, err
 	}
-	a.patchCardForOtherClients(botMsgID, patch.JSON)
 	if wiz.Step < len(card.Questions) {
 		switch {
-		case skip:
+		case pick.skip:
 			return "", "已跳过，下一题", patch, nil
-		case custom != "":
+		case pick.submit, pick.custom != "":
 			return "", "✅ 已提交", patch, nil
 		default:
-			return "", "✅ 已选择 " + option, patch, nil
+			return "", "✅ 已选择 " + pick.option, patch, nil
 		}
 	}
 	a.takeOptCard(botMsgID)
-	return encodeQuestionPicks(card, wiz), "✅ 已选完", patch, nil
+	batch, warning := encodeQuestionPicks(card, wiz)
+	if warning != "" {
+		return batch, warning, patch, nil
+	}
+	return batch, "✅ 已选完", patch, nil
 }
 
 func applyPick(wiz *choiceWizard, card *messages.Choice, option string, skip bool, custom string) *choiceWizard {
@@ -4959,15 +5199,20 @@ func applyPick(wiz *choiceWizard, card *messages.Choice, option string, skip boo
 	return wiz
 }
 
-func encodeQuestionPicks(card *messages.Choice, wiz *choiceWizard) string {
+// encodeQuestionPicks renders the wizard's slots as the nm-q: batch.
+// A single-select question that ended up with more than one pick is
+// narrowed to the first one; the second return is the warning to show
+// the user.
+func encodeQuestionPicks(card *messages.Choice, wiz *choiceWizard) (string, string) {
 	if card == nil || len(card.Questions) == 0 {
-		return ""
+		return "", ""
 	}
 	picks := make([]messages.QuestionPick, len(card.Questions))
 	stored := []string(nil)
 	if wiz != nil {
 		stored = wiz.Picks
 	}
+	warning := ""
 	for i, q := range card.Questions {
 		s := ""
 		if i < len(stored) {
@@ -4975,7 +5220,10 @@ func encodeQuestionPicks(card *messages.Choice, wiz *choiceWizard) string {
 		}
 		picks[i] = messages.ParseStoredQuestionPick(q.ID, s)
 	}
-	return messages.EncodeQuestionPicks(picks)
+	if messages.NarrowQuestionPicks(card.Questions, picks) {
+		warning = "单选问题只保留第一个选项"
+	}
+	return messages.EncodeQuestionPicks(picks), warning
 }
 
 func (a *Adapter) rememberOptCard(chatID, msgID string, card *messages.Choice) {

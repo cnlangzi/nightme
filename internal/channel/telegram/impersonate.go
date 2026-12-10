@@ -121,6 +121,12 @@ func (a *Adapter) Act(ctx context.Context, chatID string, action messages.Action
 	if state.Settled {
 		return fmt.Errorf("telegram: the prompt %q was already answered", action.RequestID)
 	}
+	if state.Choice != nil && len(state.Choice.Questions) > 0 &&
+		state.Step < len(state.Choice.Questions) && state.Choice.Questions[state.Step].Multi {
+		// A multi-select question needs one pick per option and an
+		// explicit submit — one label cannot answer it.
+		return fmt.Errorf("telegram: the prompt %q asks a multi-select question; answer it on the card", action.RequestID)
+	}
 	option, ok := findChoiceOption(state, action.Option)
 	if !ok {
 		return fmt.Errorf("telegram: the prompt %q has no option %q", action.RequestID, action.Option)

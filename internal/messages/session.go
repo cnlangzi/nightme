@@ -262,11 +262,16 @@ type Choice struct {
 
 // ChoiceQuestion is one AskUserQuestion item. Options are the
 // selectable answers for that item.
+//
+// Multi means the user may pick more than one option; Required
+// means the question cannot be left empty.
 type ChoiceQuestion struct {
 	ID       string
 	Header   string
 	Question string
 	Options  []ChoiceOption
+	Multi    bool
+	Required bool
 }
 
 type ChoiceKind int

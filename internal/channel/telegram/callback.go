@@ -14,7 +14,9 @@ import (
 // inline_keyboard click. Telegram only allows ONE callback_data
 // string per button (<= 64 bytes), so we encode:
 //   - "c:<shortRequestID>:<optionIndex>" - option click
-//   - "i:<shortRequestID>"             - "Type your answer" click
+//   - "t:<shortRequestID>:<optionIndex>" - multi-select option toggle
+//   - "s:<shortRequestID>"               - multi-select submit
+//   - "i:<shortRequestID>"               - "Type your answer" click
 //
 // Telegram also delivers CallbackQuery.Message which carries the
 // MessageID of the prompt; we use it to recover the choice state
@@ -56,6 +58,15 @@ func (a *Adapter) handleCallbackQuery(ctx context.Context, callback *CallbackQue
 			return
 		}
 		a.handleChoiceClick(ctx, callback, shortRequestID, optionIndex)
+	case "t":
+		shortRequestID, optionIndex, found := strings.Cut(rest, ":")
+		if !found {
+			a.answerCallback(ctx, callback.ID, "Unsupported action", true)
+			return
+		}
+		a.handleChoiceToggle(ctx, callback, shortRequestID, optionIndex)
+	case "s":
+		a.handleChoiceSubmit(ctx, callback, rest)
 	case "i":
 		a.handleInputClick(ctx, callback, rest)
 	default:
@@ -130,6 +141,15 @@ func (a *Adapter) handleQuestionClick(ctx context.Context, callback *CallbackQue
 		a.answerCallback(ctx, callback.ID, "Invalid question", true)
 		return
 	}
+	if state.Choice.Questions[questionStep].Multi {
+		// A multi-select question never advances on an option click.
+		a.toggleMultiPick(ctx, state, option)
+		a.answerCallback(ctx, callback.ID, "Recorded", false)
+		return
+	}
+	for len(state.Picks) <= questionStep {
+		state.Picks = append(state.Picks, "")
+	}
 	state.Picks[questionStep] = option.ID
 	if questionStep+1 < len(state.Choice.Questions) {
 		state.Step = questionStep + 1
@@ -154,6 +174,165 @@ func (a *Adapter) handleQuestionClick(ctx context.Context, callback *CallbackQue
 	a.markSettled(state, "")
 	a.answerCallback(ctx, callback.ID, "All questions skipped", false)
 	a.publishAction(state.ChatID, state.RequestID, "", callback)
+}
+
+// handleChoiceToggle flips one option of a multi-select question. The
+// click never advances the wizard and never produces an inbound
+// answer — the keyboard is redrawn so the user can keep picking.
+func (a *Adapter) handleChoiceToggle(ctx context.Context, callback *CallbackQuery, shortRequestID, optionIndexStr string) {
+	state, option, ok := a.resolveMultiOption(ctx, callback, shortRequestID, optionIndexStr)
+	if !ok {
+		return
+	}
+	a.toggleMultiPick(ctx, state, option)
+	a.answerCallback(ctx, callback.ID, "Recorded", false)
+}
+
+// toggleMultiPick flips one option of the current multi-select
+// question and repaints the keyboard.
+func (a *Adapter) toggleMultiPick(ctx context.Context, state *ChoiceState, option messages.ChoiceOption) {
+	ensurePickSlot(state)
+	selected := messages.ToggleQuestionSelection(multiSelection(state), option.ID)
+	state.Picks[state.Step] = messages.StoreQuestionMulti(selected, multiCustom(state))
+	if err := a.state.putChoice(state); err != nil && a.logger != nil {
+		a.logger.Warn("telegram: put choice state failed", "request_id", state.RequestID, "err", err)
+	}
+	a.redrawChoice(ctx, state)
+}
+
+// handleChoiceSubmit commits the picks of a multi-select question and
+// advances the wizard. The last question produces the nm-q: batch.
+func (a *Adapter) handleChoiceSubmit(ctx context.Context, callback *CallbackQuery, shortRequestID string) {
+	requestID := a.resolveRequestID(shortRequestID, callback)
+	state, ok := a.state.choiceByRequestID(requestID)
+	if !ok {
+		a.answerCallback(ctx, callback.ID, "This prompt has expired", true)
+		return
+	}
+	if state.Settled {
+		a.answerCallback(ctx, callback.ID, "Already settled", true)
+		return
+	}
+	if len(state.Choice.Questions) == 0 || state.Step >= len(state.Choice.Questions) {
+		a.answerCallback(ctx, callback.ID, "Prompt is complete", true)
+		return
+	}
+	question := state.Choice.Questions[state.Step]
+	if !question.Multi {
+		// A stale Submit from the previous step must not answer the
+		// current one.
+		a.answerCallback(ctx, callback.ID, "Unsupported action", true)
+		return
+	}
+	ensurePickSlot(state)
+	selected := multiSelection(state)
+	custom := multiCustom(state)
+	if len(selected) == 0 && custom == "" {
+		if question.Required {
+			a.answerCallback(ctx, callback.ID, "Select at least one option", true)
+			return
+		}
+		state.Picks[state.Step] = ""
+	} else {
+		state.Picks[state.Step] = messages.StoreQuestionMulti(selected, custom)
+	}
+	if state.Step+1 < len(state.Choice.Questions) {
+		state.Step++
+		if err := a.state.putChoice(state); err != nil && a.logger != nil {
+			a.logger.Warn("telegram: put choice state failed", "request_id", state.RequestID, "err", err)
+		}
+		a.redrawChoice(ctx, state)
+		a.answerCallback(ctx, callback.ID, "Recorded", false)
+		return
+	}
+	batch, narrowed := buildQuestionPicks(state.Choice.Questions, state.Picks)
+	if batch != "" {
+		a.markSettled(state, batch)
+		a.answerCallback(ctx, callback.ID, batchToast(narrowed), false)
+		a.publishAction(state.ChatID, state.RequestID, batch, callback)
+		return
+	}
+	a.markSettled(state, "")
+	a.answerCallback(ctx, callback.ID, "All questions skipped", false)
+	a.publishAction(state.ChatID, state.RequestID, "", callback)
+}
+
+// resolveMultiOption looks up the state and the clicked option of a
+// multi-select question. It answers the callback itself when the
+// click does not belong to a multi-select question.
+func (a *Adapter) resolveMultiOption(ctx context.Context, callback *CallbackQuery, shortRequestID, optionIndexStr string) (*ChoiceState, messages.ChoiceOption, bool) {
+	requestID := a.resolveRequestID(shortRequestID, callback)
+	state, ok := a.state.choiceByRequestID(requestID)
+	if !ok {
+		a.answerCallback(ctx, callback.ID, "This prompt has expired", true)
+		return nil, messages.ChoiceOption{}, false
+	}
+	if state.Settled {
+		a.answerCallback(ctx, callback.ID, "Already settled", true)
+		return nil, messages.ChoiceOption{}, false
+	}
+	if len(state.Choice.Questions) == 0 || state.Step >= len(state.Choice.Questions) {
+		a.answerCallback(ctx, callback.ID, "Prompt is complete", true)
+		return nil, messages.ChoiceOption{}, false
+	}
+	question := state.Choice.Questions[state.Step]
+	if !question.Multi {
+		a.answerCallback(ctx, callback.ID, "Unsupported action", true)
+		return nil, messages.ChoiceOption{}, false
+	}
+	optionIndex, err := strconv.Atoi(optionIndexStr)
+	if err != nil || optionIndex < 0 || optionIndex >= len(question.Options) {
+		a.answerCallback(ctx, callback.ID, "Invalid option", true)
+		return nil, messages.ChoiceOption{}, false
+	}
+	return state, question.Options[optionIndex], true
+}
+
+// redrawChoice repaints the prompt card with the current keyboard.
+func (a *Adapter) redrawChoice(ctx context.Context, state *ChoiceState) {
+	text := renderChoice(state)
+	keyboard := a.choiceKeyboard(state)
+	if err := a.editTelegramMessage(ctx, rawChatIDFromSession(state.ChatID), state.MessageID, text, keyboard); err != nil && a.logger != nil {
+		a.logger.Warn("telegram: edit choice failed", "request_id", state.RequestID, "err", err)
+	}
+}
+
+// ensurePickSlot grows the pick slots so the current step has one.
+func ensurePickSlot(state *ChoiceState) {
+	if state == nil {
+		return
+	}
+	for len(state.Picks) <= state.Step {
+		state.Picks = append(state.Picks, "")
+	}
+}
+
+// currentMulti is the multi-select answer of the current step.
+func currentMulti(state *ChoiceState) messages.QuestionMulti {
+	if state == nil {
+		return messages.QuestionMulti{}
+	}
+	m, _ := messages.QuestionMultiAt(state.Picks, state.Step)
+	return m
+}
+
+// multiSelection is the set of options picked so far on the current
+// multi-select step.
+func multiSelection(state *ChoiceState) []string {
+	return currentMulti(state).Selected
+}
+
+// multiCustom is the free text typed on the current multi-select step.
+func multiCustom(state *ChoiceState) string {
+	return currentMulti(state).Custom
+}
+
+// batchToast is the click feedback of the final answer.
+func batchToast(narrowed bool) string {
+	if narrowed {
+		return "Recorded (kept the first option)"
+	}
+	return "Recorded"
 }
 
 // handleDecisionClick turns a button click into a gtw reaction event.
@@ -259,10 +438,24 @@ func (a *Adapter) handleForceReply(ctx context.Context, message *Message) bool {
 		a.markSettled(state, text)
 		a.publishAction(state.ChatID, state.RequestID, text, nil)
 	case messages.ChoiceKindQuestion:
-		if state.Input == nil || state.Input.Step < 0 || state.Input.Step >= len(state.Picks) {
+		if state.Input == nil || state.Input.Step < 0 {
 			return false
 		}
-		state.Picks[state.Input.Step] = messages.StoreQuestionCustom(text)
+		for len(state.Picks) <= state.Input.Step {
+			state.Picks = append(state.Picks, "")
+		}
+		if state.Input.Step < len(state.Choice.Questions) && state.Choice.Questions[state.Input.Step].Multi {
+			// A multi-select question keeps the options picked so far
+			// and adds the typed text on top of them.
+			m, ok := messages.QuestionMultiAt(state.Picks, state.Input.Step)
+			if !ok {
+				m = messages.QuestionMulti{Selected: []string{}}
+			}
+			m.Custom = text
+			state.Picks[state.Input.Step] = messages.StoreQuestionMulti(m.Selected, m.Custom)
+		} else {
+			state.Picks[state.Input.Step] = messages.StoreQuestionCustom(text)
+		}
 		if state.Input.Step+1 < len(state.Choice.Questions) {
 			state.Step = state.Input.Step + 1
 			state.Input = nil
@@ -373,8 +566,16 @@ func (a *Adapter) answerCallback(ctx context.Context, callbackID, text string, a
 
 // buildQuestionBatch assembles the final AskUserQuestion payload.
 func buildQuestionBatch(questions []messages.ChoiceQuestion, picks []string) string {
+	batch, _ := buildQuestionPicks(questions, picks)
+	return batch
+}
+
+// buildQuestionPicks assembles the final AskUserQuestion payload and
+// reports whether a single-choice question had to be narrowed to its
+// first pick.
+func buildQuestionPicks(questions []messages.ChoiceQuestion, picks []string) (string, bool) {
 	if len(questions) == 0 {
-		return ""
+		return "", false
 	}
 	if len(picks) < len(questions) {
 		diff := len(questions) - len(picks)
@@ -390,9 +591,10 @@ func buildQuestionBatch(questions []messages.ChoiceQuestion, picks []string) str
 		out = append(out, messages.ParseStoredQuestionPick(question.ID, picks[index]))
 	}
 	if len(out) == 0 {
-		return ""
+		return "", false
 	}
-	return messages.EncodeQuestionPicks(out)
+	narrowed := messages.NarrowQuestionPicks(questions, out)
+	return messages.EncodeQuestionPicks(out), narrowed
 }
 
 // messageIDString is the channel-native MessageID formatter.

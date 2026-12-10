@@ -291,6 +291,7 @@ func (h *cursorMethodHandler) handleAskQuestion(params json.RawMessage, respond 
 			Header:   header,
 			Question: q.Prompt,
 			Options:  labels,
+			Multi:    q.AllowMultiple,
 		}
 	}
 	cLog("AskQuestion", "title", p.Title, "questions", len(shown))

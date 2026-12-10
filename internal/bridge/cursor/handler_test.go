@@ -249,6 +249,27 @@ func TestHandleAskQuestion_EmitsPermission(t *testing.T) {
 	}
 }
 
+func TestHandleAskQuestion_PassesAllowMultiple(t *testing.T) {
+	h, m := newTestHandler()
+	params := `{"title":"选择模型","questions":[{"id":"q1","prompt":"使用哪些模型?","allowMultiple":true,"options":[
+		{"id":"gpt4","label":"GPT-4"},
+		{"id":"claude","label":"Claude"}
+	]}]}`
+	if !h("cursor/ask_question", json.RawMessage(params), nil) {
+		t.Fatal("expected handled=true")
+	}
+	if len(m.events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(m.events))
+	}
+	questions := m.events[0].Permission.Questions
+	if len(questions) != 1 {
+		t.Fatalf("questions = %+v", questions)
+	}
+	if !questions[0].Multi {
+		t.Errorf("question = %+v, want Multi", questions[0])
+	}
+}
+
 func TestHandleAskQuestion_SkipsThinQuestions(t *testing.T) {
 	h, m := newTestHandler()
 	params := `{"questions":[{"id":"q1","prompt":"only one?","options":[{"id":"a","label":"A"}]}]}`

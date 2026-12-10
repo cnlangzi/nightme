@@ -155,6 +155,8 @@ func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bo
 					Header:   q.Header,
 					Question: q.Question,
 					Options:  messages.ChoiceOptionsFromLabels(q.Options),
+					Multi:    q.Multi,
+					Required: q.Required,
 				}
 			}
 			if n > 0 {

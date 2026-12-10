@@ -150,6 +150,84 @@ func TestQuestionAnswerFor_BatchSkip(t *testing.T) {
 	}
 }
 
+func TestQuestionAnswerFor_BatchMultiKeepsSelectedAndCustom(t *testing.T) {
+	qs := []questionPayload{
+		{ID: "q1", Options: []AskUserQuestionOption{{Label: "A"}, {Label: "B"}}, Multi: true},
+		{ID: "q2", Options: []AskUserQuestionOption{{Label: "C"}}},
+	}
+	payload := messages.EncodeQuestionPicks([]messages.QuestionPick{
+		{ID: "q1", Selected: []string{"A", "B"}, Custom: "还有别的"},
+		{ID: "q2", Selected: []string{"C"}, Custom: "typed"},
+	})
+	got, err := questionAnswerFor(qs, payload)
+	if err != nil {
+		t.Fatalf("questionAnswerFor: %v", err)
+	}
+	if len(got.Answers) != 2 {
+		t.Fatalf("answers = %d, want 2", len(got.Answers))
+	}
+	if len(got.Answers[0].Selected) != 2 || got.Answers[0].Selected[0] != "A" || got.Answers[0].Selected[1] != "B" {
+		t.Errorf("answer[0].Selected = %v, want [A B]", got.Answers[0].Selected)
+	}
+	if got.Answers[0].Custom != "还有别的" {
+		t.Errorf("answer[0].Custom = %q", got.Answers[0].Custom)
+	}
+	// A single-choice question still rejects custom combined with
+	// selected.
+	if len(got.Answers[1].Selected) != 0 {
+		t.Errorf("answer[1].Selected = %v, want empty", got.Answers[1].Selected)
+	}
+	if got.Answers[1].Custom != "typed" {
+		t.Errorf("answer[1].Custom = %q", got.Answers[1].Custom)
+	}
+}
+
+func TestHandleQuestionRequested_PassesMultiFlag(t *testing.T) {
+	mock := newRespondMock(t)
+	cli := mock.installGlobal(t)
+	d := newTestDriver(cli, "/tmp/ws")
+	d.sessionID = "session-multi"
+	setTestHostClientID(t, "test-client-id")
+	t.Cleanup(func() { close(d.closed) })
+
+	d.handleQuestionRequested("rpc-q-multi", muxQuestionRequested{
+		SessionID: d.sessionID,
+		Questions: []questionPayload{
+			{
+				ID:       "q-many",
+				Header:   "Many",
+				Question: "which ones?",
+				Options:  []AskUserQuestionOption{{Label: "A"}, {Label: "B"}},
+				Multi:    true,
+			},
+			{
+				ID:       "q-one",
+				Header:   "One",
+				Question: "which one?",
+				Options:  []AskUserQuestionOption{{Label: "C"}},
+			},
+		},
+	})
+
+	select {
+	case ev := <-d.events:
+		if ev.Kind != agent.EventAgentPermission {
+			t.Fatalf("kind = %v, want EventAgentPermission", ev.Kind)
+		}
+		if len(ev.Permission.Questions) != 2 {
+			t.Fatalf("questions = %d, want 2", len(ev.Permission.Questions))
+		}
+		if !ev.Permission.Questions[0].Multi {
+			t.Errorf("multi question = %+v, want Multi", ev.Permission.Questions[0])
+		}
+		if ev.Permission.Questions[1].Multi {
+			t.Errorf("single question = %+v, want no Multi", ev.Permission.Questions[1])
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for permission event")
+	}
+}
+
 func TestSendPermission_QuestionUsesWaterfallAnswerBatch(t *testing.T) {
 	mock := newRespondMock(t)
 	cli := mock.installGlobal(t)

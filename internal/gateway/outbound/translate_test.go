@@ -405,6 +405,45 @@ func TestTranslate_EventPermission_QuestionBatch(t *testing.T) {
 	}
 }
 
+func TestTranslate_EventPermission_QuestionFlags(t *testing.T) {
+	msg, ok := Translate("chat1", agent.AgentEvent{
+		Kind: agent.EventAgentPermission,
+		Permission: &agent.AgentPermissionRequest{
+			Tool:    "question",
+			Action:  "Pick the ones you need",
+			Options: []string{"A", "B"},
+			Kind:    agent.PermissionKindQuestion,
+			Questions: []agent.AgentPermissionQuestion{
+				{
+					ID:       "q-multi",
+					Header:   "Multi",
+					Question: "Pick the ones you need",
+					Options:  []string{"A", "B"},
+					Multi:    true,
+					Required: true,
+				},
+				{
+					ID:      "q-single",
+					Header:  "Single",
+					Options: []string{"C"},
+				},
+			},
+		},
+	})
+	if !ok || msg.Choice == nil {
+		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
+	}
+	if len(msg.Choice.Questions) != 2 {
+		t.Fatalf("Questions = %d, want 2", len(msg.Choice.Questions))
+	}
+	if !msg.Choice.Questions[0].Multi || !msg.Choice.Questions[0].Required {
+		t.Errorf("multi question = %+v", msg.Choice.Questions[0])
+	}
+	if msg.Choice.Questions[1].Multi || msg.Choice.Questions[1].Required {
+		t.Errorf("single question = %+v", msg.Choice.Questions[1])
+	}
+}
+
 func TestTranslate_EventPermission_ApprovalCard(t *testing.T) {
 	msg, ok := Translate("chat1", agent.AgentEvent{
 		Kind: agent.EventAgentPermission,

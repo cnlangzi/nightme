@@ -129,13 +129,17 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 	// session/prompt writes store.db, so the runtime can't safely
 	// persist the freshly-assigned id. We pre-write a minimal stub
 	// SQLite db so session/load succeeds immediately. See stub.go.
-	acpStarter := acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
-		acp.WithSessionIDHook(ensureStubStoreDB))
-	a, err := acpStarter.Start(ctx, cfg)
+	a, err := s.acpStarter().Start(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: spawn: %w", s.Info().Name, err)
 	}
 	return s.attachMethodHandler(a)
+}
+
+// acpStarter builds the generic ACP starter this bridge drives.
+func (s *Starter) acpStarter() *acp.Starter {
+	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
+		acp.WithSessionIDHook(ensureStubStoreDB))
 }
 
 // attachMethodHandler installs the Cursor-specific extension method

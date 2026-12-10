@@ -6,7 +6,7 @@
 // bridge therefore reuses the generic ACP client in
 // internal/bridge/acp — same wire surface as opencode / cursor /
 // copilot — and this package supplies only the spawn recipe and the
-// two agent-specific behaviours:
+// three agent-specific behaviours:
 //
 //   - Full access is injected over the protocol, not through argv:
 //     `mcode acp` has no permission flag, so the bridge sets the
@@ -21,6 +21,13 @@
 //     which the generic bridge's SIGINT fallback would turn into
 //     "kill the whole ACP process". The opt-in is spelled out in
 //     docs/bridge/mcode.md.
+//
+//   - The questionnaire channel: the handshake announces the
+//     elicitation form capability, so MiniMax Code sends a
+//     questionnaire as one elicitation/create request instead of
+//     degrading every step into a permission request — a
+//     degradation that abandons a questionnaire with a multi-select
+//     step. See elicitation.go.
 //
 // The bridge injects nothing else: no model, no provider, no
 // credentials, no system prompt. MiniMax Code picks its own model

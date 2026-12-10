@@ -100,6 +100,8 @@ session/set_config_option {sessionId, configId: "permissionMode", value: "bypass
 
 客户端未声明 `clientCapabilities.auth.terminal` 时，server 不返回 `authMethods`。
 
+客户端声明 `clientCapabilities.elicitation.form` 时，mcode 的问卷走 `elicitation/create`；不声明则退化成权限请求（见 §2.4.1）。
+
 ### 2.2 `session/new`
 
 ```json
@@ -141,16 +143,52 @@ nightme 的应答体 `{"outcome":{"outcome":"selected","optionId":…}}` 与 mco
 
 `permissionMode` 为 `default` 时，workspace 内的 `write` 与安全的 `bash` **不发**权限请求；外网 `curl` 这类风险操作才发。
 
-#### 2.4.1 问卷退化成的权限请求
+#### 2.4.1 问卷的两条通道
 
-客户端不声明 elicitation 能力时（nightme 不声明），mcode 的问卷走权限通道：
+mcode 的问卷（`ask_user_question`）走哪条通道，由客户端在 `initialize` 里声明的 `clientCapabilities.elicitation.form` 决定。
+
+**通道一：elicitation（nightme 走这条）**
+
+客户端声明了 `elicitation.form` 时，mcode 发一次 `elicitation/create`：
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"elicitation/create",
+ "params":{"mode":"form","sessionId":"mvs_…","message":"MiniMax Code needs your input",
+  "requestedSchema":{"type":"object","properties":{
+    "<stepId>":{"type":"string","title":"<问句>","description":"<步骤说明>",
+      "oneOf":[{"const":"<optionId>","title":"<选项文案>","description":"<选项说明>"}]},
+    "<stepId>__other":{"type":"string","title":"<问句> — Other","description":"<自由输入提示>"},
+    "<multiStepId>":{"type":"array","title":"<问句>","items":{"anyOf":[{"const":"<optionId>","title":"<选项文案>"}]}}},
+   "required":["<stepId>"]}}}
+```
+
+- 每个**步骤**（step）对应 `properties` 里的一个属性，属性名就是步骤 id。
+- 单选步骤的属性带 `oneOf`，多选步骤的属性是 `array`、选项在 `items.anyOf` 里，没有选项的纯自由文本步骤只有一个字符串属性。
+- 允许自由输入的步骤多出一个 `<stepId>__other` 属性（名字与步骤 id 冲突时 mcode 追加 `_`）。属性名以 `_` 结尾的那些变体（`<stepId>__other_`）是同一个约定的产物。
+- `required` 只列**必答且没有自由输入属性**的步骤。
+- `message` 是问卷的标题，问句文本在每个属性的 `title` 里。
+
+应答：
+
+```json
+{"action":"accept","content":{"<stepId>":"<optionId>","<multiStepId>":["<optionId>"],"<stepId>__other":"<自由文本>"}}
+{"action":"decline"}
+```
+
+`content` 的值只放 **option id（`const`）**，不放选项文案 —— mcode 侧按 id 匹配，文案重名不会失配。单选步骤的值是字符串，多选步骤的值是字符串数组，自由文本放在该步骤的 `<stepId>__other` 属性里；没有其它属性的纯自由文本步骤，自由文本就是该步骤自己的值。
+
+`action: "decline"` 与残缺的 `accept` 的区别很重要：必答步骤缺答案时 mcode 的问卷校验会失败，整份问卷被 dismiss，**不会**退回权限通道。decline 是明确的拒绝，语义上比半份答案干净。
+
+**通道二：权限（回落路径）**
+
+`elicitation/create` 本身抛异常（bridge 答不了、答成 error）时，mcode 退回权限通道：
 
 - option id 前缀：单步问卷是 `questionnaire:<requestId>:`，多步问卷是 `questionnaire:<requestId>:<stepId>:`
 - 每个选项：`optionId` = 前缀 + 选项自身的 id，`name` = 选项文案
 - 末尾追加一个取消项：`optionId` = 前缀 + `cancel`，`name` 在该步允许自由输入时是 `Reply in chat instead`，否则是 `Cancel`
 - `toolCall.title` 是问句文本，params 里没有 `action`
 
-这种请求在 nightme 侧仍然是权限卡（标题 `Waiting for approval`）：权限通道每步只能回一个 optionId，问句卡的自由输入与批量应答在权限通道上回传不了。
+权限通道只能处理**单步、单选、不带自由输入**的问卷：其余步骤在 mcode 侧被标记为 skipped，多选步骤或没有选项的步骤会让整份问卷被放弃。这种请求在 nightme 侧仍然是权限卡（标题 `Waiting for approval`）：权限通道每步只能回一个 optionId，问句卡的自由输入与批量应答在权限通道上回传不了。
 
 ### 2.5 `session/cancel`
 
@@ -187,9 +225,11 @@ mcode 把 console 重定向到 stderr，协议只走 stdout。实测 pipes 与 P
 internal/bridge/mcode/
 ├── mcode.go        # 包注释、DefaultACPArgs、cLog
 ├── permission.go   # 全权限注入（session/set_config_option）
+├── elicitation.go  # 问卷通道（elicitation/create → 问题卡 → 应答）
 ├── starter.go      # Starter（Info / Detect / Init / Command / Start / RunOnce / Review）
 ├── starter_test.go
 ├── permission_test.go
+├── elicitation_test.go
 └── mcode_real_unix_test.go  # opt-in 真实二进制探针（NIGHTME_REAL_MCODE=1）
 ```
 
@@ -213,6 +253,7 @@ func (s *Starter) acpStarter(permissionMode string) *acp.Starter {
 			return injectPermissionMode(d, permissionMode)
 		}),
 		acp.WithCancelAsNotification(),
+		acp.WithElicitation(),
 	)
 }
 ```
@@ -246,6 +287,42 @@ func WithCancelAsNotification() StarterOpt {
 
 opt-in 默认关闭 —— cursor / opencode / copilot 的 `Stop()` 行为**不变**。
 
+### 3.5 `elicitation.go` — 问卷通道
+
+bridge 在 `initialize` 里声明 `elicitation.form`（`acp.WithElicitation()`），并在 `Start` 之后装上 `MethodHandler`（与 cursor 的 `attachMethodHandler` 同款）：
+
+```go
+drv, ok := a.Driver().(*acp.DriverHandle)
+if !ok { … }
+drv.SetMethodHandler(NewMethodHandler(drv.View()))
+```
+
+handler 认领两个 method：`elicitation/create`（应答）与 `elicitation/complete`（通知，无 `id`，不应答）。其余 method 交回通用 acp 层。
+
+**schema → 问题卡**：`requestedSchema.properties` 的每个属性（除自由输入伴随属性外）映射成一个 `agent.AgentPermissionQuestion`：
+
+| schema | 问题卡 |
+|---|---|
+| 属性名 | `ID` |
+| `title` | `Question`（schema 不带 header，`Header` 留空）|
+| `oneOf`（单选）/ `items.anyOf`（多选）的 `title` | `Options`（文案）|
+| 同一项的 `const` | 应答里回传的值（不显示给用户）|
+| `type == "array"` | `Multi` |
+| 属性名出现在 `required` 里 | `Required` |
+
+问题顺序 = 属性在 JSON 里的出现顺序。自由输入伴随属性（`<stepId>__other`，名字被占用时 mcode 追加 `_`）不算独立问题，它是它那一步的伴随字段 —— 名字以 schema 里实际出现的为准，bridge 不自己拼。区分伴随属性与同名步骤靠三条规则：带选项的属性永远是步骤（mcode 的伴随属性是纯字符串）；被别的属性以它为前缀的属性永远是步骤（mcode 只以步骤 id 给伴随属性命名）；一个步骤名下有多个候选时，取**下划线最多**的那个（mcode 是在名字被占用时追加 `_`），其余是 id 恰好以 `__other` 结尾的步骤。
+
+卡片本身：`Tool: "AskUserQuestion"`、`Kind: question`、`Action` = 请求的 `message`、`Options` = 第一题的选项文案。
+
+**应答编码**：`SendPermission` 收到的答案有两种形态。
+
+- **批量**（聊天通道的多题向导发的 `nm-q:` 载荷）：逐题取值，选项文案映射回 option id，自由文本写进该题的伴随属性。没作答的题不进 `content`。
+- **单值**：无人值守的一次性 turn 由通用 `RunSession` 自动放行，回传的是卡片第一题的第一个选项 —— 这意味着"每题取第一个选项"，因为 elicitation 的 schema 不带 `recommended` 标记，schema 顺序里的第一个选项是唯一可用的默认值。回传的若是别的选项文案，就答它所属的那一题。
+
+**必答步骤缺答案 → decline**：残缺的 accept 会被 mcode 的问卷校验拒绝并 dismiss 整份问卷，且**不会**退回权限通道；decline 是明确的拒绝。
+
+**答不了 → JSON-RPC error**：`mode` 不是 `form`、params 解析失败、`properties` 为空、拿不到问题卡，这四种情况用 error 应答 —— error 让 mcode 退回权限通道（与声明能力之前的行为一致），decline 则会直接结束 turn。
+
 ---
 
 ## 4. 差异清单（与通用 ACP 层的差异）
@@ -257,7 +334,8 @@ opt-in 默认关闭 —— cursor / opencode / copilot 的 `Stop()` 行为**不�
 | 权限模式 | 无（由各 CLI 的 spawn flag 承担） | `session/set_config_option{configId: "permissionMode", value: …}`，process 作用域；默认全权限（调用方指定则从之），注入失败软降级 |
 | 恢复 | `session/resume`（优先）/ `session/load`（回落） | 走 `session/resume`，**不回放历史**，响应**无 `sessionId`**（通用层用请求 id 兜底） |
 | usage | `usage_update` 或 prompt 响应；`cacheReadInputTokens` | **只在 prompt 响应里**；字段名不同，`cachedReadTokens` **不被映射** |
-| vendor 扩展 | 走 generic fallback | `initialize._meta["minimax-code/extensions"]` 里广告的 `mcode/session/*` 方法与通知、以及 mcode 自己发的 `available_commands_update` sessionUpdate，都被**安全忽略**（未知的 sessionUpdate kind 走 fallback 的 default 分支，未知的 JSON-RPC method 回一句 -32601）；问卷因未声明 elicitation 而退化成权限通道 |
+| vendor 扩展 | 走 generic fallback | `initialize._meta["minimax-code/extensions"]` 里广告的 `mcode/session/*` 方法与通知、以及 mcode 自己发的 `available_commands_update` sessionUpdate，都被**安全忽略**（未知的 sessionUpdate kind 走 fallback 的 default 分支，未知的 JSON-RPC method 回一句 -32601） |
+| 问卷（elicitation） | 通用层不认这个 method | bridge 声明 `elicitation.form` 并装 `MethodHandler` 应答 `elicitation/create`：一次请求带全部步骤，映射成一张问题卡；答不了时用 JSON-RPC error 让 mcode 退回权限通道 |
 | stop 时的挂起权限请求 | 不应答（保持 pending） | 同样**不应答**。实测：挂起的权限请求不答、只发 cancel notification，prompt 一样以 `cancelled` 收尾，同一 session 的下一条 prompt 正常；用户在 `/stop` 之后点旧的权限卡片，迟到的应答也被容忍 |
 | 进程模型 | — | **一进程一连接**（与 nightme 每 session 一进程一致） |
 | Node | — | `>=22.19 <23 \|\| >=24 <27` |
@@ -327,6 +405,11 @@ bridge 原样转述到聊天，不做登录流程 —— 与 copilot 同一先�
 | 无活跃 turn 时发 cancel | 无害；`Stop()` 在 `sessionID` 为空时仍是 no-op |
 | mcode 不再认 `session/cancel` 时 | `/stop` 在本地仍显示成功（`/stop` 先本地 `EndPrompt`），但 agent 侧 turn 会继续跑完；这是接受的代价，不加超时探测 |
 | mcode 在 PTY 下往 stderr 写日志 | 通用 readPump 跳过非 JSON 行 |
+| 问卷的 `mode` 不是 `form` / params 解析失败 / `properties` 为空 / 拿不到问题卡 | 用 JSON-RPC error 应答，mcode 退回权限通道；权限通道处理不了多选步骤时整份问卷被放弃（与声明能力之前的行为一致，不会更差）|
+| 问卷的必答步骤缺答案 | 应答 `{"action":"decline"}`，不送残缺的 accept |
+| 用户跳过非必答步骤 | 该题不进 `content` |
+| 无人值守的一次性 turn 遇到问卷 | 每题取第一个选项；必答步骤既无选项也无自由文本时 decline |
+| 问卷挂起时 `/stop` | 与挂起的权限请求一致：不应答该 elicitation 请求，mcode 侧的 cancellationSignal 会 dismiss 问卷 |
 
 ---
 
@@ -336,6 +419,8 @@ bridge 原样转述到聊天，不做登录流程 —— 与 copilot 同一先�
 |---|---|---|
 | Starter 表面 | `internal/bridge/mcode/starter_test.go` | Info / Detect / Init / Command / Start 需要 workspace |
 | 权限注入 | `internal/bridge/mcode/permission_test.go` | 用 fake setter 覆盖成功与软失败两条路径 |
+| 问卷通道 | `internal/bridge/mcode/elicitation_test.go` | schema → 问题卡的映射、应答编码（多选 / 自由文本 / 跳过 / decline）、无人值守的默认应答、四种回落条件 |
+| elicitation opt-in | `internal/bridge/acp/elicitation_test.go` | `initialize` 帧带 / 不带 `elicitation.form`；`elicitation/create` 落到 `MethodHandler` |
 | cancel-as-notification | `internal/bridge/acp/cancel_notify_test.go` | 帧无 `id`、立即返回、不触发 `transport.Signal`；默认路径仍是 request |
 | hook 时序 | `internal/bridge/acp/cancel_notify_test.go` | hook 在 `session/new` 之后、任何 `session/prompt` 之前 |
 | 真实二进制 | `internal/bridge/mcode/mcode_real_unix_test.go` | opt-in（`NIGHTME_REAL_MCODE=1`）：liveness probe + 裸 stdio 握手探针 |

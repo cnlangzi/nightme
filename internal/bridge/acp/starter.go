@@ -42,6 +42,9 @@ type Starter struct {
 	// JSON-RPC notification instead of a request. See
 	// WithCancelAsNotification.
 	cancelAsNotification bool
+	// elicitation makes the handshake announce the client's
+	// elicitation form capability. See WithElicitation.
+	elicitation bool
 }
 
 // StarterOpt customizes a Starter at construction time. Use
@@ -70,6 +73,50 @@ func WithSessionIDHook(fn OnSessionID) StarterOpt {
 // the cancel reaches the turn without the SIGINT fallback.
 func WithCancelAsNotification() StarterOpt {
 	return func(s *Starter) { s.cancelAsNotification = true }
+}
+
+// WithElicitation makes the handshake announce the client's
+// elicitation form capability:
+//
+//	"clientCapabilities": {"elicitation": {"form": {}}}
+//
+// An agent that offers a form-mode elicitation checks the announced
+// capability before choosing its channel: with the capability
+// declared it sends ONE elicitation/create request that carries every
+// field of the form, without it the agent degrades the same form into
+// one request per field.
+//
+// The opt-in is per bridge: declaring it changes what the agent sends
+// for the whole connection, so only a bridge that can answer the
+// resulting requests may turn it on. The default is off, and the
+// initialize payload of a bridge that leaves it off is byte for byte
+// the one it was before.
+func WithElicitation() StarterOpt {
+	return func(s *Starter) { s.elicitation = true }
+}
+
+// Capabilities returns the client capabilities the handshake
+// announces for this starter. The set is fixed by the opt-ins given
+// at construction, so every session of a starter announces the same
+// capabilities.
+func (s *Starter) Capabilities() map[string]any {
+	return clientCapabilities(s.elicitation)
+}
+
+// clientCapabilities builds the capability set the handshake
+// announces. The elicitation form capability is opt-in: an agent that
+// offers a form-mode elicitation picks its channel by what the client
+// announced, so declaring it means the agent will send
+// elicitation/create requests the bridge has to answer.
+func clientCapabilities(elicitation bool) map[string]any {
+	caps := map[string]any{
+		"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
+		"terminal": false,
+	}
+	if elicitation {
+		caps["elicitation"] = map[string]any{"form": map[string]any{}}
+	}
+	return caps
 }
 
 // NewStarter constructs the acp spawn recipe. Entry point used at

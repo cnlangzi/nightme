@@ -112,6 +112,9 @@ type driver struct {
 	// JSON-RPC notification instead of a request. See
 	// bridge/acp/starter.go::WithCancelAsNotification.
 	cancelAsNotification bool
+	// clientCaps is the capability set the handshake announces. It
+	// comes from the starter, which owns the opt-ins that shape it.
+	clientCaps map[string]any
 	// resumeSessionID is the caller's cfg.SessionID. Non-empty means
 	// handshake must reopen that session (session/resume when the
 	// agent advertises it, otherwise session/load) instead of
@@ -507,6 +510,7 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		resumeSessionID:      cfg.SessionID,
 		onSessionID:          s.onSessionID,
 		cancelAsNotification: s.cancelAsNotification,
+		clientCaps:           s.Capabilities(),
 		events:               make(chan agent.AgentEvent, eventBufferSize),
 		textBuf:              &strings.Builder{},
 		thoughtBuf:           &strings.Builder{},
@@ -610,11 +614,8 @@ func (d *driver) handshake(ctx context.Context, workspace string) error {
 	initCtx, initCancel := context.WithTimeout(ctx, initializeTimeout)
 	defer initCancel()
 	initResult, err := d.rpc.request(initCtx, "initialize", initializeParams{
-		ProtocolVersion: protocolVersion,
-		ClientCapabilities: map[string]any{
-			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
-			"terminal": false,
-		},
+		ProtocolVersion:    protocolVersion,
+		ClientCapabilities: d.clientCaps,
 		ClientInfo: clientInfo{
 			Name:    clientName,
 			Title:   "nightme (" + d.agentName + ")",

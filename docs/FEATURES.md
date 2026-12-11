@@ -145,7 +145,7 @@
 | 功能 | 设计文档 |
 |------|----------|
 | Workflow YAML + 引擎运行时架构（schema / 触发器 / 步骤 / 表达式 / wfe↔runtime 边界）| [WFE.md](./WFE.md) |
-| 5 类触发器：`schedule` / `pull_request` / `branch` / `issue` / `mention`（解析并展示，没有东西会触发它们）| [WFE.md](./WFE.md) §3 |
+| 5 类触发器：`schedule` / `pull_request` / `branch` / `issue` / `mention`（`schedule` 触发 `/me start` 起的 run，其余解析并展示）| [WFE.md](./WFE.md) §3 |
 | 五种 step：`message`（chat）/ `shell`（shell）/ `wait`（等待）/ `use`（action）/ `cmd`（builtin command）| [WFE.md](./WFE.md) §5 |
 | 顶层字段（`title` / `args` / `instruct` / `workspaces` / `on` / `jobs`）| [WFE.md](./WFE.md) §2 |
 | `${{ ... }}` 表达式（`args.*` / `steps.*.outputs.*` / `needs.*.*` / `env.*` / `now`）| [WFE.md](./WFE.md) §6 |

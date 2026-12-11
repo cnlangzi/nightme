@@ -23,6 +23,9 @@ const (
 	// the phase line of a paused run and the notice the run sends when
 	// it stops itself carry it.
 	pauseMark = "⏸ "
+	// waitMark marks a run that waits for its schedule: the phase line
+	// of such a run carries it.
+	waitMark = "⏳ "
 	// resumeMark marks the answer of `/me resume`.
 	resumeMark = "▶ "
 	// nextMark marks the answer of `/me next`.
@@ -38,7 +41,13 @@ const pauseAnswer = pauseMark + "The run pauses after the current step."
 // The step runs again when there is something to run again. A step the
 // command cannot act on is named, with the reason: the operator can
 // tell that their command did nothing.
+//
+// A run that waits for its schedule has no step to run again: the
+// command hands the control back, and the run goes on waiting.
 func resumeAnswer(d OperatorDecision) string {
+	if d.Waiting {
+		return resumeMark + "The run goes on waiting for its schedule."
+	}
 	if !d.Act {
 		return resumeMark + "The step " + d.Step + " " + d.Why + " — it was not run again."
 	}

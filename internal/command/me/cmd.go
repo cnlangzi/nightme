@@ -6,7 +6,7 @@
 //
 // The commands:
 //
-//	/me start <workflow> [args...] [-i <rounds>] — start a workflow
+//	/me start <workflow> [args...] [-i <rounds>] [-s <cron>] — start a workflow
 //	/me reply <text>                          — answer the question the run asked
 //	/me pause                                 — stop the run after the current step
 //	/me resume [<step-id>] [note]             — run a step of the round again
@@ -24,6 +24,11 @@
 //
 // The `-i` flag of `/me start` sets how many rounds every job of the
 // workflow runs in that run. The workflow file keeps its own counts.
+//
+// The `-s` flag of `/me start` sets the cron expression the run waits
+// for. It replaces the schedule of the workflow file. A run with a
+// schedule is made right away, and its workflow runs when the schedule
+// fires.
 //
 // A workflow's name is the path of its bundle under the workflows
 // directory. A name that carries no owner is the workflow of that
@@ -43,11 +48,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/command"
 	mesvc "github.com/cnlangzi/nightme/internal/me"
 	"github.com/cnlangzi/nightme/pkg/outcome"
+	"github.com/cnlangzi/nightme/pkg/wfe"
 )
 
 // The summary of a command that answers with the state of the run: the
@@ -81,11 +88,11 @@ func NewFactory(ctrl command.MeController) *Factory {
 func (f *Factory) Spec() command.Spec {
 	return command.Spec{
 		Name:     "me",
-		Summary:  "Run a workflow: /me start <workflow> [args...] [-i <rounds>]",
-		Usage:    "/me start <workflow> [args...] [-i <rounds>]\n/me reply <text>\n/me pause\n/me resume [<step-id>] [note]\n/me next [<step-id>] [note]\n/me stop\n/me status",
+		Summary:  "Run a workflow: /me start <workflow> [args...] [-i <rounds>] [-s <cron>]",
+		Usage:    "/me start <workflow> [args...] [-i <rounds>] [-s <cron>]\n/me reply <text>\n/me pause\n/me resume [<step-id>] [note]\n/me next [<step-id>] [note]\n/me stop\n/me status",
 		Category: "agent",
 		Subcommands: []command.SubcommandSpec{
-			{Name: "start", Summary: "Start a workflow in this chat. -i sets the rounds. A name without an owner is the project's own: coder is nightme/coder."},
+			{Name: "start", Summary: "Start a workflow in this chat. -i sets the rounds. -s sets the cron expression the run waits for. A name without an owner is the project's own: coder is nightme/coder."},
 			{Name: "reply", Summary: "Answer the question the run asked."},
 			{Name: "pause", Summary: "Stop the run after the current step."},
 			{Name: "resume", Summary: "Run the step that broke again. Name the step to say which one you mean."},
@@ -100,12 +107,19 @@ func (f *Factory) Spec() command.Spec {
 // (command.ParseCmdArgs) enforces the "unknown flag" / arity contract,
 // and a lone long-form dash token ("--", "—") hands the rest of the
 // command line to the workflow.
+//
+// The schedule is a greedy flag: the cron expression has spaces in it,
+// and the lexer has no quotes to keep them together. The flag takes the
+// rest of the command line, so the arguments of the workflow and its
+// round count come before it.
 var startCmdSpec = command.CmdSpec{
 	Name:  "/me start",
-	Usage: "/me start <workflow> [args...] [-i <rounds>]",
+	Usage: "/me start <workflow> [args...] [-i <rounds>] [-s <cron>]",
 	Flags: map[string]command.FlagSpec{
 		"-i":           {Name: "iterations", TakesValue: true},
 		"--iterations": {Name: "iterations", TakesValue: true},
+		"-s":           {Name: "schedule", TakesValue: true, Greedy: true},
+		"--schedule":   {Name: "schedule", TakesValue: true, Greedy: true},
 	},
 	MinArgs: 1,
 	MaxArgs: command.UnboundedArgs,
@@ -148,7 +162,7 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 func (f *Factory) start(ctx context.Context, rt command.RuntimeServices,
 	cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
 
-	parsed, iterations, err := parseStartArgs(input.Args[2:])
+	args, err := parseStartArgs(input.Args[2:])
 	if err != nil {
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusBadRequest, "the command line is not valid"))
 		return command.Reply(ctx, rt, "❌ "+err.Error()), nil
@@ -160,9 +174,10 @@ func (f *Factory) start(ctx context.Context, rt command.RuntimeServices,
 	}
 
 	runID, workflow, err := f.ctrl.StartWorkflow(ctx, command.MeRequest{
-		Name:       parsed.Arg(0),
-		Args:       parsed.Args[1:],
-		Iterations: iterations,
+		Name:       args.parsed.Arg(0),
+		Args:       args.parsed.Args[1:],
+		Iterations: args.iterations,
+		Schedule:   args.schedule,
 		ChatID:     input.ChatID,
 		Cwd:        cwd,
 		Owner:      input.UserID,
@@ -171,12 +186,18 @@ func (f *Factory) start(ctx context.Context, rt command.RuntimeServices,
 		MessageID:  input.MessageID,
 	})
 	if err != nil {
-		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusInternalServerError, "the workflow could not be started"))
+		chatsession.ReportOutcome(ctx, command.FailedOutcome(refusalStatus(err), "the workflow could not be started"))
 		return command.Reply(ctx, rt, "❌ "+err.Error()), nil
 	}
 	data := map[string]string{KeyWorkflow: workflow, KeyRunID: runID}
-	if iterations != nil {
-		data[KeyIterations] = strconv.Itoa(*iterations)
+	if args.iterations != nil {
+		data[KeyIterations] = strconv.Itoa(*args.iterations)
+	}
+	// The schedule of the run is a fact of the start: the run waits for
+	// it before its workflow runs.
+	if specs, next := f.ctrl.Schedule(input.ChatID); len(specs) > 0 {
+		data[KeySchedule] = strings.Join(specs, ", ")
+		data[KeyNextRunAt] = next.Format(nextRunAtLayout)
 	}
 	chatsession.ReportOutcome(ctx, outcome.Outcome{
 		Success:    true,
@@ -189,28 +210,51 @@ func (f *Factory) start(ctx context.Context, rt command.RuntimeServices,
 	return &command.SlashOutput{Consumed: true}, nil
 }
 
+// startArgs is what the command line of /me start asks for.
+type startArgs struct {
+	// parsed holds the positional args and the flags of the line.
+	parsed command.ParsedArgs
+	// iterations is the round count the line asks for. It is nil when
+	// the line names none.
+	iterations *int
+	// schedule is the cron expression the line asks for. It is empty
+	// when the line names none.
+	schedule string
+}
+
 // parseStartArgs reads the command line of /me start: the positional
-// args, and the round count the line asks for.
+// args, the round count and the schedule the line asks for.
 //
 // A count that is not a whole number >= 0 is refused: the workflow
 // file's own counts are the fallback, not a mistyped number. A count
 // of zero means the job repeats until the run ends — the same meaning
 // `iterations: 0` has in the file.
-func parseStartArgs(argv []string) (command.ParsedArgs, *int, error) {
+//
+// A schedule that is not a standard 5-field cron expression is refused:
+// the run has nothing to wait for.
+func parseStartArgs(argv []string) (startArgs, error) {
 	parsed, err := command.ParseCmdArgs(argv, startCmdSpec)
 	if err != nil {
-		return command.ParsedArgs{}, nil, err
+		return startArgs{}, err
 	}
-	if !parsed.Has("iterations") {
-		return parsed, nil, nil
+	out := startArgs{parsed: parsed}
+	if parsed.Has("iterations") {
+		raw := strings.TrimSpace(parsed.Value("iterations"))
+		rounds, err := strconv.Atoi(raw)
+		if err != nil || rounds < 0 {
+			return startArgs{}, fmt.Errorf("the round count must be a whole number >= 0, got %q%s",
+				raw, startCmdSpec.UsageTail())
+		}
+		out.iterations = &rounds
 	}
-	raw := strings.TrimSpace(parsed.Value("iterations"))
-	rounds, err := strconv.Atoi(raw)
-	if err != nil || rounds < 0 {
-		return command.ParsedArgs{}, nil, fmt.Errorf("the round count must be a whole number >= 0, got %q%s",
-			raw, startCmdSpec.UsageTail())
+	if parsed.Has("schedule") {
+		schedule := strings.TrimSpace(parsed.Value("schedule"))
+		if _, err := wfe.ParseCron(schedule); err != nil {
+			return startArgs{}, fmt.Errorf("%s%s", err.Error(), startCmdSpec.UsageTail())
+		}
+		out.schedule = schedule
 	}
-	return parsed, &rounds, nil
+	return out, nil
 }
 
 // reply hands the user's answer to the run.
@@ -264,6 +308,14 @@ func (f *Factory) resume(ctx context.Context, rt command.RuntimeServices, input 
 	if err != nil {
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(refusalStatus(err), err.Error()))
 		return command.Reply(ctx, rt, "❌ "+err.Error()), nil
+	}
+	if d.Waiting {
+		chatsession.ReportOutcome(ctx, outcome.Outcome{
+			Success:    true,
+			Status:     http.StatusOK,
+			StatusText: "the run goes on waiting for its schedule",
+		})
+		return &command.SlashOutput{Consumed: true}, nil
 	}
 	if !d.Act {
 		nothingDone(ctx, d.Step)
@@ -323,15 +375,16 @@ func nothingDone(ctx context.Context, step string) {
 // The chat holds no run: the run is not there (404). The run waits
 // for an answer: it asked a question of its own (409). The step the
 // command named cannot be moved: the command line asked for something
-// the plan does not have (400). Anything else is a failure of the
-// command itself.
+// the plan does not have (400). The schedule cannot be followed: the
+// command line asked for something the run cannot wait for (400).
+// Anything else is a failure of the command itself.
 func refusalStatus(err error) int {
 	switch mesvc.RefusalReason(err) {
 	case mesvc.ReasonNoRun:
 		return http.StatusNotFound
 	case mesvc.ReasonNotPaused:
 		return http.StatusConflict
-	case mesvc.ReasonBadTarget:
+	case mesvc.ReasonBadTarget, mesvc.ReasonBadSchedule:
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
@@ -448,6 +501,7 @@ func (c *controller) StartWorkflow(ctx context.Context, req command.MeRequest) (
 		Name:       req.Name,
 		Args:       req.Args,
 		Iterations: req.Iterations,
+		Schedule:   req.Schedule,
 		ChatID:     req.ChatID,
 		Cwd:        req.Cwd,
 		Owner:      req.Owner,
@@ -455,6 +509,11 @@ func (c *controller) StartWorkflow(ctx context.Context, req command.MeRequest) (
 		Agent:      req.Agent,
 		MessageID:  req.MessageID,
 	})
+}
+
+// Schedule implements command.MeController.
+func (c *controller) Schedule(chatID string) ([]string, time.Time) {
+	return c.svc.Schedule(chatID)
 }
 
 // commandInfos renders the registered commands as the personal agent

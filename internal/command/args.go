@@ -38,6 +38,10 @@ import (
 //     ("any --yes wins").
 //  5. Arity is enforced: positional args below MinArgs or above
 //     MaxArgs are hard-rejected, not silently dropped.
+//  6. A greedy value-taking flag takes the rest of the command
+//     line: every token that follows it, joined by a single space.
+//     A cron expression has spaces in it, and the lexer has no
+//     quotes to keep them together.
 //
 // A phone keyboard spells a flag differently from a desktop one: the
 // mobile IME renders the ASCII hyphens of "--abort" as an em dash,
@@ -89,6 +93,19 @@ type FlagSpec struct {
 	// next token as its value (contract rule 3). When false the
 	// flag is boolean (contract rule 4).
 	TakesValue bool
+
+	// Greedy marks a value-taking flag that takes the rest of the
+	// command line: every token that follows it, joined by a single
+	// space.
+	//
+	// The lexer has no quotes, so a value with spaces in it arrives
+	// as several tokens. A cron expression is five of them, and no
+	// flag that takes one token can hold it.
+	//
+	// A greedy flag ends the command line: no flag and no positional
+	// argument follows it, and the end-of-flags marker belongs to the
+	// value.
+	Greedy bool
 }
 
 // CmdSpec declares one command's argv grammar: which flags
@@ -288,6 +305,19 @@ func ParseCmdArgs(argv []string, spec CmdSpec) (ParsedArgs, error) {
 		if !fs.TakesValue {
 			// Boolean: positional-independent, idempotent.
 			out.bools[key] = true
+			continue
+		}
+
+		if fs.Greedy {
+			// The flag takes the rest of the command line: the tokens
+			// are joined by a single space, so a value with spaces in
+			// it survives the split.
+			if i+1 >= len(argv) {
+				return ParsedArgs{}, fmt.Errorf("missing value for %s%s",
+					matched, spec.usageTail())
+			}
+			out.values[key] = strings.Join(argv[i+1:], " ")
+			i = len(argv)
 			continue
 		}
 

@@ -810,3 +810,52 @@ jobs:
 		}
 	}
 }
+
+// TestValidate_ACronExpressionThatDoesNotParseIsReported — a workflow
+// that cannot be scheduled is a workflow with a broken expression.
+func TestValidate_ACronExpressionThatDoesNotParseIsReported(t *testing.T) {
+	diags := Validate([]byte(`title: x
+on:
+  schedule:
+    - cron: "0 0 0 * * *"
+jobs:
+  main:
+    steps:
+      - id: one
+        message: hi
+`))
+	if len(diags) != 1 {
+		t.Fatalf("diagnostics = %v, want one", diags)
+	}
+	if diags[0].Line != 4 {
+		t.Errorf("the diagnostic is on line %d, want the line of the expression", diags[0].Line)
+	}
+	if diags[0].Column == 0 {
+		t.Error("the diagnostic has no column, want the place of the expression")
+	}
+	if !strings.Contains(diags[0].Message, "5-field cron") {
+		t.Errorf("the diagnostic = %q, want it to name the 5 fields", diags[0].Message)
+	}
+}
+
+// TestValidate_TheCronExpressionsOfTheFileAreChecked — every expression
+// of the schedule is read.
+func TestValidate_TheCronExpressionsOfTheFileAreChecked(t *testing.T) {
+	diags := Validate([]byte(`title: x
+on:
+  schedule:
+    - cron: "0 2 * * *"
+    - cron: "@daily"
+jobs:
+  main:
+    steps:
+      - id: one
+        message: hi
+`))
+	if len(diags) != 1 {
+		t.Fatalf("diagnostics = %v, want one", diags)
+	}
+	if diags[0].Line != 5 {
+		t.Errorf("the diagnostic is on line %d, want the line of the expression", diags[0].Line)
+	}
+}

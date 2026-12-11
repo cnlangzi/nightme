@@ -843,3 +843,81 @@ func TestFlagTokenCandidates(t *testing.T) {
 		})
 	}
 }
+
+// cronSpec is a command whose flag takes the rest of the command line.
+var cronSpec = CmdSpec{
+	Name:  "/me start",
+	Usage: "/me start <workflow> [args...] [-s <cron>]",
+	Flags: map[string]FlagSpec{
+		"-i":         {Name: "iterations", TakesValue: true},
+		"-s":         {Name: "schedule", TakesValue: true, Greedy: true},
+		"--schedule": {Name: "schedule", TakesValue: true, Greedy: true},
+	},
+	MinArgs: 1,
+	MaxArgs: UnboundedArgs,
+}
+
+// TestParseCmdArgs_GreedyFlagTakesTheRestOfTheLine pins contract rule
+// 6: a greedy flag takes every token that follows it, joined by a
+// single space.
+func TestParseCmdArgs_GreedyFlagTakesTheRestOfTheLine(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"short", []string{"wf", "-s", "0", "0", "*", "*", "*"}, "0 0 * * *"},
+		{"long", []string{"wf", "--schedule", "0", "3", "*", "*", "*"}, "0 3 * * *"},
+		// The end-of-flags marker belongs to the value: the flag
+		// takes the rest of the line.
+		{"terminator", []string{"wf", "-s", "0", "0", "*", "*", "*", "--"}, "0 0 * * * --"},
+		// A second flag belongs to the value: the flag is greedy and
+		// ends the command line.
+		{"second flag", []string{"wf", "-s", "0", "0", "*", "*", "*", "-i", "2"}, "0 0 * * * -i 2"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := ParseCmdArgs(c.in, cronSpec)
+			if err != nil {
+				t.Fatalf("ParseCmdArgs(%q): %v", c.in, err)
+			}
+			if got.Value("schedule") != c.want {
+				t.Errorf("Value(schedule) = %q, want %q", got.Value("schedule"), c.want)
+			}
+		})
+	}
+}
+
+// TestParseCmdArgs_GreedyFlagKeepsTheArgsBeforeIt — the arguments of
+// the command come before the greedy flag.
+func TestParseCmdArgs_GreedyFlagKeepsTheArgsBeforeIt(t *testing.T) {
+	got, err := ParseCmdArgs([]string{"wf", "a=1", "-i", "2", "-s", "0", "0", "*", "*", "*"}, cronSpec)
+	if err != nil {
+		t.Fatalf("ParseCmdArgs: %v", err)
+	}
+	if got.Arg(0) != "wf" {
+		t.Errorf("Arg(0) = %q, want wf", got.Arg(0))
+	}
+	if got.NArgs() != 2 || got.Arg(1) != "a=1" {
+		t.Errorf("args = %v, want [wf a=1]", got.Args)
+	}
+	if got.Value("iterations") != "2" {
+		t.Errorf("Value(iterations) = %q, want 2", got.Value("iterations"))
+	}
+}
+
+// TestParseCmdArgs_GreedyFlagWithoutAValue — a greedy flag at the end
+// of argv is a hard error, like any other value-taking flag.
+func TestParseCmdArgs_GreedyFlagWithoutAValue(t *testing.T) {
+	for _, in := range [][]string{{"wf", "-s"}, {"wf", "--schedule"}} {
+		t.Run(strings.Join(in, " "), func(t *testing.T) {
+			got, err := ParseCmdArgs(in, cronSpec)
+			if err == nil {
+				t.Fatalf("ParseCmdArgs(%q) = %+v, want error", in, got)
+			}
+			if !strings.Contains(err.Error(), "missing value for") {
+				t.Errorf("error lacks 'missing value for': %q", err)
+			}
+		})
+	}
+}

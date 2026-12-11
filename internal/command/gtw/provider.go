@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -373,6 +374,9 @@ type GitProvider interface {
 	// file rather than argv: a full requirement document can
 	// exceed the Windows command-line limit (32 767 chars).
 	CreateIssue(ctx context.Context, owner, repo, title, body string) (*Issue, error)
+
+	// UpdateIssue replaces the title and body of an existing issue.
+	UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error
 
 	// AddIssueLabel attaches `label` to the issue. Requires the label
 	// to already exist in the repository's label catalog — callers
@@ -830,6 +834,27 @@ func writeIssueBodyFile(body string) (string, error) {
 		return "", fmt.Errorf("write issue body file: %w", err)
 	}
 	return f.Name(), nil
+}
+
+func updateIssue(ctx context.Context, runner CLIRunner, cli, host, method, endpoint, title, bodyField, body string) error {
+	bodyFile, err := writeIssueBodyFile(body)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(bodyFile)
+
+	args := []string{"api", "--method", method, endpoint, "-f", "title=" + title, "-F", bodyField + "=@" + bodyFile}
+	if host != "" {
+		args = append(args, "--hostname", host)
+	}
+	_, stderr, err := runner.Run(ctx, cli, args...)
+	if err != nil {
+		if wrapped := wrapCLINotInstalled(err, cli); wrapped != nil {
+			return wrapped
+		}
+		return fmt.Errorf("%s api update issue: %w %s", cli, err, strings.TrimSpace(stderr))
+	}
+	return nil
 }
 
 // issueIDFromURL extracts the trailing issue number from an
@@ -1605,9 +1630,13 @@ func (c *GitHubProvider) runner() CLIRunner {
 // and decodes the result. The --json flag was added in gh 2.8; if
 // the user's gh is older the command fails with a clear message.
 func (c *GitHubProvider) GetIssue(ctx context.Context, owner, repo string, id int) (*Issue, error) {
+	repoRef := owner + "/" + repo
+	if c.host != "" {
+		repoRef = c.host + "/" + repoRef
+	}
 	args := []string{
 		"issue", "view", fmt.Sprintf("%d", id),
-		"--repo", owner + "/" + repo,
+		"--repo", repoRef,
 		"--json", "number,title,body,state,labels,url",
 	}
 	stdout, stderr, err := c.runner().Run(ctx, "gh", args...)
@@ -1802,6 +1831,11 @@ func (c *GitHubProvider) CreateIssue(ctx context.Context, owner, repo, title, bo
 		return nil, fmt.Errorf("gh issue create: cannot parse issue URL from output %q", strings.TrimSpace(stdout))
 	}
 	return &Issue{ID: id, Title: title, Body: body, State: "open", URL: issueURL}, nil
+}
+
+func (c *GitHubProvider) UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error {
+	endpoint := fmt.Sprintf("repos/%s/%s/issues/%d", owner, repo, id)
+	return updateIssue(ctx, c.runner(), "gh", c.host, http.MethodPatch, endpoint, title, "body", body)
 }
 
 // attachmentsFromBody extracts download candidates from the
@@ -2594,12 +2628,13 @@ func (c *GitLabProvider) runner() CLIRunner {
 // GetIssue runs `glab issue view <id> --output json`. Older glab
 // versions emit a different shape; we accept either.
 func (c *GitLabProvider) GetIssue(ctx context.Context, owner, repo string, id int) (*Issue, error) {
-	// glab uses --repo for the "owner/repo" form (since 1.11). We
-	// pass it explicitly to avoid relying on the user's local
-	// `glab repo clone` state.
+	repoRef := owner + "/" + repo
+	if c.host != "" {
+		repoRef = "https://" + c.host + "/" + repoRef
+	}
 	args := []string{
 		"issue", "view", fmt.Sprintf("%d", id),
-		"--repo", owner + "/" + repo,
+		"--repo", repoRef,
 		"--output", "json",
 	}
 	stdout, stderr, err := c.runner().Run(ctx, "glab", args...)
@@ -2799,6 +2834,17 @@ func (c *GitLabProvider) CreateIssue(ctx context.Context, owner, repo, title, bo
 		state = "open"
 	}
 	return &Issue{ID: raw.IID, Title: title, Body: body, State: state, URL: raw.WebURL}, nil
+}
+
+// GitLab interprets quick actions in issue descriptions during an API update.
+var gitLabQuickActionLine = regexp.MustCompile(`(?im)^/[a-z][a-z0-9_-]*(?:[ \t\r]|$)`)
+
+func (c *GitLabProvider) UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error {
+	if gitLabQuickActionLine.MatchString(strings.ReplaceAll(body, "\r", "")) {
+		return errors.New("the proposed description contains a possible GitLab quick action. Ask for a revision that quotes slash commands as inline code, then review it again")
+	}
+	endpoint := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
+	return updateIssue(ctx, c.runner(), "glab", c.host, http.MethodPut, endpoint, title, "description", body)
 }
 
 // attachmentsFromBody extracts download candidates from the

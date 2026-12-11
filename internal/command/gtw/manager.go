@@ -97,6 +97,8 @@ type Manager struct {
 	// watchers.
 	watcherMu sync.Mutex
 
+	issueEdits sync.Map // map[chatID]*issueEditDraft, replaced under the per-chat run lock
+
 	// records holds the last run's memory per chat + subcommand —
 	// the state `/gtw commit --continue` and `/gtw pr --continue`
 	// pick up.

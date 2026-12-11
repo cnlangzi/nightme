@@ -350,6 +350,7 @@ func (f *Factory) Spec() command.Spec {
 		Usage: "/gtw plan [topic]                   put the agent in plan mode: settle the design before any change\n" +
 			"/gtw new [<material>]                have the agent draft issues from this chat's discussion, with the material in the same message\n" +
 			"/gtw new -y                         create the issues from the reviewed drafts\n" +
+			editIssueUsage + "\n" +
 			"/gtw fix <issue-id> [-y|--yes]     claim, label, and create a worktree\n" +
 			"/gtw fix * [-y|--yes]              pick the next assigned issue and fix it\n" +
 			"/gtw fix --name <branch>            create a local worktree (no issue)\n" +
@@ -379,6 +380,11 @@ func (f *Factory) Spec() command.Spec {
 				Name:    "new",
 				Summary: "draft issues from this chat's discussion via the current agent; the material after the command rides along; `-y` creates them",
 				Usage:   newCmdSpec.Usage,
+			},
+			{
+				Name:    "edit",
+				Summary: "draft and review title and body changes for an existing issue, then confirm with its number",
+				Usage:   editIssueUsage,
 			},
 			{
 				Name:    "fix",
@@ -503,6 +509,8 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices, mgr *c
 	var out *command.SlashOutput
 	var err error
 	switch input.Args[1] {
+	case "edit":
+		out, err = f.runEdit(runCtx, cs, input)
 	case "fix":
 		out, err = f.runFix(runCtx, rt, cs, input)
 	case "close":

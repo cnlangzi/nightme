@@ -100,6 +100,7 @@ type fakeGitProvider struct {
 	createIssueResp *Issue
 	createIssueErr  error
 	createIssueFn   func(title, body string) (*Issue, error)
+	updateIssueErr  error
 
 	// FindOpenPRForBranch response. findOpenPRResp is the PR
 	// the fake returns when findOpenPRErr is nil. findOpenPRErr
@@ -677,6 +678,21 @@ func (f *fakeGitProvider) CreateIssue(_ context.Context, owner, repo, title, bod
 	}
 	cp := *resp
 	return &cp, nil
+}
+
+func (f *fakeGitProvider) UpdateIssue(_ context.Context, owner, repo string, id int, title, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeProviderCall{
+		Method: "UpdateIssue", Owner: owner, Repo: repo, ID: id, IssueTitle: title, IssueBody: body,
+	})
+	if f.updateIssueErr != nil {
+		return f.updateIssueErr
+	}
+	updated := *f.issueByID[id]
+	updated.Title, updated.Body = title, body
+	f.issueByID[id] = &updated
+	return nil
 }
 
 // AddIssueLabel records the call and updates the stored issue's

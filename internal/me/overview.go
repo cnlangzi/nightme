@@ -74,6 +74,8 @@ func (r *run) phaseLine() string {
 		command = r.inflight.Command
 	}
 	pending := r.pausePendingLocked()
+	schedule := r.scheduleSpecListLocked()
+	next, hasNext := r.nextTriggerLocked()
 	r.mu.Unlock()
 
 	switch {
@@ -87,12 +89,25 @@ func (r *run) phaseLine() string {
 			return "asking"
 		}
 		return clipLine("asking: "+clipLine(question, maxPhaseQuestion), maxPhaseLine)
+	case phase == PhaseWaiting:
+		return clipLine(waitMark+waitingLine(schedule, next, hasNext, r.svc.now()), maxPhaseLine)
 	default:
 		if command == "" {
 			return "running"
 		}
 		return clipLine("running · step: "+command, maxPhaseLine)
 	}
+}
+
+// waitingLine renders the detail of a run that waits for its schedule:
+// the schedule it follows and the moment it fires next.
+func waitingLine(schedule []string, next time.Time, hasNext bool, now time.Time) string {
+	line := "waiting · schedule: " + strings.Join(schedule, ", ")
+	if !hasNext {
+		return line
+	}
+	return line + " · next " + next.Format(NextRunAtLayout) +
+		" (in " + durationText(next.Sub(now)) + ")"
 }
 
 // outcomeKeyBranch is the Data key the branch of a step rides in.
@@ -117,6 +132,7 @@ func (r *run) runCard() string {
 	for name, value := range r.argVals {
 		values[name] = value
 	}
+	schedule := strings.Join(r.scheduleSpecListLocked(), ", ")
 	r.mu.Unlock()
 
 	wf := r.workflow
@@ -126,15 +142,15 @@ func (r *run) runCard() string {
 		lines = append(lines, title)
 	}
 	lines = append(lines, "")
-	lines = append(lines, runFacts(wf, started, names, values)...)
+	lines = append(lines, runFacts(wf, started, names, values, schedule)...)
 	lines = append(lines, "")
 	lines = append(lines, runPlan(wf)...)
 	return strings.Join(lines, "\n")
 }
 
 // runFacts renders the facts of the run: how big it is, when it
-// started and what it was given.
-func runFacts(wf *wfe.Workflow, started time.Time, names []string, values map[string]string) []string {
+// started, what it was given and the schedule it waits for.
+func runFacts(wf *wfe.Workflow, started time.Time, names []string, values map[string]string, schedule string) []string {
 	facts := []fact{
 		{key: "jobs", value: strconv.Itoa(len(wf.JobOrder()))},
 		{key: "steps", value: strconv.Itoa(len(wf.Steps()))},
@@ -142,6 +158,9 @@ func runFacts(wf *wfe.Workflow, started time.Time, names []string, values map[st
 	}
 	if len(names) > 0 {
 		facts = append(facts, fact{key: "args", value: argsValue(names, values)})
+	}
+	if schedule != "" {
+		facts = append(facts, fact{key: "schedule", value: schedule})
 	}
 	return factLines(facts)
 }
@@ -210,6 +229,9 @@ func (r *run) recordCard() string {
 		fact{key: "actions", value: actionsValue(history, filter)},
 		fact{key: "steps", value: stepsValue(workflowStepIDs(r.workflow), history, filter)},
 	)
+	if triggers := r.triggerCount(); triggers > 0 {
+		facts = append(facts, fact{key: "triggers", value: strconv.Itoa(triggers)})
+	}
 	lines = append(lines, factLines(facts)...)
 
 	if finished := r.finishedRounds(); len(finished) > 0 {
@@ -564,6 +586,19 @@ func treeBlock(heading string, bodies []string) string {
 		lines = append(lines, treeRow(i, len(bodies), body))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// scheduleBlock renders the schedule of a run: every expression it
+// follows and the moment each of them fires next.
+//
+// A run that waits has no round to draw: the schedule is what it has.
+func (r *run) scheduleBlock() string {
+	entries := r.scheduleEntries()
+	bodies := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		bodies = append(bodies, entry.spec+" · next "+entry.next.Format(NextRunAtLayout))
+	}
+	return treeBlock("schedule:", bodies)
 }
 
 // treeRow renders one row of a tree block.

@@ -32,10 +32,30 @@ const (
 	decisionChat    = "the chat model"
 )
 
-// drive runs one workflow to its end and reports how it ended.
+// drive runs the run's cycle and reports how it ended.
+//
+// A run without a schedule works through its workflow once. A run that
+// waits for a schedule is a runtime that lives: it waits for its
+// trigger, works through the workflow, and waits for the next one.
 func (s *Service) drive(ctx context.Context, r *run) {
 	defer close(r.done)
-	err := s.runLoop(ctx, r)
+	for {
+		if err := s.awaitTrigger(ctx, r); err != nil {
+			s.endRun(ctx, r, err)
+			return
+		}
+		err := s.runLoop(ctx, r)
+		if !r.workflowOverValue() {
+			s.endRun(ctx, r, err)
+			return
+		}
+		// The workflow is over and the run waits for its next trigger.
+		s.resetForTrigger(ctx, r)
+	}
+}
+
+// endRun ends the run and leaves the record of the session in the chat.
+func (s *Service) endRun(ctx context.Context, r *run, err error) {
 	// The session that thinks for the owner belongs to the run: it
 	// goes with it, whatever ended the run.
 	s.closeBrain(r)
@@ -117,6 +137,11 @@ func (s *Service) loop(ctx context.Context, r *run) error {
 		if len(r.pendingCallList()) > 0 {
 			if err := s.runPendingCalls(ctx, r); err != nil {
 				return err
+			}
+			if r.workflowOverValue() {
+				// The workflow is over: the run waits for its next
+				// trigger.
+				return errFinished
 			}
 			continue
 		}
@@ -218,7 +243,9 @@ func (s *Service) turn(ctx context.Context, r *run) (bool, error) {
 		return false, err
 	}
 	if action == sys1Act {
-		return false, nil
+		// The model may have ended the workflow: a run that waits for
+		// its schedule waits for its next trigger instead.
+		return r.workflowOverValue(), nil
 	}
 	done, err := s.system2(ctx, r)
 	if err != nil {
@@ -484,7 +511,7 @@ func (s *Service) loopDeciderOnly(ctx context.Context, r *run) error {
 				return err
 			}
 			if action == sys1Act {
-				if r.currentPhase() == PhaseDone {
+				if r.currentPhase() == PhaseDone || r.workflowOverValue() {
 					return errFinished
 				}
 				continue
@@ -516,11 +543,20 @@ func (s *Service) checkAlive(ctx context.Context, r *run) error {
 	return r.ctx.Err()
 }
 
-// finishDone ends the run as done and tells the observer.
+// finishDone ends the workflow the run was working through.
 //
 // The reason is why the run ended: the record of the run carries it.
 // It is empty for a run that ended the way it was asked to.
+//
+// A run that waits for a schedule does not end: the workflow is over
+// and the run waits for its next trigger. It keeps its id, its card and
+// its counts.
 func (s *Service) finishDone(r *run, summary, reason string) {
+	if r.deferFinish() {
+		r.markWorkflowOver()
+		s.refreshRun(r)
+		return
+	}
 	r.markFinished()
 	r.setSummary(summary)
 	s.finish(r, PhaseDone, reason)

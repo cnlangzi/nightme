@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/command"
@@ -64,6 +65,10 @@ type fakeController struct {
 	// noDecision says the controller recorded no decision: the run
 	// had nothing to do at that moment.
 	noDecision bool
+	// schedule holds the cron expressions the run waits for.
+	schedule []string
+	// nextRunAt is when the run fires next.
+	nextRunAt time.Time
 }
 
 func (c *fakeController) StartWorkflow(_ context.Context, req command.MeRequest) (string, string, error) {
@@ -78,6 +83,12 @@ func (c *fakeController) StartWorkflow(_ context.Context, req command.MeRequest)
 		name = req.Name
 	}
 	return "run-1", name, nil
+}
+
+func (c *fakeController) Schedule(_ string) ([]string, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.schedule, c.nextRunAt
 }
 
 func (c *fakeController) Reply(_ context.Context, _ string, text string) error {
@@ -1017,5 +1028,145 @@ func TestNoController(t *testing.T) {
 	reply := runMe(t, nil, cs, "/me", "status")
 	if !strings.Contains(reply, "not available") {
 		t.Fatalf("reply = %q, want the missing agent", reply)
+	}
+}
+
+// TestStart_TakesTheScheduleAsTheRestOfTheLine — the cron expression
+// has spaces in it, and the lexer has no quotes: the flag takes the
+// rest of the command line.
+func TestStart_TakesTheScheduleAsTheRestOfTheLine(t *testing.T) {
+	ctrl := &fakeController{}
+	cs := newSession(t, "me-schedule", "/tmp/work")
+
+	runMe(t, ctrl, cs, "/me", "start", "fix-issue", "a=1", "-i", "2", "--schedule", "0", "0", "*", "*", "*")
+	if len(ctrl.started) != 1 {
+		t.Fatalf("the controller got %d requests, want 1", len(ctrl.started))
+	}
+	req := ctrl.request(0)
+	if req.Schedule != "0 0 * * *" {
+		t.Errorf("schedule = %q, want %q", req.Schedule, "0 0 * * *")
+	}
+	if len(req.Args) != 1 || req.Args[0] != "a=1" {
+		t.Errorf("args = %v, want [a=1]", req.Args)
+	}
+	if req.Iterations == nil || *req.Iterations != 2 {
+		t.Errorf("iterations = %v, want 2", req.Iterations)
+	}
+}
+
+// TestStart_TheShortScheduleFlagIsTheSameFlag — `-s` and `--schedule`
+// name the same thing.
+func TestStart_TheShortScheduleFlagIsTheSameFlag(t *testing.T) {
+	ctrl := &fakeController{}
+	cs := newSession(t, "me-short-schedule", "/tmp/work")
+
+	runMe(t, ctrl, cs, "/me", "start", "fix-issue", "-s", "0", "3", "*", "*", "*")
+	req := ctrl.request(0)
+	if req.Schedule != "0 3 * * *" {
+		t.Errorf("schedule = %q, want %q", req.Schedule, "0 3 * * *")
+	}
+}
+
+// TestStart_RefusesAScheduleThatIsNotFiveFields — the run follows a
+// schedule it can read.
+func TestStart_RefusesAScheduleThatIsNotFiveFields(t *testing.T) {
+	for _, spec := range []string{"0 0 0 * * *", "@daily", "0 0 * *"} {
+		t.Run(spec, func(t *testing.T) {
+			ctrl := &fakeController{}
+			cs, ch := newSessionWithOutcome(t, "me-bad-schedule", "/tmp/work")
+
+			runMe(t, ctrl, cs, "/me", "start", "fix-issue", "-s", spec)
+
+			if len(ctrl.started) != 0 {
+				t.Errorf("the controller got %d requests, want none", len(ctrl.started))
+			}
+			outcome := ch.settled()
+			if outcome == nil {
+				t.Fatal("the command reported no outcome")
+			}
+			if outcome.Status != http.StatusBadRequest {
+				t.Errorf("the outcome is %d, want it refused", outcome.Status)
+			}
+		})
+	}
+}
+
+// TestStart_RefusesAnUnknownFlag — a flag the command does not know is
+// an error, never a silent no-op.
+func TestStart_RefusesAnUnknownFlag(t *testing.T) {
+	ctrl := &fakeController{}
+	cs, ch := newSessionWithOutcome(t, "me-unknown-flag", "/tmp/work")
+
+	runMe(t, ctrl, cs, "/me", "start", "fix-issue", "--schedul", "0", "0", "*", "*", "*")
+
+	if len(ctrl.started) != 0 {
+		t.Errorf("the controller got %d requests, want none", len(ctrl.started))
+	}
+	outcome := ch.settled()
+	if outcome == nil {
+		t.Fatal("the command reported no outcome")
+	}
+	if outcome.Status != http.StatusBadRequest {
+		t.Errorf("the outcome is %d, want it refused", outcome.Status)
+	}
+}
+
+// TestStart_RefusesAScheduleWithoutAValue — the flag needs a value.
+func TestStart_RefusesAScheduleWithoutAValue(t *testing.T) {
+	ctrl := &fakeController{}
+	cs, ch := newSessionWithOutcome(t, "me-no-schedule", "/tmp/work")
+
+	runMe(t, ctrl, cs, "/me", "start", "fix-issue", "--schedule")
+
+	if len(ctrl.started) != 0 {
+		t.Errorf("the controller got %d requests, want none", len(ctrl.started))
+	}
+	outcome := ch.settled()
+	if outcome == nil {
+		t.Fatal("the command reported no outcome")
+	}
+	if outcome.Status != http.StatusBadRequest {
+		t.Errorf("the outcome is %d, want it refused", outcome.Status)
+	}
+}
+
+// TestStart_ReportsTheScheduleOfTheRun — the outcome carries the
+// schedule of the run and the moment it fires next.
+func TestStart_ReportsTheScheduleOfTheRun(t *testing.T) {
+	ctrl := &fakeController{}
+	ctrl.schedule = []string{"0 0 * * *"}
+	ctrl.nextRunAt = time.Date(2026, 12, 12, 0, 0, 0, 0, time.Local)
+	cs, ch := newSessionWithOutcome(t, "me-schedule-outcome", "/tmp/work")
+
+	runMe(t, ctrl, cs, "/me", "start", "fix-issue", "-s", "0", "0", "*", "*", "*")
+
+	outcome := ch.settled()
+	if outcome == nil {
+		t.Fatal("the command reported no outcome")
+	}
+	if outcome.Data["schedule"] != "0 0 * * *" {
+		t.Errorf("the outcome carries %q, want the schedule of the run", outcome.Data["schedule"])
+	}
+	if outcome.Data["next_run_at"] != "2026-12-12 00:00" {
+		t.Errorf("the outcome carries %q, want the next trigger", outcome.Data["next_run_at"])
+	}
+}
+
+// TestStart_ReportsNoScheduleWhenTheRunHasNone — a key with no value
+// does not appear.
+func TestStart_ReportsNoScheduleWhenTheRunHasNone(t *testing.T) {
+	ctrl := &fakeController{}
+	cs, ch := newSessionWithOutcome(t, "me-no-schedule-outcome", "/tmp/work")
+
+	runMe(t, ctrl, cs, "/me", "start", "fix-issue")
+
+	outcome := ch.settled()
+	if outcome == nil {
+		t.Fatal("the command reported no outcome")
+	}
+	for _, key := range []string{"schedule", "next_run_at"} {
+		if _, ok := outcome.Data[key]; ok {
+			t.Errorf("the outcome carries %q, want no key of it", key)
+		}
 	}
 }

@@ -170,6 +170,20 @@ type run struct {
 	// inflight is the command the run is waiting for.
 	inflight *inflightState
 
+	// schedule holds the cron expressions the run waits for, and when
+	// each of them fires next. It is empty when the run waits for
+	// nothing.
+	schedule []cronEntry
+	// waiting reports that the run waits for its schedule: its workflow
+	// has not started, or the pass that ran is over.
+	waiting bool
+	// triggers counts how many times the schedule released the
+	// workflow.
+	triggers int
+	// workflowOver reports that the workflow of the run is over and the
+	// run waits for its next trigger.
+	workflowOver bool
+
 	phase    Phase
 	question string
 	// endReason says why the run ended. It is the second line of the
@@ -320,6 +334,10 @@ type run struct {
 	resume chan struct{}
 	// unpause carries the signal that the control came back.
 	unpause chan struct{}
+	// pauseCh carries the signal that the operator paused the run. A
+	// run that waits for its schedule waits on it: the pause ends the
+	// wait.
+	pauseCh chan struct{}
 	// done is closed when the run's goroutine is over.
 	done chan struct{}
 	// reply is the text the operator answered with.
@@ -370,6 +388,7 @@ func newRun(svc *Service, req Request, wf *wfe.Workflow, args map[string]string)
 		cancel:        cancel,
 		resume:        make(chan struct{}, 1),
 		unpause:       make(chan struct{}, 1),
+		pauseCh:       make(chan struct{}, 1),
 		done:          make(chan struct{}),
 	}
 }
@@ -392,6 +411,7 @@ func newRunState(runID, workflow, cwd string, args map[string]string, now time.T
 func (r *run) snapshot() Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	next, _ := r.nextTriggerLocked()
 	st := Snapshot{
 		RunID:            r.id,
 		Phase:            r.phase,
@@ -404,6 +424,8 @@ func (r *run) snapshot() Snapshot {
 		Question:         r.question,
 		Paused:           r.paused,
 		PauseReason:      r.pauseReason,
+		Schedule:         r.scheduleSpecListLocked(),
+		NextRunAt:        next,
 	}
 	// A run that ended on the limit of its rounds has no error: the
 	// reason it ended is on its record, not on its state.
@@ -496,11 +518,29 @@ func (r *run) awaitReply(ctx context.Context) (string, error) {
 
 // requestPause records that the run should stop after the step it is
 // on.
+//
+// The signal wakes a run that waits for its schedule: the wait ends at
+// once, and the run pauses when it takes the signal in.
 func (r *run) requestPause(reason string) {
 	r.mu.Lock()
 	r.pauseRequested = true
 	r.pauseReason = reason
 	r.mu.Unlock()
+	select {
+	case r.pauseCh <- struct{}{}:
+	default:
+	}
+}
+
+// drainPause forgets a pause signal that came before the run waited.
+//
+// The signal is buffered: the run may not be waiting for it yet. A
+// pause that was taken back must not wake the run later.
+func (r *run) drainPause() {
+	select {
+	case <-r.pauseCh:
+	default:
+	}
 }
 
 // pauseNow stops the run and waits for the operator.
@@ -527,6 +567,7 @@ func (r *run) applyPause() bool {
 	r.pauseRequested = false
 	r.paused = true
 	r.phase = PhasePaused
+	r.drainPause()
 	return true
 }
 

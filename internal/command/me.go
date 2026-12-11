@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"time"
 
 	"github.com/cnlangzi/nightme/internal/me"
 )
@@ -22,6 +23,10 @@ type MeRequest struct {
 	// Iterations overrides the round count of every job of the
 	// workflow. Nil means the workflow file's own counts stand.
 	Iterations *int
+	// Schedule is the cron expression the run waits for. It replaces
+	// the schedule of the workflow file. Empty means the file's own
+	// schedule stands.
+	Schedule string
 	// ChatID is the chat the run works in.
 	ChatID string
 	// Cwd is the working directory the run works in.
@@ -48,6 +53,10 @@ type MeController interface {
 	// StartWorkflow starts a workflow and returns the run's id and the
 	// name of the workflow it started.
 	StartWorkflow(ctx context.Context, req MeRequest) (string, string, error)
+	// Schedule returns the schedule the run of a chat waits for: the
+	// cron expressions it follows and the time it fires next. A chat
+	// without a run has no schedule.
+	Schedule(chatID string) ([]string, time.Time)
 	// Reply hands the user's reply to the run that waits for one.
 	Reply(ctx context.Context, chatID, text string) error
 	// Pause asks the run to stop after the step it is on. The message

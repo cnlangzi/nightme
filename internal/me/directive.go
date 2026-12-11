@@ -44,6 +44,9 @@ const (
 	// moved: it belongs to another job, it has passed, or it did its
 	// job already.
 	ReasonBadTarget = "bad_target"
+	// ReasonBadSchedule says the schedule the command named cannot be
+	// followed: the expression does not parse, or it never fires.
+	ReasonBadSchedule = "bad_schedule"
 )
 
 // reasonError is the generic reason code: the failure has no code of
@@ -116,6 +119,10 @@ type OperatorDecision struct {
 	// in flight, and the command the run waits for was abandoned. The
 	// run holds no decision for it: the step is skipped already.
 	skippedNow bool
+	// Waiting reports that the command handed the control back to a run
+	// that waits for its schedule: there was no step to act on, and the
+	// run goes on waiting.
+	Waiting bool
 	// from is the id of the step the run was on when the decision was
 	// taken.
 	from string
@@ -167,6 +174,12 @@ func (r *run) prepareDecision(kind, text string) (OperatorDecision, bool, error)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	// A run that waits for its schedule has no step to act on: the
+	// command is about the wait, not about a step.
+	if r.waitingLocked() {
+		return r.prepareWaitingDecisionLocked(kind, text)
+	}
+
 	target, note := r.splitTargetLocked(text)
 	d, err := r.decideDirectiveLocked(kind, target)
 	if err != nil {
@@ -179,6 +192,7 @@ func (r *run) prepareDecision(kind, text string) (OperatorDecision, bool, error)
 	r.pauseRequested = false
 	r.paused = false
 	r.pauseReason = ""
+	r.drainPause()
 	r.phase = PhaseRunning
 	if d.Act && !d.skippedNow {
 		r.directive = &directive{Kind: kind, Step: d.Step, From: d.from, Through: d.Through}
@@ -192,6 +206,48 @@ func (r *run) prepareDecision(kind, text string) (OperatorDecision, bool, error)
 		})
 	}
 	return d, paused, nil
+}
+
+// prepareWaitingDecisionLocked records the operator's decision for a
+// run that waits for its schedule.
+//
+// The run has no step to act on: `/me next` is refused, and `/me resume`
+// hands the control back. The run goes on waiting for the moment it was
+// waiting for — the schedule does not move because the operator said
+// something.
+//
+// The caller holds the lock.
+func (r *run) prepareWaitingDecisionLocked(kind, text string) (OperatorDecision, bool, error) {
+	target, note := r.splitTargetLocked(text)
+	if target != "" {
+		// The command named a step: the run has none to act on.
+		return OperatorDecision{}, false, &Refusal{
+			Reason:  ReasonBadTarget,
+			Message: "the run is waiting for its schedule: there is no step to " + directiveVerb(kind),
+		}
+	}
+	if kind == directiveNext {
+		return OperatorDecision{}, false, &Refusal{
+			Reason:  ReasonBadTarget,
+			Message: "the run is waiting for its schedule: there is no step to skip",
+		}
+	}
+	// The control comes back: the run goes on waiting.
+	paused := r.paused
+	r.pauseRequested = false
+	r.paused = false
+	r.pauseReason = ""
+	r.phase = PhaseWaiting
+	r.drainPause()
+	// The note is the operator's instruction: it joins the
+	// conversation the chat model reads.
+	if strings.TrimSpace(note) != "" {
+		r.messages = append(r.messages, llm.Message{
+			Role:  llm.RoleUser,
+			Parts: []llm.Part{{Type: llm.PartText, Text: note}},
+		})
+	}
+	return OperatorDecision{Waiting: true}, paused, nil
 }
 
 // splitTarget reads the step the operator named out of the text of the

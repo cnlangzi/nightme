@@ -97,6 +97,9 @@ const (
 	// PhaseAsking means the run is waiting for the operator to
 	// answer a question.
 	PhaseAsking Phase = "asking"
+	// PhaseWaiting means the run waits for its schedule: the
+	// workflow of the run has not started yet.
+	PhaseWaiting Phase = "waiting"
 	// PhaseDone means the run finished its workflow.
 	PhaseDone Phase = "done"
 	// PhaseFailed means the run could not go on.
@@ -132,6 +135,10 @@ type Request struct {
 	// Iterations overrides the round count of every job of the
 	// workflow. Nil means the workflow file's own counts stand.
 	Iterations *int
+	// Schedule is the cron expression the run waits for. It replaces
+	// the schedule of the workflow file. Empty means the file's own
+	// schedule stands.
+	Schedule string
 	// ChatID is the chat the run works in. The run speaks there and
 	// takes its answers from there.
 	ChatID string
@@ -183,6 +190,12 @@ type Snapshot struct {
 	Paused bool
 	// PauseReason says why the run paused.
 	PauseReason string
+	// Schedule holds the cron expressions the run waits for. It is
+	// empty when the run waits for nothing.
+	Schedule []string
+	// NextRunAt is when the run fires next. It is the zero time when
+	// the run waits for nothing.
+	NextRunAt time.Time
 	// Error is why the run cannot go on: the failure of a run that
 	// failed, the reason a chat holds no run. A run that ended in any
 	// other way has no error.
@@ -315,6 +328,14 @@ type Config struct {
 	// The backoff between two attempts of the chat model uses it: the
 	// run waits before it asks again. Nil means the real clock.
 	Sleep func(ctx context.Context, d time.Duration) error
+	// NextTrigger returns when a cron expression fires next.
+	//
+	// The reference time is the moment the expression is read from: the
+	// moment the run started, or the activation the run waited for.
+	//
+	// Nil means the expression itself: the activation is the next
+	// minute the expression names, in the timezone of the daemon.
+	NextTrigger func(cron wfe.Cron, from time.Time) time.Time
 	// Agent is the name of the agent that thinks for the owner. It
 	// wins over the agent of the chat that started the run. Empty
 	// means the chat's agent is used, and a run without one has no
@@ -564,6 +585,9 @@ func (s *Service) actionsDir() string {
 // The name the operator wrote is resolved to the workflow it stands
 // for, and that name comes back with the run's id: the outcome says
 // which workflow ran.
+//
+// A run that waits for a schedule is made right away: the schedule
+// says when its workflow runs, not whether the run exists.
 func (s *Service) StartWorkflow(ctx context.Context, req Request) (string, string, error) {
 	if err := s.catalog.Refresh(); err != nil {
 		return "", "", fmt.Errorf("me: %w", err)
@@ -612,6 +636,13 @@ func (s *Service) StartWorkflow(ctx context.Context, req Request) (string, strin
 		wfe.OverrideIterations(bound, *req.Iterations)
 	}
 	r := newRun(s, req, bound, values)
+	// The schedule of the run: the expression of the command line, or
+	// the ones of the file. The run waits for it before its workflow
+	// runs.
+	if err := s.setSchedule(r, effectiveSchedule(bound, req.Schedule), s.now()); err != nil {
+		r.cancel()
+		return "", "", err
+	}
 
 	// The check and the insert happen under one lock: two commands
 	// that arrive at the same time must not both start a run in the
@@ -641,6 +672,21 @@ func (s *Service) StartWorkflow(ctx context.Context, req Request) (string, strin
 		s.drive(ctx, r)
 	}()
 	return r.id, name, nil
+}
+
+// Schedule returns the schedule the run of a chat waits for.
+//
+// The two results are the cron expressions the run follows and the time
+// it fires next. A chat without a run has no schedule.
+func (s *Service) Schedule(chatID string) ([]string, time.Time) {
+	s.mu.Lock()
+	r, ok := s.active[chatID]
+	s.mu.Unlock()
+	if !ok {
+		return nil, time.Time{}
+	}
+	next, _ := r.nextTrigger()
+	return r.scheduleSpecs(), next
 }
 
 // resolve finds the workflow the given name stands for, and the name it

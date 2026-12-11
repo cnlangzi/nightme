@@ -428,3 +428,63 @@ func TestWorkflowList_TheConfiguredDataDirHoldsTheWorkflows(t *testing.T) {
 		t.Errorf("output = %q, want the name of the workflow", out)
 	}
 }
+
+// TestWorkflowValidate_ACronExpressionThatDoesNotParseIsReported — the
+// command reports the place of the expression and stops with the code
+// of a workflow that does not validate.
+func TestWorkflowValidate_ACronExpressionThatDoesNotParseIsReported(t *testing.T) {
+	dir := t.TempDir()
+	body := `title: review the changes
+on:
+  schedule:
+    - cron: "0 0 0 * * *"
+jobs:
+  main:
+    steps: [{id: s1, message: /review}]
+`
+	writeBundle(t, dir, "reviewer", body)
+	path := filepath.Join(dir, "reviewer", "workflow.yml")
+
+	var err error
+	out := captureStdout(t, func() error {
+		err = runRoot("workflow", "validate", path)
+		return nil
+	})
+	if !strings.Contains(out, path+":4:") {
+		t.Errorf("output = %q, want the place of the expression", out)
+	}
+	if !strings.Contains(out, "5-field cron") {
+		t.Errorf("output = %q, want it to name the 5 fields", out)
+	}
+	if code := nmerrors.ExitCode(err); code != nmerrors.CodeValidationError {
+		t.Errorf("exit code = %d, want %d", code, nmerrors.CodeValidationError)
+	}
+}
+
+// TestWorkflowValidate_AWorkflowWithAScheduleIsValid — a schedule the
+// daemon can read is a valid workflow.
+func TestWorkflowValidate_AWorkflowWithAScheduleIsValid(t *testing.T) {
+	dir := t.TempDir()
+	body := `title: review the changes
+on:
+  schedule:
+    - cron: "0 2 * * *"
+jobs:
+  main:
+    steps: [{id: s1, message: /review}]
+`
+	writeBundle(t, dir, "reviewer", body)
+	t.Setenv("NIGHTME_WORKFLOWS_DIR", dir)
+
+	var err error
+	out := captureStdout(t, func() error {
+		err = runRoot("workflow", "validate")
+		return nil
+	})
+	if out != "" {
+		t.Errorf("output = %q, want nothing", out)
+	}
+	if code := nmerrors.ExitCode(err); code != nmerrors.CodeSuccess {
+		t.Errorf("exit code = %d, want %d", code, nmerrors.CodeSuccess)
+	}
+}

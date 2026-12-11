@@ -83,10 +83,12 @@ func ValidateDir(dir string) []Diagnostic {
 // The workflow comes back only when there is no problem: a workflow
 // that does not validate is not a workflow.
 //
-// The unknown-key check runs when unknownKeys is set. The load path
-// leaves it off: it ignores the keys the schema does not have, so a
-// workflow file that carries extra fields keeps running.
-func collect(raw []byte, unknownKeys bool) (*Workflow, []Diagnostic) {
+// The lint checks run when lint is set: the unknown-key check and the
+// check of the cron expressions. The load path leaves them off: it
+// ignores the keys the schema does not have, so a workflow file that
+// carries extra fields keeps running, and a schedule that does not
+// parse is refused when a run adopts it.
+func collect(raw []byte, lint bool) (*Workflow, []Diagnostic) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, []Diagnostic{{Message: "the file is empty"}}
 	}
@@ -108,7 +110,7 @@ func collect(raw []byte, unknownKeys bool) (*Workflow, []Diagnostic) {
 	var diags []Diagnostic
 	// The unknown-key check reads the tree, so it says what it found
 	// whatever the shape of the document is.
-	if unknownKeys {
+	if lint {
 		diags = append(diags, checkRootKeys(root)...)
 	}
 	// A document of the wrong shape cannot be judged further: the
@@ -128,6 +130,9 @@ func collect(raw []byte, unknownKeys bool) (*Workflow, []Diagnostic) {
 	}
 
 	diags = append(diags, checkSemantics(&wf, root)...)
+	if lint {
+		diags = append(diags, checkSchedule(root)...)
+	}
 	if len(diags) > 0 {
 		sortByPath(diags)
 		return nil, diags
@@ -189,12 +194,35 @@ func checkMappingList(label string, node *yaml.Node) []Diagnostic {
 
 // checkTrigger validates the `on:` block of a workflow.
 //
-// The block is parsed and displayed; nothing fires it yet.
+// The block is parsed and displayed; only the schedule of it fires a
+// workflow, and it fires it once a run adopts it.
 func checkTrigger(node *yaml.Node) []Diagnostic {
 	if node.Kind != yaml.MappingNode {
 		return []Diagnostic{diagnosticAt(node, fmt.Errorf("`on:` must be a mapping (got %s)", nodeKind(node)))}
 	}
 	return nil
+}
+
+// checkSchedule checks the cron expressions of the trigger block.
+//
+// An expression that does not parse is a workflow that cannot be
+// scheduled: the run that adopts it has nothing to wait for.
+func checkSchedule(root *yaml.Node) []Diagnostic {
+	on := mappingValue(root, "on")
+	if on == nil {
+		return nil
+	}
+	var diags []Diagnostic
+	for _, item := range sequenceItems(mappingValue(on, "schedule")) {
+		node := mappingValue(item, "cron")
+		if node == nil || node.Kind != yaml.ScalarNode {
+			continue
+		}
+		if _, err := ParseCron(node.Value); err != nil {
+			diags = append(diags, diagnosticAt(node, err))
+		}
+	}
+	return diags
 }
 
 // checkJobs validates the jobs of a workflow and their steps.

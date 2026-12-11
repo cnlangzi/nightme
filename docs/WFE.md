@@ -144,7 +144,7 @@ The two surfaces differ in one thing: the load path ignores the keys the schema 
 | `instruct` | bool | ❌ | `true` | Whether the agent may send free-form instructions to the chat the run works in. |
 | `workspaces` | string[] | ❌ | — | The workspaces the workflow names. The run works where the chat works. |
 | `requires` | object | ❌ | — | The versions the workflow needs (see §2.1). |
-| `on` | object | ❌ | — | Trigger spec (see §3). Parsed and displayed; nothing fires it. |
+| `on` | object | ❌ | — | Trigger spec (see §3). The schedule of it fires a run that a person started; the other triggers are parsed and displayed. |
 | `jobs` | map | ✅ | — | Named jobs, each with ordered `steps` (see §4). |
 
 The workflow's name is **not** a field: it is the path of the bundle under the
@@ -179,7 +179,7 @@ args:
 
 workspaces: [~/work/nightme]              # optional: the workspaces this names
 
-on:                                        # parsed and displayed; nothing fires it
+on:                                        # the schedule fires a run that a person started
   schedule:
     - cron: '0 9 * * *'                    # nightly at 9 AM
   pull_request:
@@ -285,11 +285,11 @@ validate` show the requirement and how this build stands against it.
 
 ## 3. Triggers (`on:`)
 
-The trigger block is one of five shapes. It is parsed and displayed — `nightme workflow show <name>` prints it — and nothing fires it: a workflow is started by a person, with `/me start <name>` in a chat.
+The trigger block is one of five shapes. It is parsed and displayed — `nightme workflow show <name>` prints it. Only `schedule` fires anything: it releases the workflow of a run that a person started with `/me start <name>` in a chat. The other four are parsed and displayed.
 
 ### 3.1 `schedule`
 
-Cron list. Standard 5-field cron (`minute hour dom mon dow`), evaluated in the owner's local timezone.
+Cron list. Standard 5-field cron (`minute hour dom mon dow`), evaluated in the owner's local timezone. An expression that is not a 5-field cron is refused — `nightme workflow validate` reports it, and a run that adopts it is refused.
 
 ```yaml
 on:
@@ -297,6 +297,8 @@ on:
     - cron: '0 9 * * *'        # every day at 09:00
     - cron: '0 18 * * 5'       # every Friday at 18:00
 ```
+
+The schedule of a workflow is the schedule of the run that starts it: the run waits for the trigger, and its workflow runs from the start when the trigger arrives. `/me start -s <cron>` replaces the schedule of the file for that run (see §8.9).
 
 ### 3.2 `pull_request`
 
@@ -1071,13 +1073,13 @@ The cap on an answer defaults to 40960 tokens; a configuration that does not nam
 
 | Command | Behaviour |
 |---|---|
-| `/me start <workflow> [args...] [-i <rounds>]` | Starts a workflow in this chat. The name is the path of the workflow's bundle under the workflows dir. The run inherits the chat's workspace and agent. A chat without a workspace is refused. A second run in the same chat is refused. `-i` sets how many rounds every job of the workflow runs in this run. The command posts no reply: the chat's own card for the `/me start` message carries the plan of the run and the acknowledgement. |
+| `/me start <workflow> [args...] [-i <rounds>] [-s <cron>]` | Starts a workflow in this chat. The name is the path of the workflow's bundle under the workflows dir. The run inherits the chat's workspace and agent. A chat without a workspace is refused. A second run in the same chat is refused. `-i` sets how many rounds every job of the workflow runs in this run. `-s` sets the cron expression the run waits for: it replaces the schedule of the workflow file for that run, and it takes the rest of the command line (see below). The command posts no reply: the chat's own card for the `/me start` message carries the plan of the run and the acknowledgement. |
 | `/me reply <text>` | Answers the question the run is waiting for. |
 | `/me pause` | Stops the run after the step it is on. The step that is running is not interrupted: its outcome is recorded. The card of the `/me pause` message carries the answer of the command and the state of the run: the answer is its first entry, and the phase line says why the run stopped. |
 | `/me resume [<step-id>] [note]` | Runs the step the run is on again: the step that broke. The step id names the step to run: it has to have run in the round and not have succeeded, and a step that has passed, that did its job or that has not run is refused with the reason. The step's budget for the current round starts over before the retry. The card of the `/me resume` message carries the answer of the command and the state of the run. The note is the operator's instruction; it joins the conversation the chat model reads. A step that is running, that succeeded, or that has not run yet is not run again: the answer names the step and says why. `/me resume` does not interrupt a step that is running. |
 | `/me next [<step-id>] [note]` | Skips the steps of the round up to and including a step: without a step it skips the step the run is on, with one it skips every step of the round from the step the run is on up to the step the operator named. The plan goes on with the workflow, and the facts the steps produced are kept. The card of the `/me next` message carries the answer of the command and the state of the run. The note is the operator's instruction; it joins the conversation the chat model reads. A step whose command is still running is skipped: the command it sent to the chat is abandoned, and the run goes on with the next step of the job. The abandoned command is not cancelled — the chat owns it, and what it produces lands in the chat when it finishes. A step that succeeded, and a step whose work is not a chat command, are not skipped: the answer names the step and says why. |
 | `/me stop` | Cancels the run and leaves the record of the session in the chat. The stop and the record share one card: the card of the `/me stop` message. The work the chat agent does on its own goes on to its end. |
-| `/me status` | Shows the state of the run again: the card of the `/me status` message carries the phase of the run, the tree of the rounds and the checklist of the round. A run that has not entered a round yet shows its phase line alone. The command posts no reply of its own. |
+| `/me status` | Shows the state of the run again: the card of the `/me status` message carries the phase of the run, the tree of the rounds and the checklist of the round. A run that has not entered a round yet shows its phase line alone. A run that waits for its schedule shows its phase line and the block of the schedule: every expression it follows and the moment it fires next. The command posts no reply of its own. |
 
 The step the run is on is the step its last judgment was about. A run that has no judgment — the operator took the chat back, the agent was throttled — is on the step it ran last, when that step did not succeed; a run whose last step succeeded is on the first step of the plan's ready set. `/me resume` and `/me next` act on that step, and the decision rides on the run until its loop applies it.
 
@@ -1131,6 +1133,8 @@ The question itself never reaches the agent either: it is a message of the chat,
 The arguments of `/me start` fill the workflow's declared arguments: a positional token fills the next argument that is still unassigned, in declaration order, and a token of the form `name=value` assigns that argument by name. An argument the workflow does not declare is refused, and an argument with neither a value nor a default is refused.
 
 The command line is read by the shared lexer: a token that starts with `-` is a flag, and a flag the command does not know is refused. `-i <rounds>` (or `--iterations <rounds>`) sets the round count of every job of the workflow for that run — `0` means "until the run ends", the same as `iterations: 0` in the file. The count belongs to the run: the file keeps its own counts, and the next `/me start` uses them. Everything after `--` belongs to the workflow, so a value that starts with `-` reaches it.
+
+`-s <cron>` (or `--schedule <cron>`) sets the schedule of the run. The expression has spaces in it and the lexer has no quotes, so the flag takes **the rest of the command line**: the arguments of the workflow and its round count come before it, and a second flag after it belongs to the expression. The value is a standard 5-field cron expression (`minute hour dom mon dow`), read in the timezone of the daemon; a 6-field expression, a descriptor (`@daily`) and anything else that does not parse are refused. The schedule of the command line replaces the schedule of the workflow file: the file's own expressions stand only when the command line names none.
 
 One run is active per chat: the chat that starts a run is the chat the run works in, the chat that answers its questions, and the chat that holds its cards.
 
@@ -1386,7 +1390,21 @@ A command the underlying agent answered 429 pauses the run: the agent is throttl
 
 The run has no clock of its own. Every command it issues carries its own budget — the agent behind the command reports its own outcome when that budget runs out — and the run acts on that outcome. A timeout is the agent's timeout, never the run's. The run watches: it stops when the command reports, when the operator stops it, or when the daemon shuts down.
 
-A run lives in the chat it started in and in the memory of the daemon that runs it. Nothing of it is written to disk, and a daemon restart loses it: the chat that started the run holds no run any more, `/me status` says so, and `/me resume` and `/me next` are refused with the same reason. A run that the daemon abandons at its shutdown stops where it stands and publishes nothing to the chat: the cards the run posted stay, and the last one still reads "running". A run state file left in `<DataDir>/workflows/runs/` by an older daemon stays where it is: nothing reads it.
+**A run that waits for a schedule.** A run with a schedule (see §3.1 and §8.9) is made right away: the schedule says when its workflow runs, not whether the run exists. The run holds the chat while it waits, and its plan card carries the schedule it follows.
+
+The wait belongs to the run. `/me stop` and the shutdown of the daemon end it at once, and a daemon that goes away publishes nothing to the chat.
+
+**What a trigger does.** The trigger releases the workflow: the run works through it from the start — every job, every round, until the plan is spent or the model ends the workflow — and then goes back to waiting. The run itself does not end: it keeps its id, its card, its counts of decisions and tokens, and the number of triggers it has fired. Every pass is a clean execution: the rounds, the steps and the budgets of the pass that ended belong to that pass, and the next pass starts from round one again.
+
+A model that says the run failed ends it instead: the failure is the operator's to see, and the schedule goes with it.
+
+A workflow that repeats until the run ends (`iterations: 0`) never ends on its own, so such a run keeps working and does not go back to waiting.
+
+**What a trigger that passed is.** A trigger that arrives while the run is busy — the workflow is still running, or the operator holds the run — is skipped: the run does not queue a trigger it cannot run, and it says so in the log.
+
+**The operator's commands while the run waits.** `/me pause` pauses the wait. `/me resume` hands the control back, and the run goes on waiting for the moment it was waiting for — a trigger that passed while the run was held is skipped, not run late. `/me next` is refused: a run that waits has no step to pass over. A message a person sends in the chat pauses the run, the way it pauses any other run.
+
+A run lives in the chat it started in and in the memory of the daemon that runs it. Nothing of it is written to disk, and a daemon restart loses it: the chat that started the run holds no run any more, `/me status` says so, and `/me resume` and `/me next` are refused with the same reason. The schedule of a run lives there too: a daemon restart loses it, and a trigger that passed while the daemon was down is not made up for. A run that the daemon abandons at its shutdown stops where it stands and publishes nothing to the chat: the cards the run posted stay, and the last one still reads "running". A run state file left in `<DataDir>/workflows/runs/` by an older daemon stays where it is: nothing reads it.
 
 ## 9. Out of scope
 
@@ -1394,7 +1412,7 @@ These are deliberately **not** in the workflow engine; they belong in a later it
 
 | Not in scope | Why |
 |---|---|
-| A timer scheduler | The `on:` block is parsed and displayed; a scheduler that starts a workflow belongs in its own change. |
+| A daemon-level scheduler | The schedule of a workflow fires a run that a person started with `/me start` (see §3.1 and §8.11); nothing starts a workflow on its own. |
 | External action marketplace (`uses: owner/repo@v1`) | Reuse is via shell scripts; the project's stack stays single-binary. |
 | Cron expressions with seconds / `@reboot` | Standard 5-field cron is enough; expansion is a follow-up. |
 | Per-step `timeout-minutes` | Inherits the host process timeout for now. |

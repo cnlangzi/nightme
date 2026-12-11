@@ -136,7 +136,7 @@ func (s *Service) openRunSession(ctx context.Context, r *run, anchor string) {
 // anchor: the run goes on, and the round's events fall back to the
 // chat's orphan handling.
 func (s *Service) openRoundSession(ctx context.Context, r *run, it iteration) {
-	sess := &session{kind: sessionRound, id: roundIdentity(it), job: it.job, round: it.round}
+	sess := &session{kind: sessionRound, id: r.roundIdentity(it), job: it.job, round: it.round}
 	r.resetRound()
 	// The round starts when its card opens: the first action of the
 	// round follows a moment later.
@@ -193,7 +193,7 @@ func (r *run) stateSession(it iteration, inRound bool) *session {
 	sess := &session{kind: sessionRun, id: r.id}
 	if inRound {
 		sess.kind = sessionRound
-		sess.id = roundIdentity(it)
+		sess.id = r.roundIdentity(it)
 		sess.job = it.job
 		sess.round = it.round
 	}
@@ -265,8 +265,14 @@ func (s *Service) publishState(ctx context.Context, r *run, sess *session, it it
 // The body is the tree of the rounds and the checklist of the round. A
 // run that has not entered a round yet has no round state to show: the
 // body says nothing.
+//
+// A run that waits for its schedule has no round to draw: the schedule
+// is what it has, and the schedule is what the body shows.
 func (s *Service) publishStateBody(ctx context.Context, r *run, sess *session, it iteration, inRound bool) {
 	if !inRound {
+		if r.isWaiting() {
+			s.publishReply(ctx, r, sess, r.scheduleBlock())
+		}
 		return
 	}
 	s.publishReply(ctx, r, sess, r.roundsTree(it))
@@ -501,8 +507,19 @@ func (r *run) roundOutcome(job string, round int) outcome.Outcome {
 }
 
 // roundIdentity renders the name of a job round.
-func roundIdentity(it iteration) string {
-	return fmt.Sprintf("%s · round %d", it.job, it.round)
+//
+// A run that waits for a schedule works through its workflow again and
+// again: the name of its round carries the pass, so every pass owns a
+// card of its own.
+func (r *run) roundIdentity(it iteration) string {
+	r.mu.Lock()
+	pass := r.triggers
+	r.mu.Unlock()
+	name := fmt.Sprintf("%s · round %d", it.job, it.round)
+	if pass > 1 {
+		name += fmt.Sprintf(" · pass %d", pass)
+	}
+	return name
 }
 
 // publishInit announces the session to the chat.

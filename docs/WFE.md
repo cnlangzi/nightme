@@ -1394,13 +1394,15 @@ The run has no clock of its own. Every command it issues carries its own budget 
 
 The wait belongs to the run. `/me stop` and the shutdown of the daemon end it at once, and a daemon that goes away publishes nothing to the chat.
 
-**What a trigger does.** The trigger releases the workflow: the run works through it from the start — every job, every round, until the plan is spent or the model ends it — and then goes back to waiting. The run itself does not end: it keeps its id, its card, its counts of decisions and tokens, and the number of triggers it has fired. Every pass is a clean execution: the rounds, the steps and the budgets of the pass that ended belong to that pass, and the next pass starts from round one again.
+**What a trigger does.** The trigger releases the workflow: the run works through it from the start — every job, every round, until the plan is spent or the model ends the workflow — and then goes back to waiting. The run itself does not end: it keeps its id, its card, its counts of decisions and tokens, and the number of triggers it has fired. Every pass is a clean execution: the rounds, the steps and the budgets of the pass that ended belong to that pass, and the next pass starts from round one again.
+
+A model that says the run failed ends it instead: the failure is the operator's to see, and the schedule goes with it.
 
 A workflow that repeats until the run ends (`iterations: 0`) never ends on its own, so such a run keeps working and does not go back to waiting.
 
-**What a trigger that passed is.** A trigger that arrives while the workflow is still running is skipped: the run does not queue a trigger it cannot run, and it says so in the log.
+**What a trigger that passed is.** A trigger that arrives while the run is busy — the workflow is still running, or the operator holds the run — is skipped: the run does not queue a trigger it cannot run, and it says so in the log.
 
-**The operator's commands while the run waits.** `/me pause` pauses the wait. `/me resume` hands the control back, and the run goes on waiting for the moment it was waiting for. `/me next` is refused: a run that waits has no step to pass over. A message a person sends in the chat pauses the run, the way it pauses any other run.
+**The operator's commands while the run waits.** `/me pause` pauses the wait. `/me resume` hands the control back, and the run goes on waiting for the moment it was waiting for — a trigger that passed while the run was held is skipped, not run late. `/me next` is refused: a run that waits has no step to pass over. A message a person sends in the chat pauses the run, the way it pauses any other run.
 
 A run lives in the chat it started in and in the memory of the daemon that runs it. Nothing of it is written to disk, and a daemon restart loses it: the chat that started the run holds no run any more, `/me status` says so, and `/me resume` and `/me next` are refused with the same reason. The schedule of a run lives there too: a daemon restart loses it, and a trigger that passed while the daemon was down is not made up for. A run that the daemon abandons at its shutdown stops where it stands and publishes nothing to the chat: the cards the run posted stay, and the last one still reads "running". A run state file left in `<DataDir>/workflows/runs/` by an older daemon stays where it is: nothing reads it.
 

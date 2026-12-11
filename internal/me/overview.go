@@ -106,7 +106,7 @@ func waitingLine(schedule []string, next time.Time, hasNext bool, now time.Time)
 	if !hasNext {
 		return line
 	}
-	return line + " · next " + next.Format(nextRunAtLayout) +
+	return line + " · next " + next.Format(NextRunAtLayout) +
 		" (in " + durationText(next.Sub(now)) + ")"
 }
 
@@ -596,7 +596,7 @@ func (r *run) scheduleBlock() string {
 	entries := r.scheduleEntries()
 	bodies := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		bodies = append(bodies, entry.spec+" · next "+entry.next.Format(nextRunAtLayout))
+		bodies = append(bodies, entry.spec+" · next "+entry.next.Format(NextRunAtLayout))
 	}
 	return treeBlock("schedule:", bodies)
 }

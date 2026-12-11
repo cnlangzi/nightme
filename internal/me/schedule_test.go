@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cnlangzi/nightme/internal/llm"
 	"github.com/cnlangzi/nightme/internal/messages"
 	"github.com/cnlangzi/nightme/pkg/wfe"
 )
@@ -35,8 +36,8 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// triggerNow is a NextTrigger that fires the first triggers at once and
-// puts the one after them far away.
+// triggerNow is a NextTrigger that fires the first two triggers at once
+// and puts the one after them far away.
 //
 // The trigger of a schedule is a wall-clock minute: a test does not
 // wait for one.
@@ -44,7 +45,19 @@ func triggerNow(calls *int) func(wfe.Cron, time.Time) time.Time {
 	return func(_ wfe.Cron, from time.Time) time.Time {
 		*calls = *calls + 1
 		if *calls <= 2 {
-			return time.Now().Add(10 * time.Millisecond)
+			return from.Add(10 * time.Millisecond)
+		}
+		return from.Add(time.Hour)
+	}
+}
+
+// triggerOnce is a NextTrigger that fires the first trigger at once and
+// puts the one after it far away.
+func triggerOnce(calls *int) func(wfe.Cron, time.Time) time.Time {
+	return func(_ wfe.Cron, from time.Time) time.Time {
+		*calls = *calls + 1
+		if *calls == 1 {
+			return from.Add(10 * time.Millisecond)
 		}
 		return from.Add(time.Hour)
 	}
@@ -203,7 +216,7 @@ func TestTheTriggerRunsTheWorkflowAndTheRunWaitsAgain(t *testing.T) {
 
 	calls := 0
 	cfg := noModels()
-	cfg.NextTrigger = triggerNow(&calls)
+	cfg.NextTrigger = triggerOnce(&calls)
 	svc, op := testService(t, dir, cfg)
 	runID, _, err := svc.StartWorkflow(context.Background(), Request{
 		Name: "one", ChatID: "obs-1", Cwd: "/tmp/work", Schedule: "* * * * *",
@@ -583,10 +596,11 @@ func TestATriggerThatPassedWhileTheWorkflowRanIsSkipped(t *testing.T) {
 		calls++
 		switch calls {
 		case 1:
-			return time.Now().Add(10 * time.Millisecond)
+			return from.Add(10 * time.Millisecond)
 		case 2:
-			// The trigger of the next pass passed while the workflow ran.
-			return time.Now().Add(-time.Hour)
+			// The activation of the next pass passed while the workflow
+			// ran.
+			return from.Add(-time.Hour)
 		default:
 			return from.Add(2 * time.Hour)
 		}
@@ -712,5 +726,138 @@ func TestThePhaseLineOfAWaitingRunNamesTheSchedule(t *testing.T) {
 	}
 	if !strings.Contains(line, "next ") {
 		t.Errorf("the phase line is %q, want the next trigger", line)
+	}
+}
+
+// TestAPendingTriggerOfAnotherExpressionStands — a schedule with two
+// expressions keeps the trigger of the one that did not fire: the run
+// waits for it as it is.
+func TestAPendingTriggerOfAnotherExpressionStands(t *testing.T) {
+	dir := t.TempDir()
+	writeWorkflow(t, dir, "one", `title: Do the one thing.
+on:
+  schedule:
+    - cron: "0 10 * * *"
+    - cron: "30 10 * * *"
+jobs:
+  main:
+    steps:
+      - id: commit
+        message: /gtw commit
+`)
+
+	// The first expression fires at once, the second one a moment
+	// later: the run waits for the second one after the first pass.
+	calls := 0
+	cfg := noModels()
+	cfg.NextTrigger = func(_ wfe.Cron, from time.Time) time.Time {
+		calls++
+		switch calls {
+		case 1:
+			return from.Add(10 * time.Millisecond)
+		case 2:
+			return from.Add(40 * time.Millisecond)
+		default:
+			return from.Add(time.Hour)
+		}
+	}
+	svc, op := testService(t, dir, cfg)
+	if _, _, err := svc.StartWorkflow(context.Background(), Request{
+		Name: "one", ChatID: "obs-1", Cwd: "/tmp/work",
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		if err := svc.Stop(context.Background(), "obs-1", "om_stop"); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		waitRun(t, svc, "obs-1")
+	}()
+
+	waitTriggers(t, svc, "obs-1", 2)
+	if sent := op.Sent(); len(sent) != 2 {
+		t.Errorf("the chat received %v, want the command of every pass", sent)
+	}
+}
+
+// TestTheFinishOfTheModelWaitsForTheNextTrigger — the chat model ends
+// the workflow: a run that waits for a schedule goes on waiting.
+func TestTheFinishOfTheModelWaitsForTheNextTrigger(t *testing.T) {
+	dir := t.TempDir()
+	// Two jobs are ready once the first one is done: the plan cannot
+	// pick one, and the model is asked.
+	writeWorkflow(t, dir, "fork", `title: Fork.
+jobs:
+  one:
+    steps:
+      - id: first
+        message: /gtw first
+  two:
+    needs: [one]
+    steps:
+      - id: a
+        message: /gtw a
+  three:
+    needs: [one]
+    steps:
+      - id: b
+        message: /gtw b
+`)
+
+	provider := &scriptedProvider{responses: []llm.Response{
+		{Message: toolCallMsg("c1", toolFinish, map[string]any{"status": "done", "summary": "the work is done"})},
+	}}
+	calls := 0
+	cfg := Config{Provider: provider}
+	cfg.NextTrigger = triggerOnce(&calls)
+	svc, op := testService(t, dir, cfg)
+	op.steps = []fakeStep{okStep("committed")}
+
+	if _, _, err := svc.StartWorkflow(context.Background(), Request{
+		Name: "fork", ChatID: "obs-1", Cwd: "/tmp/work", Schedule: "* * * * *",
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		if err := svc.Stop(context.Background(), "obs-1", "om_stop"); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		waitRun(t, svc, "obs-1")
+	}()
+
+	waitTriggers(t, svc, "obs-1", 1)
+	// The run waits for its next trigger: the workflow of the model did
+	// not end the run.
+	svc.mu.Lock()
+	_, running := svc.active["obs-1"]
+	svc.mu.Unlock()
+	if !running {
+		t.Error("the run ended with the workflow of the model")
+	}
+}
+
+// TestAResumeThatNamesAStepIsRefusedWhileTheRunWaits — a run that waits
+// has no step to run again: the command says so.
+func TestAResumeThatNamesAStepIsRefusedWhileTheRunWaits(t *testing.T) {
+	dir := t.TempDir()
+	writeWorkflow(t, dir, "one", oneStepWorkflow)
+
+	svc, _ := testService(t, dir, noModels())
+	if _, _, err := svc.StartWorkflow(context.Background(), Request{
+		Name: "one", ChatID: "obs-1", Cwd: "/tmp/work", Schedule: "0 0 * * *",
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer func() {
+		if err := svc.Stop(context.Background(), "obs-1", "om_stop"); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		waitRun(t, svc, "obs-1")
+	}()
+
+	if _, err := svc.Resume(context.Background(), "obs-1", "om_resume", "commit"); err == nil {
+		t.Fatal("the resume was accepted while the run waits")
+	} else if !strings.Contains(err.Error(), "waiting for its schedule") {
+		t.Errorf("error = %v, want it to name the wait", err)
 	}
 }

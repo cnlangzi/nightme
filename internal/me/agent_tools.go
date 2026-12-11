@@ -1041,13 +1041,19 @@ func (s *Service) toolFinish(ctx context.Context, r *run, call pendingCall) (ste
 	if err := r.checkFinish(status); err != nil {
 		return stepResult{}, toolErrorf("%s", err.Error())
 	}
-	r.markFinished()
 	if status == "failed" {
 		// The model says the run did not work: the reason is the
 		// error, and the summary says how it ended.
+		r.markFinished()
 		r.setSummary("the run failed")
 		s.finish(r, PhaseFailed, summary)
+	} else if r.deferFinish() {
+		// A run that waits for a schedule does not end: the workflow is
+		// over and the run waits for its next trigger.
+		r.setSummary(summary)
+		r.markWorkflowOver()
 	} else {
+		r.markFinished()
 		r.setSummary(summary)
 		s.finish(r, PhaseDone, "")
 	}

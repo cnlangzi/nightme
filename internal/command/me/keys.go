@@ -20,10 +20,3 @@ const (
 	// KeyWorkflow is the name of the workflow.
 	KeyWorkflow = "workflow"
 )
-
-// nextRunAtLayout is how the moment of the next trigger is written.
-//
-// The moment is the wall clock of the daemon: the cron expression is
-// read in the local timezone, so the time is the one the operator reads
-// off their own clock.
-const nextRunAtLayout = "2006-01-02 15:04"

@@ -5,9 +5,9 @@
 // two triggers.
 //
 // The schedule belongs to the run: it lives in the memory of the daemon
-// and goes when the daemon goes. A trigger that passed while the
-// workflow was running is skipped — a run does not queue a trigger it
-// cannot run.
+// and goes when the daemon goes. A trigger that passed while the run was
+// busy — the workflow was running, or the operator held the run — is
+// skipped: a run does not queue a trigger it cannot run.
 package me
 
 import (
@@ -20,12 +20,12 @@ import (
 	"github.com/cnlangzi/nightme/pkg/wfe"
 )
 
-// nextRunAtLayout is how a moment of the schedule is written.
+// NextRunAtLayout is how a moment of the schedule is written.
 //
 // The moment is the wall clock of the daemon: the cron expression is
 // read in the local timezone, so the time is the one the operator reads
 // off their own clock.
-const nextRunAtLayout = "2006-01-02 15:04"
+const NextRunAtLayout = "2006-01-02 15:04"
 
 // cronEntry is one cron expression of the schedule of a run.
 type cronEntry struct {
@@ -175,29 +175,35 @@ func (r *run) nextTriggerLocked() (time.Time, bool) {
 	return next, true
 }
 
-// advanceSchedule moves every expression of the schedule to its next
-// activation.
+// advanceSchedule moves every expression whose activation passed to its
+// next one.
 //
-// The activation that follows the one the run waited for is the one it
-// waits for now. An activation that passed while the workflow was
-// running is skipped: the run does not queue a trigger it cannot run,
-// and it says so in the log.
+// An expression whose activation is still to come keeps it: the run
+// waits for it as it is. An activation that passed while the run was
+// busy is skipped: the run does not queue a trigger it cannot run, and
+// it says so in the log.
 func (s *Service) advanceSchedule(r *run, now time.Time) {
 	r.mu.Lock()
 	entries := append([]cronEntry(nil), r.schedule...)
 	r.mu.Unlock()
 	for i := range entries {
 		entry := &entries[i]
-		if entry.next.IsZero() {
+		if entry.next.IsZero() || entry.next.After(now) {
+			// The activation is still to come: it stands.
 			continue
 		}
-		next := s.nextTriggerAt(entry.cron, entry.next)
-		for !next.IsZero() && !next.After(now) {
+		// The activation passed and the run did not act on it: it is
+		// skipped, and the run waits for the one after it.
+		at := entry.next
+		for {
 			s.logger.Info("me: a trigger was skipped",
-				"run_id", r.id, "cron", entry.spec, "at", entry.next.Format(time.RFC3339))
-			next = s.nextTriggerAt(entry.cron, next)
+				"run_id", r.id, "cron", entry.spec, "at", at.Format(time.RFC3339))
+			at = s.nextTriggerAt(entry.cron, at)
+			if at.IsZero() || at.After(now) {
+				break
+			}
 		}
-		entry.next = next
+		entry.next = at
 	}
 	r.mu.Lock()
 	r.schedule = entries
@@ -229,6 +235,12 @@ func (s *Service) awaitTrigger(ctx context.Context, r *run) error {
 		}
 		r.setPhase(PhaseWaiting)
 		s.refreshRun(r)
+		if now := s.now(); !next.After(now) {
+			// The trigger passed while the run waited: it is skipped,
+			// and the run waits for the one after it.
+			s.advanceSchedule(r, now)
+			continue
+		}
 		fired, err := s.waitForTrigger(ctx, r, next)
 		if err != nil {
 			return err
@@ -241,7 +253,7 @@ func (s *Service) awaitTrigger(ctx context.Context, r *run) error {
 			}
 			continue
 		}
-		r.fireTrigger()
+		s.fireTrigger(r, next)
 		s.logger.Info("me: the schedule released the workflow",
 			"run_id", r.id,
 			"schedule", strings.Join(r.scheduleSpecs(), ", "),
@@ -279,11 +291,24 @@ func (s *Service) waitForTrigger(ctx context.Context, r *run, next time.Time) (b
 }
 
 // fireTrigger records that the schedule released the workflow.
-func (r *run) fireTrigger() {
+//
+// The expressions that fired wait for their next activation: the run
+// never acts on the same activation twice.
+func (s *Service) fireTrigger(r *run, at time.Time) {
+	r.mu.Lock()
+	entries := append([]cronEntry(nil), r.schedule...)
+	r.mu.Unlock()
+	for i := range entries {
+		if entries[i].next.IsZero() || !entries[i].next.Equal(at) {
+			continue
+		}
+		entries[i].next = s.nextTriggerAt(entries[i].cron, at)
+	}
 	r.mu.Lock()
 	r.triggers++
 	r.waiting = false
 	r.phase = PhaseRunning
+	r.schedule = entries
 	r.mu.Unlock()
 }
 

@@ -197,7 +197,7 @@ func (f *Factory) start(ctx context.Context, rt command.RuntimeServices,
 	// it before its workflow runs.
 	if specs, next := f.ctrl.Schedule(input.ChatID); len(specs) > 0 {
 		data[KeySchedule] = strings.Join(specs, ", ")
-		data[KeyNextRunAt] = next.Format(nextRunAtLayout)
+		data[KeyNextRunAt] = next.Format(mesvc.NextRunAtLayout)
 	}
 	chatsession.ReportOutcome(ctx, outcome.Outcome{
 		Success:    true,

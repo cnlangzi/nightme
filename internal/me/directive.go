@@ -218,6 +218,14 @@ func (r *run) prepareDecision(kind, text string) (OperatorDecision, bool, error)
 //
 // The caller holds the lock.
 func (r *run) prepareWaitingDecisionLocked(kind, text string) (OperatorDecision, bool, error) {
+	target, note := r.splitTargetLocked(text)
+	if target != "" {
+		// The command named a step: the run has none to act on.
+		return OperatorDecision{}, false, &Refusal{
+			Reason:  ReasonBadTarget,
+			Message: "the run is waiting for its schedule: there is no step to " + directiveVerb(kind),
+		}
+	}
 	if kind == directiveNext {
 		return OperatorDecision{}, false, &Refusal{
 			Reason:  ReasonBadTarget,
@@ -233,7 +241,7 @@ func (r *run) prepareWaitingDecisionLocked(kind, text string) (OperatorDecision,
 	r.drainPause()
 	// The note is the operator's instruction: it joins the
 	// conversation the chat model reads.
-	if _, note := r.splitTargetLocked(text); strings.TrimSpace(note) != "" {
+	if strings.TrimSpace(note) != "" {
 		r.messages = append(r.messages, llm.Message{
 			Role:  llm.RoleUser,
 			Parts: []llm.Part{{Type: llm.PartText, Text: note}},

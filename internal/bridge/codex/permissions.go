@@ -22,11 +22,13 @@
 package codex
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
@@ -36,6 +38,11 @@ import (
 // json-rpc "method not found" (-32601) response so the child is not
 // left hanging.
 func (s *session) handleServerRequest(method string, rawID, params json.RawMessage) {
+	if pendingID(rawID) == "" {
+		cLog("server request: missing id", "method", method)
+		_ = s.rpc.respondErr(rawID, codeInvalidRequest, "missing request id")
+		return
+	}
 	switch method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 		s.handleApprovalRequest(method, rawID, params)
@@ -55,9 +62,6 @@ func (s *session) handleServerRequest(method string, rawID, params json.RawMessa
 // Tool name and action are mapped from the wire params; the user sees
 // options = ["accept", "decline"].
 func (s *session) handleApprovalRequest(method string, rawID, params json.RawMessage) {
-	var requestID string
-	_ = json.Unmarshal(rawID, &requestID)
-
 	var toolName, action string
 	switch method {
 	case "item/commandExecution/requestApproval":
@@ -84,7 +88,8 @@ func (s *session) handleApprovalRequest(method string, rawID, params json.RawMes
 		}
 	}
 
-	s.spawnApproval(requestID, toolName, action, []string{"accept", "decline"},
+	s.spawnApproval(rawID, toolName, action, []string{"accept", "decline"},
+		agent.PermissionKindApproval,
 		func(resp string) {
 			decision := "decline"
 			if resp == "accept" {
@@ -102,14 +107,13 @@ func (s *session) handlePermissionsApproval(rawID, params json.RawMessage) {
 		_ = s.rpc.respondErr(rawID, codeParseError, "bad params")
 		return
 	}
-	var requestID string
-	_ = json.Unmarshal(rawID, &requestID)
 	action := p.Reason
 	if action == "" {
 		action = "Permissions required"
 	}
-	s.spawnApproval(requestID, "Permissions", action,
+	s.spawnApproval(rawID, "Permissions", action,
 		[]string{"accept", "decline"},
+		agent.PermissionKindApproval,
 		func(resp string) {
 			decision := "decline"
 			if resp == "accept" {
@@ -157,15 +161,14 @@ func (s *session) handleRequestUserInput(rawID, params json.RawMessage) {
 		actionLines = append(actionLines, line)
 	}
 	action := strings.Join(actionLines, "\n")
-	var requestID string
-	_ = json.Unmarshal(rawID, &requestID)
 
-	s.spawnApproval(requestID, "AskUserQuestion", action,
+	s.spawnApproval(rawID, "AskUserQuestion", action,
 		// Option strings exposed to the channel renderer. The channel
 		// sends back a string in our internal "<qid>:labels|<qid>:labels"
 		// format; we surface a generic "ok" so the renderer has a
 		// single primary button.
 		[]string{"ok"},
+		agent.PermissionKindQuestion,
 		func(resp string) {
 			answers := parseRequestUserInputResponse(resp, p.Questions)
 			_ = s.rpc.respond(rawID, requestUserInputResponseResult{Answers: answers})
@@ -185,9 +188,56 @@ func (s *session) handleDynamicToolCall(rawID, _ json.RawMessage) {
 	})
 }
 
+// pendingKeyPrefix namespaces the key this bridge answers one
+// inbound request by.
+const pendingKeyPrefix = "codex:"
+
+// pendingID is the text of a server request id.
+//
+// The app-server uses numeric ids, so the raw id is kept as it
+// arrived: a JSON string id decodes to its content, any other id
+// keeps its literal text. Decoding a numeric id into a string would
+// fail and leave every concurrent request on the same empty key.
+func pendingID(rawID json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawID)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	}
+	return string(trimmed)
+}
+
+// pendingRequestKey is the key one server request is answered by.
+func pendingRequestKey(rawID json.RawMessage) string {
+	id := pendingID(rawID)
+	if id == "" {
+		return ""
+	}
+	return pendingKeyPrefix + id
+}
+
+// pendingApproval is one unanswered server request: the channel the
+// answer arrives on plus the metadata the card carries.
+type pendingApproval struct {
+	ch chan string
+	// rawID is the id the app-server expects the response on.
+	rawID json.RawMessage
+	// reply writes the JSON-RPC response for this request.
+	reply func(resp string)
+	// replyOnce guards the reply: exactly one response goes out
+	// per request id, whichever path resolves it.
+	replyOnce sync.Once
+	meta      agent.PendingRequest
+}
+
 // spawnApproval is the shared plumbing for every approval request:
 //
-//   - register a pending channel keyed by requestID
+//   - register a pending channel keyed by the request id
 //   - emit EventAgentPermission with Tool / Action / Options / ResponseCh
 //   - spawn a decision goroutine that waits on (resp | ctx.Done | 5min timer)
 //   - the decision goroutine calls reply() with the chosen response, then
@@ -196,15 +246,37 @@ func (s *session) handleDynamicToolCall(rawID, _ json.RawMessage) {
 // reply is called exactly once (the pending channel is buffer 1, and
 // the goroutine unregisters on every path).
 func (s *session) spawnApproval(
-	requestID, tool, action string,
+	rawID json.RawMessage,
+	tool, action string,
 	options []string,
+	kind string,
 	reply func(resp string),
 ) {
+	id := pendingID(rawID)
+	key := pendingRequestKey(rawID)
 	ch := make(chan string, 1)
+	entry := &pendingApproval{
+		ch:    ch,
+		rawID: rawID,
+		reply: reply,
+		meta: agent.PendingRequest{
+			ID:     key,
+			Kind:   kind,
+			Tool:   tool,
+			Action: action,
+			Since:  time.Now(),
+		},
+	}
 	s.pendingMu.Lock()
-	s.pendingApprovals[requestID] = ch
-	s.lastPendingID = requestID
+	s.pendingApprovals[id] = entry
+	s.pendingOrder = append(s.pendingOrder, id)
+	s.lastPendingID = id
+	queueLen := len(s.pendingOrder)
 	s.pendingMu.Unlock()
+	slog.Default().Info("codex: permission queued",
+		slog.String("request_id", key),
+		slog.Int("queue_len", queueLen),
+		slog.String("kind", kind))
 
 	s.deliver(agent.AgentEvent{
 		Kind: agent.EventAgentPermission,
@@ -212,12 +284,17 @@ func (s *session) spawnApproval(
 			Tool:       tool,
 			Action:     action,
 			Options:    options,
+			RequestID:  key,
 			ResponseCh: ch,
 		},
 	})
 
+	// The timeout is read here, not inside the goroutine: the var is
+	// swapped by the tests, and a goroutine that outlives the test
+	// would read it concurrently.
+	timeout := permissionTimeout
 	go func() {
-		timer := time.NewTimer(permissionTimeout)
+		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		var resp string
 		select {
@@ -228,18 +305,147 @@ func (s *session) spawnApproval(
 			resp = "decline"
 			slog.Default().Info("codex: approval timed out, defaulting to decline",
 				slog.String("tool", tool),
-				slog.String("request_id", requestID))
+				slog.String("request_id", key))
 		}
 
 		s.pendingMu.Lock()
-		delete(s.pendingApprovals, requestID)
-		if s.lastPendingID == requestID {
-			s.lastPendingID = ""
-		}
+		s.removePendingLocked(id)
 		s.pendingMu.Unlock()
 
-		reply(resp)
+		entry.replyOnce.Do(func() { entry.reply(resp) })
 	}()
+}
+
+// removePendingLocked unregisters one pending request and keeps
+// lastPendingID pointing at the newest request that is still
+// pending. Caller MUST hold s.pendingMu.
+func (s *session) removePendingLocked(id string) {
+	delete(s.pendingApprovals, id)
+	for i, e := range s.pendingOrder {
+		if e == id {
+			s.pendingOrder = append(s.pendingOrder[:i], s.pendingOrder[i+1:]...)
+			break
+		}
+	}
+	if s.lastPendingID != id {
+		return
+	}
+	s.lastPendingID = ""
+	if n := len(s.pendingOrder); n > 0 {
+		s.lastPendingID = s.pendingOrder[n-1]
+	}
+}
+
+// pendingByKey returns the pending request a card names.
+func (s *session) pendingByKey(requestID string) (string, *pendingApproval, bool) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	for _, id := range s.pendingOrder {
+		entry, ok := s.pendingApprovals[id]
+		if !ok {
+			continue
+		}
+		if entry.meta.ID == requestID {
+			return id, entry, true
+		}
+	}
+	return "", nil, false
+}
+
+// SendPermissionFor answers the one pending request the card was
+// raised for and leaves every other entry in place.
+func (s *session) SendPermissionFor(requestID, answer string) error {
+	if answer == "" {
+		answer = "decline"
+	}
+	id, entry, ok := s.pendingByKey(requestID)
+	if !ok {
+		s.pendingMu.Lock()
+		queueLen := len(s.pendingOrder)
+		s.pendingMu.Unlock()
+		slog.Default().Warn("codex: no pending request for id",
+			slog.String("request_id", requestID),
+			slog.Int("queue_len", queueLen))
+		return agent.ErrNoPendingRequest
+	}
+	s.pendingMu.Lock()
+	s.removePendingLocked(id)
+	queueLen := len(s.pendingOrder)
+	s.pendingMu.Unlock()
+	slog.Default().Info("codex: permission answered",
+		slog.String("request_id", requestID),
+		slog.Int("queue_len", queueLen),
+		slog.String("by", "id"))
+
+	select {
+	case entry.ch <- answer:
+	default:
+	}
+	return nil
+}
+
+// PendingRequests returns the unanswered requests, oldest first.
+func (s *session) PendingRequests() []agent.PendingRequest {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	out := make([]agent.PendingRequest, 0, len(s.pendingOrder))
+	for _, id := range s.pendingOrder {
+		if entry, ok := s.pendingApprovals[id]; ok {
+			out = append(out, entry.meta)
+		}
+	}
+	return out
+}
+
+// clearPending resolves every pending request and unregisters it.
+//
+// An approval is declined — the app-server needs a response on every
+// id it asked for. A question gets a JSON-RPC error instead: a
+// decline would answer it with the first option of every question,
+// which is the user's decision to make, not the bridge's.
+func (s *session) clearPending(reason string) {
+	s.pendingMu.Lock()
+	entries := make([]*pendingApproval, 0, len(s.pendingOrder))
+	keys := make([]string, 0, len(s.pendingOrder))
+	for _, id := range s.pendingOrder {
+		entry, ok := s.pendingApprovals[id]
+		if !ok {
+			continue
+		}
+		entries = append(entries, entry)
+		keys = append(keys, entry.meta.ID)
+	}
+	s.pendingApprovals = map[string]*pendingApproval{}
+	s.pendingOrder = nil
+	s.lastPendingID = ""
+	s.pendingMu.Unlock()
+
+	if len(entries) == 0 {
+		return
+	}
+	slog.Default().Warn("codex: dropped pending requests",
+		slog.String("reason", reason),
+		slog.Int("queue_len", len(entries)),
+		slog.Any("request_ids", keys))
+
+	for _, entry := range entries {
+		if entry.meta.Kind == agent.PermissionKindQuestion {
+			entry.replyOnce.Do(func() {
+				_ = s.rpc.respondErr(entry.rawID, codeInvalidRequest, "request cancelled")
+			})
+			// Wake the waiting goroutine: its reply is already
+			// spent, so it must not answer a second time.
+			select {
+			case entry.ch <- "decline":
+			default:
+			}
+			continue
+		}
+		select {
+		case entry.ch <- "decline":
+		default:
+		}
+	}
 }
 
 // ─── request_user_input helpers ───

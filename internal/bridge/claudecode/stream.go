@@ -619,13 +619,13 @@ func translate(ev streamEvent, state *streamState, events chan<- agent.AgentEven
 				// interactive card.
 				//
 				// armPendingAskFn arms pendingAsk with
-				// TextFallback=true so the eventual SendPermission
+				// TextFallback=true so the eventual SendPermissionFor
 				// reply is written as a user-role text message
 				// (claudecode.go::writeUserText) rather than a
 				// tool_result — there is no tool_use_id to bind to
 				// on this path.
 				if q := detectAskInText(block.Text); q != nil && armPendingAskFn != nil {
-					armedEvents, done := armPendingAskFn("", q.MultiSelect, true)
+					armedEvents, done := armPendingAskFn("", []Question{*q}, true)
 					emitAskFromText(*q, armedEvents, logger)
 					close(armedEvents)
 					<-done

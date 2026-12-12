@@ -172,7 +172,7 @@ func TestStageImage_RejectsMissingFile(t *testing.T) {
 func TestSendPermission_NoPending(t *testing.T) {
 	a := &driver{closed: make(chan struct{})}
 	s := &session{
-		pendingApprovals: make(map[string]chan string),
+		pendingApprovals: make(map[string]*pendingApproval),
 	}
 	a.session = s
 	if err := a.SendPermission("accept"); err == nil {
@@ -184,8 +184,10 @@ func TestSendPermission_EmptyDefaultsToDecline(t *testing.T) {
 	a := &driver{closed: make(chan struct{})}
 	ch := make(chan string, 1)
 	s := &session{
-		pendingApprovals: map[string]chan string{"req-x": ch},
-		lastPendingID:    "req-x",
+		pendingApprovals: map[string]*pendingApproval{
+			"req-x": {ch: ch, meta: agent.PendingRequest{ID: "codex:req-x"}},
+		},
+		lastPendingID: "req-x",
 	}
 	a.session = s
 

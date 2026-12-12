@@ -4,8 +4,8 @@
 //
 // Coverage:
 //
-//   - armPendingAsk: the response channel gets stored in pendingAsk
-//     AND the interceptor goroutine rewrites the emitted
+//   - armPendingAsk: the response channel gets stored in the pending
+//     request AND the interceptor goroutine rewrites the emitted
 //     EventAgentPermission's ResponseCh to point at our channel
 //     (so the channel layer writes to it).
 //
@@ -21,12 +21,12 @@
 //     regression so a future refactor can't accidentally route
 //     the tool_use path through writeUserText.
 //
-//   - SendPermission with nil pendingAsk → "no pending" error:
+//   - SendPermission with no pending request → "no pending" error:
 //     pre-fix behavior, still correct.
 //
 //   - pumpStream text-fallback end-to-end: a fixture whose
-//     assistant text contains the ask pattern → driver arms
-//     pendingAsk with TextFallback=true → EventAgentPermission
+//     assistant text contains the ask pattern → driver arms the
+//     request with TextFallback=true → EventAgentPermission
 //     is emitted with a real ResponseCh.
 
 package claudecode
@@ -61,7 +61,8 @@ func newStdinPipeDriver() (d *driver, w *os.File, r *os.File) {
 		panic(err)
 	}
 	d = &driver{
-		closed: make(chan struct{}),
+		closed:      make(chan struct{}),
+		pendingAsks: map[string]*pendingAsk{},
 	}
 	d.stdin = bufio.NewWriter(pw)
 	return d, pw, pr
@@ -104,6 +105,18 @@ func readStdinLine(t *testing.T, r io.Reader) string {
 
 // ─── armPendingAsk ───
 
+// askTestQuestion is the question the pending-request tests arm with.
+func askTestQuestion() Question {
+	return Question{
+		Question: "Which database?",
+		Header:   "DB",
+		Options: []Option{
+			{Label: "PostgreSQL"},
+			{Label: "SQLite"},
+		},
+	}
+}
+
 // TestArmPendingAsk_RewritesResponseCh verifies that the
 // interceptor goroutine launched by armPendingAsk swaps the
 // EventAgentPermission.Permission.ResponseCh of any event that
@@ -120,11 +133,12 @@ func readStdinLine(t *testing.T, r io.Reader) string {
 // not some third one).
 func TestArmPendingAsk_RewritesResponseCh(t *testing.T) {
 	d := &driver{
-		closed: make(chan struct{}),
-		events: make(chan agent.AgentEvent, 4),
+		closed:      make(chan struct{}),
+		events:      make(chan agent.AgentEvent, 4),
+		pendingAsks: map[string]*pendingAsk{},
 	}
 
-	armedEvents, done := d.armPendingAsk("toolu_test", false, false)
+	armedEvents, done := d.armPendingAsk("toolu_test", []Question{askTestQuestion()}, false)
 	if armedEvents == nil {
 		t.Fatal("armedEvents is nil")
 	}
@@ -132,13 +146,13 @@ func TestArmPendingAsk_RewritesResponseCh(t *testing.T) {
 		t.Fatal("done is nil")
 	}
 
-	// armPendingAsk stored its channel in pendingAsk; capture
-	// it for the post-rewrite assertion.
+	// armPendingAsk stored its channel in the pending request;
+	// capture it for the post-rewrite assertion.
 	d.pendingMu.Lock()
-	wantCh := d.pendingAsk.ResponseCh
+	wantCh := d.pendingAsks["cc:toolu_test"].ResponseCh
 	d.pendingMu.Unlock()
 	if wantCh == nil {
-		t.Fatal("pendingAsk.ResponseCh is nil — armPendingAsk didn't store it")
+		t.Fatal("the pending request has no ResponseCh — armPendingAsk didn't store it")
 	}
 
 	// Emit a fake EventAgentPermission whose ResponseCh is a
@@ -184,11 +198,12 @@ func TestArmPendingAsk_RewritesResponseCh(t *testing.T) {
 // relies on this for any non-permission events the emitter produces.
 func TestArmPendingAsk_PassesThroughNonPermissionEvents(t *testing.T) {
 	d := &driver{
-		closed: make(chan struct{}),
-		events: make(chan agent.AgentEvent, 4),
+		closed:      make(chan struct{}),
+		events:      make(chan agent.AgentEvent, 4),
+		pendingAsks: map[string]*pendingAsk{},
 	}
 
-	armedEvents, done := d.armPendingAsk("", false, true)
+	armedEvents, done := d.armPendingAsk("", []Question{askTestQuestion()}, true)
 
 	armedEvents <- agent.AgentEvent{
 		Kind: agent.EventAgentText,
@@ -225,15 +240,19 @@ func TestSendPermission_TextFallback_WritesUserText(t *testing.T) {
 	defer w.Close()
 	defer r.Close()
 
-	// Pre-arm pendingAsk with TextFallback=true (what the (b)
-	// text-fallback path does via pumpStream's armPendingAskFn).
+	// Pre-arm the pending request with TextFallback=true (what the
+	// (b) text-fallback path does via pumpStream's armPendingAskFn).
 	d.pendingMu.Lock()
-	d.pendingAsk = &pendingAsk{
-		ToolUseID:    "",
-		Multi:        false,
-		ResponseCh:   make(chan string, 1),
-		TextFallback: true,
+	d.pendingAsks = map[string]*pendingAsk{
+		"cc:text:1": {
+			key:          "cc:text:1",
+			ResponseCh:   make(chan string, 1),
+			TextFallback: true,
+			cards:        []askCard{{question: askTestQuestion(), key: "cc:text:1"}},
+			answers:      map[int]string{},
+		},
 	}
+	d.pendingOrder = []string{"cc:text:1"}
 	d.pendingMu.Unlock()
 
 	if err := d.SendPermission("完全同步对齐 (git reset --hard origin/main)"); err != nil {
@@ -290,12 +309,16 @@ func TestSendPermission_ToolUse_WritesToolResult(t *testing.T) {
 	defer r.Close()
 
 	d.pendingMu.Lock()
-	d.pendingAsk = &pendingAsk{
-		ToolUseID:    "toolu_001",
-		Multi:        false,
-		ResponseCh:   make(chan string, 1),
-		TextFallback: false,
+	d.pendingAsks = map[string]*pendingAsk{
+		"cc:toolu_001": {
+			key:        "cc:toolu_001",
+			ToolUseID:  "toolu_001",
+			ResponseCh: make(chan string, 1),
+			cards:      []askCard{{question: askTestQuestion(), key: "cc:toolu_001"}},
+			answers:    map[int]string{},
+		},
 	}
+	d.pendingOrder = []string{"cc:toolu_001"}
 	d.pendingMu.Unlock()
 
 	if err := d.SendPermission("PostgreSQL"); err != nil {
@@ -336,13 +359,13 @@ func TestSendPermission_ToolUse_WritesToolResult(t *testing.T) {
 	}
 }
 
-// ─── SendPermission: nil pendingAsk ───
+// ─── SendPermission: no pending request ───
 
 func TestSendPermission_NoPending_ReturnsError(t *testing.T) {
-	d := &driver{closed: make(chan struct{})}
+	d := &driver{closed: make(chan struct{}), pendingAsks: map[string]*pendingAsk{}}
 	err := d.SendPermission("anything")
 	if err == nil {
-		t.Fatal("expected error when pendingAsk is nil, got nil")
+		t.Fatal("expected error when no question is pending, got nil")
 	}
 	if !strings.Contains(err.Error(), "no pending AskUserQuestion") {
 		t.Errorf("err = %q, want one containing 'no pending AskUserQuestion'", err)
@@ -370,8 +393,9 @@ func TestPumpStream_TextFallback_DetectsAndArms(t *testing.T) {
 	// with the SAME channel in production, so we mirror that here.
 	events := make(chan agent.AgentEvent, 4)
 	d := &driver{
-		closed: make(chan struct{}),
-		events: events,
+		closed:      make(chan struct{}),
+		events:      events,
+		pendingAsks: map[string]*pendingAsk{},
 	}
 
 	var armFn armPendingAskFn = d.armPendingAsk
@@ -411,19 +435,23 @@ func TestPumpStream_TextFallback_DetectsAndArms(t *testing.T) {
 		t.Fatal("ResponseCh is nil — interceptor didn't swap it (orphan!)")
 	}
 
-	// The driver.pendingAsk should be populated with
+	// The driver should hold the pending request with
 	// TextFallback=true.
 	d.pendingMu.Lock()
-	ask := d.pendingAsk
+	var ask *pendingAsk
+	for _, entry := range d.pendingAsks {
+		ask = entry
+		break
+	}
 	d.pendingMu.Unlock()
 	if ask == nil {
-		t.Fatal("pendingAsk is nil — armPendingAsk didn't store it")
+		t.Fatal("no pending request — armPendingAsk didn't store it")
 	}
 	if !ask.TextFallback {
-		t.Errorf("pendingAsk.TextFallback = false, want true (text-fallback path)")
+		t.Errorf("TextFallback = false, want true (text-fallback path)")
 	}
 	if ask.ToolUseID != "" {
-		t.Errorf("pendingAsk.ToolUseID = %q, want empty (no tool_use_id on text-fallback path)", ask.ToolUseID)
+		t.Errorf("ToolUseID = %q, want empty (no tool_use_id on text-fallback path)", ask.ToolUseID)
 	}
 
 	// SendPermission must now write a user-role text message

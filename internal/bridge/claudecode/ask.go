@@ -37,7 +37,7 @@ type askHandlerFunc func(block contentBlock, events chan<- agent.AgentEvent, log
 //
 // (A bare method value would infer a func type and not satisfy the
 // named alias.)
-type armPendingAskFn func(blockID string, multi bool, textFallback bool) (armedEvents chan<- agent.AgentEvent, done <-chan struct{})
+type armPendingAskFn func(blockID string, questions []Question, textFallback bool) (armedEvents chan<- agent.AgentEvent, done <-chan struct{})
 
 // Question is the structured AskUserQuestion payload. We model only
 // the fields nightme needs to render a Feishu card and reconstruct
@@ -61,43 +61,42 @@ type Option struct {
 	Description string `json:"description"`
 }
 
-// defaultAskHandler emits an EventAgentPermission with Options built from
-// the question's option labels. The channel renders them as buttons
-// (or a select widget for multiSelect). The user's choice is fed
-// back via Session.SendPermission.
+// askQuestions parses an AskUserQuestion tool_use input into the
+// questions that get a card.
 //
-// We always include a synthetic "Other" option so the user can type
-// a custom answer; Claude Code does this automatically in the CLI but
-// the stream-json wire format doesn't expose it (cc-connect's parse
-// confirms: see session.go).
-func defaultAskHandler(block contentBlock, events chan<- agent.AgentEvent, logger *slog.Logger) {
+// A question with no text or fewer than two options is skipped: per
+// Claude Code guidance (system-reminder-askuserquestion-minimum-
+// options-validation.md) those are rejected, and rendering them would
+// produce a broken prompt.
+//
+// The list is what the bridge counts on: a request is answered once
+// every question that got a card has an answer, so a skipped
+// question must not hold the request open.
+func askQuestions(raw json.RawMessage, logger *slog.Logger) []Question {
 	var input struct {
 		Questions []Question `json:"questions"`
 	}
-	if err := json.Unmarshal(block.Input, &input); err != nil {
+	if err := json.Unmarshal(raw, &input); err != nil {
 		if logger != nil {
 			logger.Warn("claudecode: AskUserQuestion input parse failed",
 				"err", err,
-				"raw", string(block.Input))
+				"raw", string(raw))
 		}
-		return
+		return nil
 	}
 	if len(input.Questions) == 0 {
 		if logger != nil {
 			logger.Warn("claudecode: AskUserQuestion has empty questions")
 		}
-		return
+		return nil
 	}
 
+	out := make([]Question, 0, len(input.Questions))
 	for _, q := range input.Questions {
 		if q.Question == "" {
 			continue
 		}
 		if len(q.Options) < 2 {
-			// Per Claude Code guidance (system-reminder-askuserquestion-
-			// minimum-options-validation.md), questions with fewer than
-			// 2 options are rejected. We log and skip rather than
-			// render a broken prompt.
 			if logger != nil {
 				logger.Warn("claudecode: AskUserQuestion with <2 options, skipped",
 					"question", q.Question,
@@ -105,29 +104,46 @@ func defaultAskHandler(block contentBlock, events chan<- agent.AgentEvent, logge
 			}
 			continue
 		}
+		out = append(out, q)
+	}
+	return out
+}
 
-		opts := make([]string, 0, len(q.Options)+1)
-		for _, o := range q.Options {
-			// Strip any "(Recommended)" suffix from the label; the
-			// channel renders the first option as the recommended
-			// one via UI convention rather than textual marker.
-			label := strings.TrimSuffix(o.Label, " (Recommended)")
-			label = strings.TrimSuffix(label, "(Recommended)")
-			opts = append(opts, label)
-		}
-		// Always append "Other" — Claude Code's CLI surfaces a free-
-		// text input alongside the options; we mirror that.
-		opts = append(opts, "Other")
+// askOptions are the button labels of one question. We always
+// include a synthetic "Other" option so the user can type a custom
+// answer; Claude Code does this automatically in the CLI but the
+// stream-json wire format doesn't expose it (cc-connect's parse
+// confirms: see session.go).
+func askOptions(q Question) []string {
+	opts := make([]string, 0, len(q.Options)+1)
+	for _, o := range q.Options {
+		// Strip any "(Recommended)" suffix from the label; the
+		// channel renders the first option as the recommended
+		// one via UI convention rather than textual marker.
+		label := strings.TrimSuffix(o.Label, " (Recommended)")
+		label = strings.TrimSuffix(label, "(Recommended)")
+		opts = append(opts, label)
+	}
+	// Always append "Other" — Claude Code's CLI surfaces a free-
+	// text input alongside the options; we mirror that.
+	return append(opts, "Other")
+}
 
+// emitAskCards emits one EventAgentPermission per question.
+//
+// The user's choice is fed back via driver.SendPermissionFor, which
+// answers the card by the key the bridge stamped on it.
+func emitAskCards(questions []Question, events chan<- agent.AgentEvent) {
+	for _, q := range questions {
 		events <- agent.AgentEvent{
 			Kind: agent.EventAgentPermission,
 			Permission: &agent.AgentPermissionRequest{
 				Tool:    "AskUserQuestion",
 				Action:  formatQuestionAction(q),
-				Options: opts,
+				Options: askOptions(q),
 				// ResponseCh is buffered(1) — the bridge reads exactly
 				// one response and proceeds. The session provides the
-				// actual channel (set by Session.SendPermission).
+				// actual channel (set by the armPendingAsk interceptor).
 				ResponseCh: make(chan string, 1),
 			},
 		}
@@ -224,6 +240,38 @@ func encodeUserAnswer(toolUseID string, selected []string, multi bool) ([]byte, 
 					"type":        "tool_result",
 					"tool_use_id": toolUseID,
 					"content":     content,
+				},
+			},
+		},
+	}
+	return json.Marshal(payload)
+}
+
+// encodeQuestionBatch constructs the JSON payload for a
+// multi-question AskUserQuestion: one tool_result content block for
+// the tool_use, carrying one entry per question in question order.
+//
+// A single-question request keeps the shape encodeUserAnswer
+// produces. A multi-question request has no established shape —
+// Anthropic's AskUserQuestion answers one question per tool_result
+// and a tool_use can only be answered once — so the answers are
+// collected into one array, one element per question.
+//
+// If answers is empty, returns an empty payload (no answers to send).
+func encodeQuestionBatch(toolUseID string, answers []string) ([]byte, error) {
+	if len(answers) == 0 {
+		return []byte{}, nil
+	}
+
+	payload := map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{
+					"type":        "tool_result",
+					"tool_use_id": toolUseID,
+					"content":     answers,
 				},
 			},
 		},

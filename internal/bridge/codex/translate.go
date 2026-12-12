@@ -104,10 +104,14 @@ func (t *turnState) reset() {
 // flag the instant turn/start returns (before codex actually
 // processes the turn).
 type translator struct {
-	mu                           sync.Mutex
-	turn                         *turnState
-	deliver                      func(agent.AgentEvent) agent.AgentEvent
-	onTurnEnd                    func()
+	mu        sync.Mutex
+	turn      *turnState
+	deliver   func(agent.AgentEvent) agent.AgentEvent
+	onTurnEnd func()
+	// onTurnInterrupted fires when a turn ends because it was
+	// cancelled. The requests that turn raised will never be
+	// answered.
+	onTurnInterrupted            func()
 	agentName, workspace, branch string
 	stderrTail                   *agent.StderrRingBuffer
 }
@@ -455,7 +459,18 @@ func (t *translator) handleItemCompleted(params json.RawMessage) {
 // doneEmitted guarding against double emission on the latter).
 func (t *translator) completeTurn(params json.RawMessage, status string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	// The unlock and the interrupt hook are one defer, so the hook
+	// runs after the lock is released: it writes to the child, and a
+	// child that stopped reading stdin must not stall every later
+	// notification behind the translator's lock.
+	defer func() {
+		t.mu.Unlock()
+		if status == "interrupted" && t.onTurnInterrupted != nil {
+			// The turn was cancelled: the requests it raised will
+			// never be answered.
+			t.onTurnInterrupted()
+		}
+	}()
 	if t.turn.doneEmitted {
 		cLog("completeTurn (already emitted, skipped)", "status", status)
 		return

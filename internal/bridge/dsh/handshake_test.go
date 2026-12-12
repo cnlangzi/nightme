@@ -400,7 +400,7 @@ func newTestDriver(cli *host.Client, workspace string) *driver {
 		cli:              cli,
 		workspace:        workspace,
 		agentName:        "dsh",
-		pendingApprovals: map[string]chan string{},
+		pendingApprovals: map[string]*pendingApproval{},
 		pendingQuestions: map[string][]questionPayload{},
 		events:           make(chan agent.AgentEvent, 64),
 		translate:        newTranslator("dsh", workspace),

@@ -98,34 +98,108 @@ const eventsBufferSize = 40960
 // wedges the CLI on a full stderr pipe.
 const maxStderrLineBytes = 1 * 1024 * 1024
 
-// pendingAsk is the in-flight AskUserQuestion state. We keep it here
-// (rather than only on the EventAgentPermission) so Session.SendPermission
-// can serialize the user's answer back to stdin even if the channel
-// dropped its copy of the response channel.
+// pendingAsk is one in-flight AskUserQuestion request. We keep it
+// here (rather than only on the EventAgentPermission) so
+// SendPermissionFor can serialize the user's answer back to stdin
+// even if the channel dropped its copy of the response channel.
 //
 // TextFallback distinguishes the two interception paths:
 //
 //   - false: (a) tool_use path. ToolUseID carries the cc-assigned
-//     tool_use_id; SendPermission writes a `tool_result` content block
-//     referencing it. cc closes the tool_use and the model resumes.
+//     tool_use_id; SendPermissionFor writes a `tool_result` content
+//     block referencing it. cc closes the tool_use and the model
+//     resumes.
 //
 //   - true: (b) text-fallback path. cc itself emits a markdown table
 //     fallback ("AskUserQuestion 不可用...") because the AskUserQuestion
 //     tool isn't available in its environment; there is no tool_use_id.
-//     SendPermission writes a plain user-role text message — equivalent
-//     to the user typing the answer in the cli prompt, which is what
-//     cc's text-fallback was designed to consume. Model treats it as
-//     the next user turn.
+//     SendPermissionFor writes a plain user-role text message —
+//     equivalent to the user typing the answer in the cli prompt,
+//     which is what cc's text-fallback was designed to consume. Model
+//     treats it as the next user turn.
+//
+// A request with several questions fans out into one card per
+// question. The answers are collected here and written back once, in
+// one tool_result, when every question has an answer.
 //
 // See docs/bridge/claude.md §5.5 for the full design rationale.
 type pendingAsk struct {
-	ToolUseID  string
-	Multi      bool
-	ResponseCh chan string
-
+	// key is the key the request is answered by. It is also the
+	// key of its single card.
+	key string
+	// ToolUseID is the cc-assigned tool_use_id; empty on the
+	// text-fallback path.
+	ToolUseID string
 	// TextFallback=true → writeUserText (user-role text message);
 	// TextFallback=false → encodeUserAnswer (tool_result).
 	TextFallback bool
+	// cards are the questions that got a card, in order.
+	cards []askCard
+	// answers records the answer per card index. A card with no
+	// entry is unanswered.
+	answers map[int]string
+	// since is when the request was armed.
+	since time.Time
+	// ResponseCh is the channel handed to the permission events.
+	ResponseCh chan string
+}
+
+// askCard is one question of an AskUserQuestion request: the card the
+// channel renders and the key its answer comes back on.
+type askCard struct {
+	question Question
+	key      string
+}
+
+// cardIndex is the index of the card a key names: a card key names
+// its own question, the request key names the first question that has
+// no answer yet.
+func (a *pendingAsk) cardIndex(requestID string) (int, bool) {
+	for i, card := range a.cards {
+		if card.key == requestID {
+			return i, true
+		}
+	}
+	if requestID != a.key {
+		return 0, false
+	}
+	for i := range a.cards {
+		if _, done := a.answers[i]; !done {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// recordAnswer records the answer of one card and reports whether
+// every card of the request has an answer now.
+func (a *pendingAsk) recordAnswer(idx int, answer string) bool {
+	a.answers[idx] = answer
+	return len(a.answers) >= len(a.cards)
+}
+
+// pendingAskKeyPrefix namespaces the key this bridge answers one
+// inbound request by.
+const pendingAskKeyPrefix = "cc:"
+
+// pendingAskKey is the key one AskUserQuestion request is answered
+// by. The tool_use path keys on the cc-assigned tool_use_id; the
+// text-fallback path has no tool_use_id, so it gets a synthetic key.
+func pendingAskKey(toolUseID string, textFallback bool) string {
+	if textFallback || toolUseID == "" {
+		return fmt.Sprintf("%stext:%d", pendingAskKeyPrefix, time.Now().UnixNano())
+	}
+	return pendingAskKeyPrefix + toolUseID
+}
+
+// askCardKey is the key one card is answered by. A request with a
+// single question is answered by the request key; a request with
+// several questions gets one key per question.
+func askCardKey(requestKey string, idx, total int) string {
+	if total <= 1 {
+		return requestKey
+	}
+	return fmt.Sprintf("%s#%d", requestKey, idx)
 }
 
 // ─── driver struct (runtime + protocol) ───
@@ -218,11 +292,13 @@ type driver struct {
 	workspace string
 	branch    string
 
-	// pendingAsk is set when an AskUserQuestion EventAgentPermission
-	// is emitted; SendPermission reads from it. nil means "no
-	// pending question".
-	pendingMu  sync.Mutex
-	pendingAsk *pendingAsk
+	// pendingAsks holds the AskUserQuestion requests that are still
+	// waiting for an answer, keyed by the key their card carries.
+	// pendingOrder keeps the arm order so the oldest request can be
+	// picked when a card carries no key.
+	pendingMu    sync.Mutex
+	pendingAsks  map[string]*pendingAsk
+	pendingOrder []string
 
 	// probeMu guards pendingProbes.
 	probeMu sync.Mutex
@@ -322,33 +398,25 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		branch:      branch,
 		closed:      make(chan struct{}),
 		exitDone:    make(chan struct{}),
+		pendingAsks: map[string]*pendingAsk{},
 	}
 
-	// Register pendingAsk bridge for AskUserQuestion: the default
-	// handler emits EventAgentPermission with our own ResponseCh so
-	// SendPermission routes the user's answer back through the
-	// same channel the bridge consumed from.
+	// Register the pending-ask bridge for AskUserQuestion: the
+	// handler emits EventAgentPermission with our own ResponseCh and
+	// the key of the card it belongs to, so SendPermissionFor routes
+	// the user's answer back to the question it was raised for.
 	//
-	// The (a) tool_use path uses armPendingAsk(block.ID, multi, false).
-	// The (b) text-fallback path lives in pumpStream (stream.go)
-	// and uses armPendingAsk("", q.MultiSelect, true); same helper,
-	// different origin flag. See docs/bridge/claude.md §5.5.
+	// The (a) tool_use path uses armPendingAsk(block.ID, questions,
+	// false). The (b) text-fallback path lives in pumpStream
+	// (stream.go) and uses armPendingAsk("", questions, true); same
+	// helper, different origin flag. See docs/bridge/claude.md §5.5.
 	handler := func(block contentBlock, events chan<- agent.AgentEvent, logger *slog.Logger) {
-		var probe struct {
-			Questions []struct {
-				Header      string `json:"header"`
-				MultiSelect bool   `json:"multiSelect"`
-			} `json:"questions"`
+		questions := askQuestions(block.Input, logger)
+		if len(questions) == 0 {
+			return
 		}
-		_ = json.Unmarshal(block.Input, &probe)
-
-		var multi bool
-		if len(probe.Questions) > 0 {
-			multi = probe.Questions[0].MultiSelect
-		}
-
-		armedEvents, done := live.armPendingAsk(block.ID, multi, false)
-		defaultAskHandler(block, armedEvents, logger)
+		armedEvents, done := live.armPendingAsk(block.ID, questions, false)
+		emitAskCards(questions, armedEvents)
 		close(armedEvents)
 		<-done
 	}
@@ -748,31 +816,154 @@ func readFileAsBase64(path string) (string, error) {
 //
 // Blocks until the pending question is resolved.
 func (d *driver) SendPermission(resp string) error {
+	// It is the fallback for cards that carry no request key. A card
+	// raised for one specific question answers it through
+	// SendPermissionFor, which leaves the other requests in place.
 	d.pendingMu.Lock()
-	ask := d.pendingAsk
-	d.pendingAsk = nil
-	d.pendingMu.Unlock()
-
+	var ask *pendingAsk
+	idx := 0
+	for _, key := range d.pendingOrder {
+		entry, ok := d.pendingAsks[key]
+		if !ok {
+			continue
+		}
+		// The answer belongs to the first question that has none.
+		i, ok := entry.cardIndex(entry.key)
+		if !ok {
+			continue
+		}
+		ask, idx = entry, i
+		break
+	}
 	if ask == nil {
+		d.pendingMu.Unlock()
 		return fmt.Errorf("claudecode: no pending AskUserQuestion")
 	}
-
-	if ask.TextFallback {
-		return d.writeUserText(resp)
+	// The answer is recorded under the lock that chose the request,
+	// so a concurrent answer cannot turn a valid click into a miss.
+	if !ask.recordAnswer(idx, resp) {
+		d.pendingMu.Unlock()
+		return nil
 	}
+	d.removePendingAskLocked(ask)
+	d.pendingMu.Unlock()
+	return d.writePendingAsk(ask, ask.answers)
+}
 
-	var selected []string
-	if ask.Multi {
-		for _, part := range splitAndTrim(resp, ",") {
-			if part != "" {
-				selected = append(selected, part)
-			}
+// SendPermissionFor answers the one card the click was raised for.
+//
+// A request with several questions collects its answers and is
+// written back once every question has one; a request with a single
+// question is written back right away.
+func (d *driver) SendPermissionFor(requestID, answer string) error {
+	d.pendingMu.Lock()
+	var ask *pendingAsk
+	idx := -1
+	for _, key := range d.pendingOrder {
+		entry, ok := d.pendingAsks[key]
+		if !ok {
+			continue
 		}
-	} else {
-		selected = []string{resp}
+		if i, ok := entry.cardIndex(requestID); ok {
+			ask = entry
+			idx = i
+			break
+		}
+	}
+	if ask == nil {
+		queueLen := len(d.pendingOrder)
+		d.pendingMu.Unlock()
+		slog.Default().Warn("claudecode: no pending question for id",
+			"request_id", requestID, "queue_len", queueLen)
+		return agent.ErrNoPendingRequest
+	}
+	complete := ask.recordAnswer(idx, answer)
+	answered := len(ask.answers)
+	total := len(ask.cards)
+	if !complete {
+		d.pendingMu.Unlock()
+		slog.Default().Info("claudecode: question answered",
+			"request_id", requestID, "answered", answered, "total", total)
+		// The request still has an open question: nothing goes back
+		// to cc until every question is answered.
+		return nil
+	}
+	// The request leaves the queue under the lock, so a second click
+	// cannot write it back twice.
+	d.removePendingAskLocked(ask)
+	d.pendingMu.Unlock()
+
+	slog.Default().Info("claudecode: question answered",
+		"request_id", requestID, "answered", answered, "total", total)
+	return d.writePendingAsk(ask, ask.answers)
+}
+
+// PendingRequests returns the requests the bridge still owes cc,
+// oldest first.
+func (d *driver) PendingRequests() []agent.PendingRequest {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	out := make([]agent.PendingRequest, 0, len(d.pendingOrder))
+	for _, key := range d.pendingOrder {
+		entry, ok := d.pendingAsks[key]
+		if !ok {
+			continue
+		}
+		action := ""
+		if len(entry.cards) > 0 {
+			action = entry.cards[0].question.Question
+		}
+		out = append(out, agent.PendingRequest{
+			ID:     entry.key,
+			Kind:   agent.PermissionKindQuestion,
+			Tool:   "AskUserQuestion",
+			Action: action,
+			Since:  entry.since,
+		})
+	}
+	return out
+}
+
+// removePendingAskLocked takes a request out of the queue. Caller
+// MUST hold d.pendingMu.
+func (d *driver) removePendingAskLocked(ask *pendingAsk) {
+	delete(d.pendingAsks, ask.key)
+	for i, key := range d.pendingOrder {
+		if key == ask.key {
+			d.pendingOrder = append(d.pendingOrder[:i], d.pendingOrder[i+1:]...)
+			break
+		}
+	}
+}
+
+// writePendingAsk writes the answers of one request back to cc.
+//
+// The answers are the ones collected for the request: a single
+// question keeps the shape encodeUserAnswer produces, several
+// questions are written as one batch.
+func (d *driver) writePendingAsk(ask *pendingAsk, answers map[int]string) error {
+	if ask.TextFallback {
+		return d.writeUserText(answers[0])
 	}
 
-	data, err := encodeUserAnswer(ask.ToolUseID, selected, ask.Multi)
+	if len(ask.cards) == 1 {
+		card := ask.cards[0]
+		data, err := encodeUserAnswer(ask.ToolUseID,
+			askLabels(card.question, answers[0]), card.question.MultiSelect)
+		if err != nil {
+			return err
+		}
+		if len(data) == 0 {
+			return nil
+		}
+		return d.writeLine(data)
+	}
+
+	batch := make([]string, 0, len(ask.cards))
+	for i, card := range ask.cards {
+		batch = append(batch, strings.Join(askLabels(card.question, answers[i]), ","))
+	}
+	data, err := encodeQuestionBatch(ask.ToolUseID, batch)
 	if err != nil {
 		return err
 	}
@@ -780,6 +971,41 @@ func (d *driver) SendPermission(resp string) error {
 		return nil
 	}
 	return d.writeLine(data)
+}
+
+// askLabels are the labels one answer selects. A multi-select
+// question takes every label of its comma-separated answer.
+func askLabels(q Question, resp string) []string {
+	if !q.MultiSelect {
+		return []string{resp}
+	}
+	var out []string
+	for _, part := range splitAndTrim(resp, ",") {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// clearPending drops every unanswered request without writing
+// anything back: a tool_use that was interrupted or cleared has no
+// tool_result to receive.
+func (d *driver) clearPending(reason string) {
+	d.pendingMu.Lock()
+	n := len(d.pendingOrder)
+	keys := make([]string, 0, n)
+	for _, key := range d.pendingOrder {
+		keys = append(keys, key)
+	}
+	d.pendingAsks = map[string]*pendingAsk{}
+	d.pendingOrder = nil
+	d.pendingMu.Unlock()
+	if n == 0 {
+		return
+	}
+	slog.Default().Warn("claudecode: dropped pending questions",
+		"reason", reason, "queue_len", n, "request_ids", keys)
 }
 
 // New resets the conversation context on the running session without
@@ -820,6 +1046,11 @@ func (d *driver) New(ctx context.Context) error {
 		d.turnActive.Store(false)
 		return err
 	}
+	// The old conversation is gone; the questions it raised died with
+	// it. The clear happens after the write, so a failed reset leaves
+	// the conversation — and the questions it is still waiting on —
+	// alone.
+	d.clearPending("new")
 	return nil
 }
 
@@ -925,6 +1156,10 @@ func (d *driver) Stop(ctx context.Context) error {
 		RequestID: fmt.Sprintf("nightme-interrupt-%d", d.nextControlID.Add(1)),
 	})
 	if err == nil && d.writeLine(payload) == nil {
+		// The turn is over: the questions it raised will never be
+		// answered, and a tool_result for an interrupted tool_use is
+		// wrong.
+		d.clearPending("stop")
 		// translator will release IsReady when
 		// result{error_during_execution} lands; chat
 		// layer's TryFlush picks up the next queued
@@ -936,6 +1171,7 @@ func (d *driver) Stop(ctx context.Context) error {
 	// See the function-level comment for the full set of
 	// cases this covers and the ones it deliberately
 	// doesn't.
+	d.clearPending("stop")
 	return agent.SignalProcessGroup(d.cmd.Process, os.Interrupt)
 }
 
@@ -1089,6 +1325,9 @@ func (d *driver) resolveControlResponse(ev streamEvent) {
 func (d *driver) Close() error {
 	d.signalClose()
 	d.closeOnce.Do(func() {
+		// The bridge is going away: the questions it still holds
+		// will never be answered.
+		d.clearPending("close")
 		// Wait up to 2s for graceful exit; SIGKILL after. We wait
 		// on d.exitDone (closed by lifecycle after cmd.Wait returns)
 		// rather than calling cmd.Wait() here — cmd.Wait is owned
@@ -1176,19 +1415,23 @@ func (d *driver) writeLine(data []byte) error {
 }
 
 // armPendingAsk allocates the response channel for an upcoming
-// AskUserQuestion card, records the in-flight state in pendingAsk,
+// AskUserQuestion card, records the in-flight state in pendingAsks,
 // and starts an interceptor goroutine that rewrites every
 // EventAgentPermission emitted through `armedEvents` so its
-// Permission.ResponseCh points at the channel we just stored.
+// Permission.ResponseCh points at the channel we just stored and its
+// Permission.RequestID names the card the answer belongs to.
 //
 // Caller pattern (both (a) tool_use and (b) text-fallback paths):
 //
-//	armedEvents, done := d.armPendingAsk(blockID, multi, textFallback)
+//	armedEvents, done := d.armPendingAsk(blockID, questions, textFallback)
 //	defer func() {
 //	    close(armedEvents)
 //	    <-done
 //	}()
-//	// emit one or more EventAgentPermissions into armedEvents.
+//	// emit one EventAgentPermission per question into armedEvents.
+//
+// The questions are the ones that get a card: a question the emitter
+// skips must not hold the request open.
 //
 // The done channel signals when the interceptor goroutine has drained
 // and exited — callers MUST wait on it before returning so no event
@@ -1202,29 +1445,60 @@ func (d *driver) writeLine(data []byte) error {
 //
 // textFallback distinguishes the two interception paths (see
 // pendingAsk doc). The wire shape of the eventual reply is decided
-// in SendPermission based on this flag — this helper only deals with
+// in SendPermissionFor based on this flag — this helper only deals with
 // the channel wiring, which is identical for both paths.
-func (d *driver) armPendingAsk(blockID string, multi bool, textFallback bool) (
+func (d *driver) armPendingAsk(blockID string, questions []Question, textFallback bool) (
 	armedEvents chan<- agent.AgentEvent, done <-chan struct{},
 ) {
 	respCh := make(chan string, 1)
 	intercept := make(chan agent.AgentEvent, 4)
 	doneCh := make(chan struct{})
 
-	d.pendingMu.Lock()
-	d.pendingAsk = &pendingAsk{
-		ToolUseID:    blockID,
-		Multi:        multi,
-		ResponseCh:   respCh,
-		TextFallback: textFallback,
+	key := pendingAskKey(blockID, textFallback)
+	cards := make([]askCard, 0, len(questions))
+	for i, q := range questions {
+		cards = append(cards, askCard{
+			question: q,
+			key:      askCardKey(key, i, len(questions)),
+		})
 	}
+	ask := &pendingAsk{
+		key:          key,
+		ToolUseID:    blockID,
+		TextFallback: textFallback,
+		cards:        cards,
+		answers:      map[int]string{},
+		since:        time.Now(),
+		ResponseCh:   respCh,
+	}
+
+	d.pendingMu.Lock()
+	if existing, ok := d.pendingAsks[key]; ok {
+		// The same tool_use came back: it is the same request, so
+		// the answers it collected stay and its age does not restart.
+		ask.since = existing.since
+		for i, answer := range existing.answers {
+			ask.answers[i] = answer
+		}
+	} else {
+		d.pendingOrder = append(d.pendingOrder, key)
+	}
+	d.pendingAsks[key] = ask
+	queueLen := len(d.pendingOrder)
 	d.pendingMu.Unlock()
+	slog.Default().Info("claudecode: question queued",
+		"request_id", key, "queue_len", queueLen, "cards", len(cards))
 
 	go func() {
 		defer close(doneCh)
+		idx := 0
 		for ev := range intercept {
 			if ev.Kind == agent.EventAgentPermission && ev.Permission != nil {
 				ev.Permission.ResponseCh = respCh
+				if idx < len(cards) {
+					ev.Permission.RequestID = cards[idx].key
+					idx++
+				}
 			}
 			// Drop-on-closed, drop-on-full — matches
 			// panicDeliver's non-blocking contract. The

@@ -94,7 +94,7 @@ func newPermTestRig(t *testing.T) *permTestRig {
 
 	s := &session{
 		rpc:              newRPCClient(rpc, nil, nil),
-		pendingApprovals: make(map[string]chan string),
+		pendingApprovals: make(map[string]*pendingApproval),
 		ctx:              ctx,
 		cancel:           cancel,
 		events:           make(chan agent.AgentEvent, 8),
@@ -118,12 +118,12 @@ func newPermTestRig(t *testing.T) *permTestRig {
 func (r *permTestRig) respond(t *testing.T, requestID, resp string) {
 	t.Helper()
 	r.session.pendingMu.Lock()
-	ch, ok := r.session.pendingApprovals[requestID]
+	entry, ok := r.session.pendingApprovals[requestID]
 	r.session.pendingMu.Unlock()
 	if !ok {
 		t.Fatalf("no pending approval for %q", requestID)
 	}
-	ch <- resp
+	entry.ch <- resp
 }
 
 // waitForFrame polls the captured writes for a frame containing

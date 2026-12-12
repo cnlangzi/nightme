@@ -725,7 +725,7 @@ func TestDispatcher_ApprovalAsked_DoesNotDeliverUnderLock(t *testing.T) {
 	tr := newTranslator("dsh", "/tmp")
 	st := newWireState()
 	drv := &driver{
-		pendingApprovals: map[string]chan string{},
+		pendingApprovals: map[string]*pendingApproval{},
 		closed:           make(chan struct{}),
 	}
 	defer close(drv.closed)

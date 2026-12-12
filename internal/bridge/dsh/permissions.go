@@ -7,9 +7,10 @@
 //
 // SendPermission pops pendingOrder[0] and POSTs
 // /api/$events/result with the typed outcome envelope.
-// Single approval in flight keeps semantics unchanged; concurrent
-// approvals stay unambiguous because each carries a distinct
-// eventId.
+// SendPermissionFor answers the one request a card names, so a
+// click reaches the request it was raised for even when another
+// request sits in front of it. Both build the envelope from the
+// entry's own question batch.
 //
 // Question requests reuse the same plumbing. The runtime sees them
 // as EventAgentPermission with Questions populated; Feishu renders
@@ -38,6 +39,26 @@ import (
 // runtime isn't stuck. 5 minutes matches codex / pi / claudecode.
 const permissionTimeout = 5 * time.Minute
 
+// pendingKeyPrefix namespaces the key this bridge answers one
+// inbound request by.
+const pendingKeyPrefix = "dsh:"
+
+// pendingRequestKey is the key for one host waterfall frame: the
+// frame's eventId, which is what /api/$events/result is keyed on.
+func pendingRequestKey(frameRpcID string) string {
+	if frameRpcID == "" {
+		return ""
+	}
+	return pendingKeyPrefix + frameRpcID
+}
+
+// pendingApproval is one unanswered host waterfall request: the
+// response channel plus the metadata the card carries.
+type pendingApproval struct {
+	ch   chan string
+	meta agent.PendingRequest
+}
+
 // registerApproval mints a respCh, registers it under id (with
 // insertion order tracked in pendingOrder for stable SendPermission
 // routing — Go map iteration is randomized), spawns the timeout
@@ -49,12 +70,19 @@ const permissionTimeout = 5 * time.Minute
 // SendPermission nor the bridge-shutdown path consumes the channel
 // within permissionTimeout, we silently write "declined" so the
 // model doesn't hang waiting for a user who never replies.
-func (d *driver) registerApproval(id string) chan string {
+//
+// meta carries the card metadata; the caller fills it in because the
+// kind and the question batch are known at the call site.
+func (d *driver) registerApproval(id string, meta agent.PendingRequest) chan string {
 	respCh := make(chan string, 1)
 	d.pendingMu.Lock()
-	d.pendingApprovals[id] = respCh
+	d.pendingApprovals[id] = &pendingApproval{ch: respCh, meta: meta}
 	d.pendingOrder = append(d.pendingOrder, id)
+	queueLen := len(d.pendingOrder)
 	d.pendingMu.Unlock()
+	slogDefault().Info("dsh: permission queued",
+		"session_id", d.sessionID, "request_id", meta.ID,
+		"queue_len", queueLen, "kind", meta.Kind)
 
 	go func(approvalID string, ch chan string) {
 		select {
@@ -65,7 +93,7 @@ func (d *driver) registerApproval(id string) chan string {
 			return
 		}
 		d.pendingMu.Lock()
-		if pending, ok := d.pendingApprovals[approvalID]; ok && pending == ch {
+		if pending, ok := d.pendingApprovals[approvalID]; ok && pending.ch == ch {
 			d.dropPendingLocked(approvalID, "declined")
 		}
 		d.pendingMu.Unlock()
@@ -99,7 +127,14 @@ func (d *driver) handleApprovalRequested(frameRpcID string, ar muxApprovalReques
 		dLog("dsh: approval/requested missing frame rpcId, skipping")
 		return
 	}
-	respCh := d.registerApproval(frameRpcID)
+	meta := agent.PendingRequest{
+		ID:     pendingRequestKey(frameRpcID),
+		Kind:   agent.PermissionKindApproval,
+		Tool:   ar.ToolName,
+		Action: ar.Reason,
+		Since:  time.Now(),
+	}
+	respCh := d.registerApproval(frameRpcID, meta)
 	d.deliver(agent.AgentEvent{
 		Kind: agent.EventAgentPermission,
 		Permission: &agent.AgentPermissionRequest{
@@ -107,6 +142,7 @@ func (d *driver) handleApprovalRequested(frameRpcID string, ar muxApprovalReques
 			Action:     ar.Reason,
 			Options:    []string{approvalAllowOnce, approvalReject},
 			Kind:       agent.PermissionKindApproval,
+			RequestID:  meta.ID,
 			ResponseCh: respCh,
 		},
 	})
@@ -139,11 +175,6 @@ func (d *driver) handleQuestionRequested(frameRpcID string, qr muxQuestionReques
 		return
 	}
 
-	respCh := d.registerApproval(frameRpcID)
-	d.pendingMu.Lock()
-	d.pendingQuestions[frameRpcID] = qr.Questions
-	d.pendingMu.Unlock()
-
 	// Render Action as "<header> — <question> [<opt1> | <opt2> | ...]"
 	// (matches codex §6.3 inline encoding so channels don't need
 	// to change). Multi-select questions keep their own flag on the
@@ -165,6 +196,20 @@ func (d *driver) handleQuestionRequested(frameRpcID string, qr muxQuestionReques
 		}
 	}
 
+	// The question batch is stored before the request is registered:
+	// an answer that arrives right after the registration must find
+	// the batch of its own frame.
+	d.pendingMu.Lock()
+	d.pendingQuestions[frameRpcID] = qr.Questions
+	d.pendingMu.Unlock()
+	respCh := d.registerApproval(frameRpcID, agent.PendingRequest{
+		ID:     pendingRequestKey(frameRpcID),
+		Kind:   agent.PermissionKindQuestion,
+		Tool:   "question",
+		Action: action.String(),
+		Since:  time.Now(),
+	})
+
 	qs := make([]agent.AgentPermissionQuestion, len(qr.Questions))
 	for i, q := range qr.Questions {
 		qs[i] = agent.AgentPermissionQuestion{
@@ -185,6 +230,7 @@ func (d *driver) handleQuestionRequested(frameRpcID string, qr muxQuestionReques
 			Options:    firstOpts,
 			Questions:  qs,
 			Kind:       agent.PermissionKindQuestion,
+			RequestID:  pendingRequestKey(frameRpcID),
 			ResponseCh: respCh,
 		},
 	})
@@ -288,16 +334,16 @@ func (d *driver) dropPendingByRPCID(rpcID string) bool {
 }
 
 func (d *driver) dropPendingLocked(rpcID, notify string) bool {
-	ch, ok := d.pendingApprovals[rpcID]
+	entry, ok := d.pendingApprovals[rpcID]
 	if !ok {
 		return false
 	}
 	delete(d.pendingApprovals, rpcID)
 	delete(d.pendingQuestions, rpcID)
 	d.removeFromPendingOrderLocked(rpcID)
-	if ch != nil && notify != "" {
+	if entry.ch != nil && notify != "" {
 		select {
-		case ch <- notify:
+		case entry.ch <- notify:
 		default:
 		}
 	}

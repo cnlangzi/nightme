@@ -155,7 +155,11 @@ type session struct {
 	// plain field.
 	identity         atomic.Pointer[sessionIdentity]
 	pendingMu        sync.Mutex
-	pendingApprovals map[string]chan string
+	pendingApprovals map[string]*pendingApproval
+	// pendingOrder tracks the insertion order of the pending
+	// requests. Go's map iteration is randomised, so the order is
+	// what tells the newest request from the oldest one.
+	pendingOrder []string
 	// lastPendingID is the request id of the most-recently spawned
 	// approval. SendPermission routes to that specific channel
 	// rather than broadcasting across the map (which is both
@@ -312,7 +316,7 @@ func newSession(ctx context.Context, cfg sessionConfig) (*session, error) {
 		workspace:        cfg.workspace,
 		branch:           detectBranch(cfg.workspace),
 		stderrTail:       agent.NewStderrRingBuffer(agent.StderrTailBytes),
-		pendingApprovals: make(map[string]chan string),
+		pendingApprovals: make(map[string]*pendingApproval),
 		lastPendingID:    "",
 		closed:           make(chan struct{}),
 		exitDone:         make(chan struct{}),
@@ -549,13 +553,14 @@ func (s *session) emitWireError(err error) {
 	// Cancel pending approvals first so the decision goroutines
 	// exit cleanly (they select on s.ctx.Done as a fallback).
 	s.pendingMu.Lock()
-	for id, ch := range s.pendingApprovals {
+	for id, entry := range s.pendingApprovals {
 		select {
-		case ch <- "decline":
+		case entry.ch <- "decline":
 		default:
 		}
 		delete(s.pendingApprovals, id)
 	}
+	s.pendingOrder = nil
 	s.lastPendingID = ""
 	s.pendingMu.Unlock()
 	s.rpc.failPending(ErrSessionClosed)

@@ -607,6 +607,26 @@ POST /api/$events/result
 
 rejection 用 `outcome:{kind:'rejected', error:{name,message,code,details}}`;allow-then-fall-through 用 `outcome:{kind:'next'}` 让下一个 plugin listener 接手。
 
+**按 eventId 精确应答**:每条 waterfall 请求在 bridge 侧有一个稳定 key `dsh:<frameRpcID>`(`frameRpcID` 是 waterfall 帧的 `eventId`),由 `handleApprovalRequested` / `handleQuestionRequested` 在 emit `EventAgentPermission` 之前写进 `AgentPermissionRequest.RequestID`。卡片把这个 key 带回来,`driver.SendPermissionFor(requestID, answer)` 按 key 找到那一条,用它自己的 `pendingQuestions` 构造 envelope,POST 成功后按 id 把该条目从 `pendingOrder` 移除 —— 队列里排在它前面的死条目不会吃掉这次回答。
+
+| 方法 | 路由 | 未命中 |
+|---|---|---|
+| `SendPermissionFor(requestID, answer)` | 按 key 精确应答 | 返回 `agent.ErrNoPendingRequest`,不改状态、不发 POST |
+| `SendPermission(resp)` | FIFO,答 `pendingOrder[0]` | 返回 `dsh: no pending approval to answer` |
+
+POST 失败时条目留在队列里,重试点击仍按同一个 key 路由;5 分钟看门狗(`permissions.go::permissionTimeout`)是兜底。
+
+**清理点**:以下四个时机把挂起条目本地丢弃,**不** POST `$events/result` —— host 侧自己会 cancel 或超时收尾,重复回环可能报错或产生第二次结果。
+
+| 清理点 | 触发 |
+|---|---|
+| `Stop` | 用户 `/stop`,`session.cancel` 被 host 接受 |
+| `Reset` | 用户 `/new`,旧会话连同它提出的请求一起消失 |
+| `Close` | bridge 关闭 |
+| `turn/end{stopReason:"abort"}` | host 侧中止了这一轮 |
+
+丢弃的条目数与 key 列表写在 `dsh: dropped pending requests` 的 warn 日志里。
+
 **PostEnvelope dual-decode**:`RPCClient.PostEnvelope`(`client.go::PostEnvelope`)对 200 响应同时认两套 envelope:`{type:"server-response", result:{ok:true}}`(dsh 0.1.2-rc.1+ 标准)与 `{accepted:true}`(dsh 0.1.2-rc.1 之前 receipts)。`/api/$events/result` 走这里 — 0.1.2-rc.1+ 实际只走 standard,legacy 双认是兜底。
 
 **对 `/review` 的影响**:RunOnce / Review 用 `autoAllowRunOncePermission`(`starter.go::autoAllowRunOncePermission`)不调 respond,主流程 OK;review agent 跑 `bash` / `edit` 之类需 approval 的工具调用会卡在 5min decline watchdog(`permissions.go::pendingApprovals`)。
@@ -667,6 +687,7 @@ export function projectRemoteEventRequest(value, subject): ProjectedRemoteEventR
 - `installHostHandler` 由 `init()` 注册进 `host.SetLifecycleInstall`,在 Client 构造时(`spawnAndWire` / `tryAttachExistingDSH` 调 `host.OnLifecycleInstall(cli)`,先于 `cli.Start`)一次性装全局 `cli.SetHostHandler(hostWaterfallHandler)`,幂等
 - `hostWaterfallHandler` 按 frame 顶层 `agentId` 字段查 `hostWaterfallBySess map[sessionID]*driver` → `driver.handleHostFrame`(注意:**不要从 `request.agent` 读**,wire 上没有)
 - `driver.handleHostFrame` 把 waterfall envelope 适配成 mux envelope,调用现有的 `handleApprovalRequested` / `handleQuestionRequested`(`internal/bridge/dsh/permissions.go`),后者用同一份 `pendingApprovals` / `pendingQuestions` FIFO,reply key 仍是 waterfall 的 `eventId`
+- 每条请求的 key 是 `dsh:<eventId>`;卡片带 key 回来时按 eventId 精确应答,见 §3.7
 - 回复走 `/api/$events/result`(`$events/result` 标准 typed RPC,见 §3.7),不是 `/api/respond`
 - **clientId 捕获不变量**:dsh 把 `$events` ready 握手作为 host stream item 推送(`{type:"item", streamId:"host-$events", value:{type:"ready", clientId, host}}`)。`host/stream.go::dispatch` 在 host-stream item 路径解出 `value.clientId` 调 `host.SetHostClientID`,**早于** `invokeOnHost` 把帧交给 host handler。在 dispatch site 捕获保证它一定被记下,不依赖 host handler 的安装时序。`SendPermission` 读 `host.GetHostClientID()` 作 `/api/$events/result` 的 `clientId`,空则直接报错不发出请求(见 host/host_state.go)。
 

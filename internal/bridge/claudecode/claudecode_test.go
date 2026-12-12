@@ -396,7 +396,9 @@ func TestStringifyToolResult(t *testing.T) {
 }
 
 func TestPumpStream_AskUserQuestion(t *testing.T) {
-	handler := defaultAskHandler
+	handler := func(block contentBlock, events chan<- agent.AgentEvent, logger *slog.Logger) {
+		emitAskCards(askQuestions(block.Input, logger), events)
+	}
 	evs := streamFromFixture(t, "ask_question.json", handler)
 	if len(evs) != 1 {
 		t.Fatalf("got %d events, want 1", len(evs))

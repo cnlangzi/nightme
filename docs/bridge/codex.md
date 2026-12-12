@@ -369,6 +369,8 @@ case <-timer.C:
 | `1` | `codex:1` | `{"id":1,...}` |
 | `"req-1"` | `codex:req-1` | `{"id":"req-1",...}` |
 
+字符串 id 与数字 id 取的是同一段文本,所以 id `1` 与 id `"1"` 会落在同一个 key 上。app-server 的 id 全部是数字(`nextRequestID` 发的是数字),测试 fixture 用字符串 —— 两种类型混在一个 server 上才会撞。
+
 ### 6.6 按 id 应答
 
 每条 server request 在 bridge 侧有一个稳定 key `codex:<id 原文>`,由 `spawnApproval` 在 emit `EventAgentPermission` 之前写进 `AgentPermissionRequest.RequestID`。卡片把这个 key 带回来,`driver.SendPermissionFor(requestID, answer)` 按 key 找到 `pendingApprovals` 里那一条,写入答案并注销该条目,其它条目保持挂起。

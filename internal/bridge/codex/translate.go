@@ -459,7 +459,18 @@ func (t *translator) handleItemCompleted(params json.RawMessage) {
 // doneEmitted guarding against double emission on the latter).
 func (t *translator) completeTurn(params json.RawMessage, status string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	// The unlock and the interrupt hook are one defer, so the hook
+	// runs after the lock is released: it writes to the child, and a
+	// child that stopped reading stdin must not stall every later
+	// notification behind the translator's lock.
+	defer func() {
+		t.mu.Unlock()
+		if status == "interrupted" && t.onTurnInterrupted != nil {
+			// The turn was cancelled: the requests it raised will
+			// never be answered.
+			t.onTurnInterrupted()
+		}
+	}()
 	if t.turn.doneEmitted {
 		cLog("completeTurn (already emitted, skipped)", "status", status)
 		return
@@ -471,11 +482,6 @@ func (t *translator) completeTurn(params json.RawMessage, status string) {
 	// kind=EventAgentDone appears, the bug is between this point
 	// and the deliver push.
 	cLog("completeTurn enter", "status", status, "active", t.turn.active)
-	if status == "interrupted" && t.onTurnInterrupted != nil {
-		// The turn was cancelled: the requests it raised will never
-		// be answered.
-		t.onTurnInterrupted()
-	}
 	if !t.turn.active {
 		// No meaningful activity this turn; skip Result + Done.
 		t.turn.doneEmitted = true

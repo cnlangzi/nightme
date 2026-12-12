@@ -374,3 +374,51 @@ func TestPerm_CloseAnswersEveryPendingID(t *testing.T) {
 		t.Fatalf("pending = %d, want 0", len(pending))
 	}
 }
+
+// TestPerm_InterruptedTurnHookDoesNotHoldTheTranslatorLock — the
+// interrupt hook writes to the child, so it must run after the
+// translator's lock is released: a child that stopped reading stdin
+// must not stall every later notification.
+func TestPerm_InterruptedTurnHookDoesNotHoldTheTranslatorLock(t *testing.T) {
+	rig := newPermTestRig(t)
+
+	hookEntered := make(chan struct{})
+	release := make(chan struct{})
+	tr := newTranslator(rig.session.deliver, "codex", "/tmp/ws", "main", nil, func() {})
+	tr.onTurnInterrupted = func() {
+		close(hookEntered)
+		<-release
+	}
+	rig.session.translator.Store(tr)
+
+	turned := make(chan struct{})
+	go func() {
+		tr.completeTurn(nil, "interrupted")
+		close(turned)
+	}()
+
+	select {
+	case <-hookEntered:
+	case <-time.After(time.Second):
+		t.Fatal("the interrupt hook never ran")
+	}
+
+	// The hook is blocked; the translator must still take work.
+	notified := make(chan struct{})
+	go func() {
+		tr.notify("turn/started", json.RawMessage(`{}`))
+		close(notified)
+	}()
+	select {
+	case <-notified:
+	case <-time.After(time.Second):
+		t.Fatal("the translator is blocked while the interrupt hook runs")
+	}
+
+	close(release)
+	select {
+	case <-turned:
+	case <-time.After(time.Second):
+		t.Fatal("completeTurn never returned")
+	}
+}

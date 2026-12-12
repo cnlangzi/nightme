@@ -962,3 +962,38 @@ func TestTranslate_EventTaskCreate_NilTaskList(t *testing.T) {
 		t.Error("nil TaskList should drop, not emit (defensive against bridge bugs)")
 	}
 }
+
+// TestTranslate_EventPermission_CarriesTheBridgeRequestKey pins R2:
+// a bridge that keys its pending requests has that key carried by
+// the card, so the click can be answered against the request it was
+// raised for. A bridge without a key still gets a card-unique token.
+func TestTranslate_EventPermission_CarriesTheBridgeRequestKey(t *testing.T) {
+	msg, ok := Translate("chat1", agent.AgentEvent{
+		Kind: agent.EventAgentPermission,
+		Permission: &agent.AgentPermissionRequest{
+			RequestID: "acp:7",
+			Tool:      "Bash",
+			Options:   []string{"Allow once"},
+		},
+	})
+	if !ok || msg.Choice == nil {
+		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
+	}
+	if msg.Choice.RequestID != "acp:7" {
+		t.Errorf("RequestID = %q, want acp:7", msg.Choice.RequestID)
+	}
+
+	msg, ok = Translate("chat1", agent.AgentEvent{
+		Kind: agent.EventAgentPermission,
+		Permission: &agent.AgentPermissionRequest{
+			Tool:    "Bash",
+			Options: []string{"Allow once"},
+		},
+	})
+	if !ok || msg.Choice == nil {
+		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
+	}
+	if !strings.HasPrefix(msg.Choice.RequestID, "perm:chat1:") {
+		t.Errorf("RequestID = %q, want the synthesized perm: token", msg.Choice.RequestID)
+	}
+}

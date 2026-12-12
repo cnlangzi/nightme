@@ -264,6 +264,16 @@ type AgentPermissionRequest struct {
 	// bad-response).
 	Kind string
 
+	// RequestID identifies this one request among the ones a
+	// bridge still owes the agent. A bridge that can answer a
+	// specific request sets it and the channel carries it back
+	// on the click, so a card is answered against the request it
+	// was raised for instead of whatever the bridge happens to
+	// hold at the head of its queue. Empty means the bridge has
+	// no per-request key: the click falls back to the bridge's
+	// own ordering.
+	RequestID string
+
 	// ResponseCh receives the user's selected option string. Buffer 1,
 	// non-blocking — the Bridge reads it once and proceeds.
 	ResponseCh chan string
@@ -273,6 +283,22 @@ const (
 	PermissionKindApproval = "approval"
 	PermissionKindQuestion = "question"
 )
+
+// PendingRequest is one request a bridge received from the agent
+// and has not answered yet.
+type PendingRequest struct {
+	// ID is the key the bridge answers this request by — the
+	// same value as AgentPermissionRequest.RequestID. Empty for
+	// a request the bridge cannot key.
+	ID string
+	// Kind is PermissionKindApproval or PermissionKindQuestion.
+	Kind string
+	// Tool / Action describe the request the way the card did.
+	Tool   string
+	Action string
+	// Since is when the bridge queued the request.
+	Since time.Time
+}
 
 // AgentPermissionSettled is the payload for EventAgentPermissionSettled.
 // Outcome uses the host vocabulary (allowed-once / rejected / answered /
@@ -983,6 +1009,36 @@ func (a *Agent) SendPermission(resp string) error {
 	return a.driver.SendPermission(resp)
 }
 
+// SendPermissionFor answers the one pending request the card was
+// raised for, identified by the RequestID the bridge stamped on the
+// event. The other pending requests keep their place.
+//
+// Returns ErrNoPendingRequest when the bridge holds no request
+// under that key — the caller must not fall back to SendPermission
+// then, or the answer would be applied to a different request.
+// Bridges that cannot answer by key return ErrNotSupported.
+func (a *Agent) SendPermissionFor(requestID, answer string) error {
+	d, ok := a.driver.(interface {
+		SendPermissionFor(requestID, answer string) error
+	})
+	if !ok {
+		return ErrNotSupported
+	}
+	return d.SendPermissionFor(requestID, answer)
+}
+
+// PendingRequests returns the requests the bridge still owes the
+// agent, oldest first. nil for a bridge that keeps no queue.
+func (a *Agent) PendingRequests() []PendingRequest {
+	d, ok := a.driver.(interface {
+		PendingRequests() []PendingRequest
+	})
+	if !ok {
+		return nil
+	}
+	return d.PendingRequests()
+}
+
 // New resets the conversation context on the running session.
 // The underlying process (or transport, for long-lived bridges)
 // stays alive. Events() stays open. PID stays the same.
@@ -1571,6 +1627,12 @@ var (
 	// success and a real error on failure. The sentinel is only
 	// for "operation is not implemented on this bridge".
 	ErrNotSupported = errors.New("agent: operation not supported on this bridge")
+
+	// ErrNoPendingRequest is returned by SendPermissionFor when the
+	// bridge holds no unanswered request under the requested key.
+	// The bridge's queue is untouched, and the caller must not
+	// answer some other request in its place.
+	ErrNoPendingRequest = errors.New("agent: no such pending request")
 
 	// ErrResumeUnhealthy is returned by bridges (notably
 	// claudecode) when Start was called with a SessionID that the

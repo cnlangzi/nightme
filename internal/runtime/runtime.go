@@ -503,14 +503,15 @@ func runDaemon(ctx context.Context, out io.Writer, deps Deps, sigCh <-chan os.Si
 
 	// ── Phase 3: buildStack per channel ────────────────────────
 	stackOpts := buildStackOpts{
-		spawner:       spawner,
-		csFile:        csFile,
-		asFile:        asFile,
-		asPool:        chatsession.NewAgentSessionPool(),
-		primaryAgent:  cfg.Primary,
-		gitStatusDeps: gitStatusDeps,
-		tracker:       tracker,
-		logger:        logger,
+		spawner:               spawner,
+		csFile:                csFile,
+		asFile:                asFile,
+		asPool:                chatsession.NewAgentSessionPool(),
+		primaryAgent:          cfg.Primary,
+		gitStatusDeps:         gitStatusDeps,
+		tracker:               tracker,
+		logger:                logger,
+		pendingRequestTimeout: time.Duration(cfg.Session.PendingRequestTimeoutMin) * time.Minute,
 	}
 
 	// The idle-CLI reaper: it reclaims the agent CLIs the daemon
@@ -795,6 +796,10 @@ type buildStackOpts struct {
 	gitStatusDeps chatsession.GitStatusDeps
 	tracker       *observe.Tracker
 	logger        *slog.Logger
+	// pendingRequestTimeout is how long a bridge may hold an
+	// unanswered request before the chat offers to restart the
+	// session.
+	pendingRequestTimeout time.Duration
 }
 
 // buildStack wires one channel: starts the channel, constructs
@@ -824,6 +829,7 @@ func buildStack(
 		WithPersistence(opts.csFile, opts.asFile).
 		WithAgentSessionPool(opts.asPool).
 		WithPrimaryAgent(opts.primaryAgent).
+		WithPendingRequestTimeout(opts.pendingRequestTimeout).
 		WithGitStatusDeps(opts.gitStatusDeps)
 
 	// Per-channel Emitter: wraps the channel adapter + a

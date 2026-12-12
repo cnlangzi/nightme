@@ -4893,6 +4893,9 @@ func (a *Adapter) handleOptCardAction(
 	}
 
 	card := a.getOptCard(botMsgID)
+	// The click path rewrites the stored card in place; the snapshot
+	// the inbound action carries is the card as the user saw it.
+	snapshot := cloneChoice(card)
 	question := currentQuestion(card, a.getWizard(botMsgID))
 	multi := question != nil && question.Multi
 	if multi || multiSubmit {
@@ -4932,6 +4935,7 @@ func (a *Adapter) handleOptCardAction(
 			Action: &messages.ActionPayload{
 				RequestID: requestID,
 				Option:    inboundOption,
+				Card:      snapshot,
 			},
 		}
 		select {

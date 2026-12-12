@@ -22,12 +22,18 @@ package inbound
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 
+	"github.com/cnlangzi/nightme/internal/agent"
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/messages"
 )
+
+// acpRequestIDPrefix marks a click whose card was raised for one
+// keyed pending request of the ACP bridge family.
+const acpRequestIDPrefix = "acp:"
 
 // tryActionDispatch claims Reaction / Action events. The
 // pattern (msg.Reaction != nil || msg.Action != nil) lives
@@ -137,6 +143,29 @@ func (r *Router) dispatchPermissionClick(mgr *chatsession.Manager, msg *messages
 	if option == "" {
 		slog.Default().Warn("inbound: card action missing option",
 			"chat_id", msg.ChatID)
+		return
+	}
+	requestID := msg.Action.RequestID
+	switch {
+	case strings.HasPrefix(requestID, chatsession.HealRequestIDPrefix):
+		// The chat layer asked the user whether to restart a
+		// session. The click never reaches the agent.
+		mgr.AnswerHealRequest(msg.ChatID, requestID, option)
+		return
+	case strings.HasPrefix(requestID, acpRequestIDPrefix):
+		// A bridge that keys its pending requests answers by key.
+		// The chat's own choice handler must not see this click:
+		// the answer belongs to the agent's request, not to
+		// whatever choice card happens to share the id space.
+		err := mgr.SendPermissionFor(msg.ChatID, requestID, option)
+		switch {
+		case err == nil:
+		case errors.Is(err, agent.ErrNoPendingRequest):
+			mgr.ForwardStaleAnswer(msg.ChatID, requestID, option, msg.Action.Card)
+		default:
+			slog.Default().Warn("inbound: SendPermissionFor failed",
+				"chat_id", msg.ChatID, "request_id", requestID, "err", err)
+		}
 		return
 	}
 	// The personal agent asks the operator a question through the

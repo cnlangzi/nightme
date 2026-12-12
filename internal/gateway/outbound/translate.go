@@ -139,7 +139,7 @@ func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bo
 			kind = messages.ChoiceKindQuestion
 		}
 		card := &messages.Choice{
-			RequestID: fmt.Sprintf("perm:%s:%d", chatID, time.Now().UnixNano()),
+			RequestID: permissionRequestID(chatID, req),
 			Kind:      kind,
 			Title:     title,
 			Body:      permissionBody(req),
@@ -363,6 +363,18 @@ func permissionBody(req *agent.AgentPermissionRequest) string {
 		return req.Tool
 	}
 	return req.Tool + ": " + req.Action
+}
+
+// permissionRequestID is the correlation token the card carries
+// back on click. A bridge that keys its pending requests supplies
+// the key, so the click answers the request the card was raised
+// for; a bridge without keys gets a token that is unique to this
+// card and claims nothing.
+func permissionRequestID(chatID string, req *agent.AgentPermissionRequest) string {
+	if req.RequestID != "" {
+		return req.RequestID
+	}
+	return fmt.Sprintf("perm:%s:%d", chatID, time.Now().UnixNano())
 }
 
 // permissionChoiceOptions maps a permission request onto card

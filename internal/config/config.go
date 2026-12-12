@@ -372,6 +372,11 @@ type SessionConfig struct {
 	// OutputFlushIntervalMs is the wall-clock flush window in
 	// milliseconds.
 	OutputFlushIntervalMs int `yaml:"output_flush_interval_ms"`
+
+	// PendingRequestTimeoutMin is how long a bridge may hold a
+	// permission / questionnaire request unanswered before the chat
+	// offers to restart the session.
+	PendingRequestTimeoutMin int `yaml:"pending_request_timeout_min"`
 }
 
 // LoggingConfig drives log/slog.
@@ -631,6 +636,9 @@ func applyDefaults(c *Config) {
 	if c.Session.OutputFlushIntervalMs == 0 {
 		c.Session.OutputFlushIntervalMs = 200
 	}
+	if c.Session.PendingRequestTimeoutMin == 0 {
+		c.Session.PendingRequestTimeoutMin = 30
+	}
 	// Logging.Level intentionally left empty when unset. The
 	// logger resolves "" to WARN via internal/logging.levelFor
 	// — the "interactive surface shouldn't leak INFO chatter"
@@ -757,6 +765,11 @@ func applyEnvOverrides(c *Config) {
 	if v := os.Getenv("NIGHTME_SESSION_OUTPUT_FLUSH_INTERVAL_MS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			c.Session.OutputFlushIntervalMs = n
+		}
+	}
+	if v := os.Getenv("NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Session.PendingRequestTimeoutMin = n
 		}
 	}
 }

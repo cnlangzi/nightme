@@ -206,6 +206,11 @@ type ActionPayload struct {
 	// Option is the user's choice (Feishu button label, Slack action
 	// value, etc.). Empty when the action is a form submission.
 	Option string
+	// Card is the card the user clicked, as it was rendered. Nil
+	// when the channel cannot reconstruct it. It lets a handler
+	// that cannot deliver the answer to its request still tell the
+	// agent what was asked and what was picked.
+	Card *Choice
 	// Form is the user's form input when the action carries form
 	// data (Slack modal submit, etc.). Nil when the action is a
 	// button click.

@@ -62,8 +62,9 @@ const (
 // user declined. It is forgotten the moment the request leaves the
 // bridge's queue.
 type healEpisode struct {
-	cards    int
-	declined bool
+	cards      int
+	lastCardAt time.Time
+	declined   bool
 	// capped is set once the card budget is spent, so the
 	// "no longer asking" notice goes out once and not on every poll.
 	capped bool
@@ -153,7 +154,7 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 			if pending.Since.IsZero() || now.Sub(pending.Since) < threshold {
 				continue
 			}
-			cs.raiseHealCard(as, pending, em)
+			cs.raiseHealCard(as, pending, em, now, threshold)
 		}
 	}
 	cs.forgetHealEpisodes(seen)
@@ -161,7 +162,7 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 
 // raiseHealCard asks the user whether to restart the session, until
 // the card budget for this request is spent.
-func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequest, em messages.Emitter) {
+func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequest, em messages.Emitter, now time.Time, threshold time.Duration) {
 	key := episodeKey(as.ID, pending.ID)
 	cs.healMu.Lock()
 	if cs.healEpisodes == nil {
@@ -173,6 +174,12 @@ func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequ
 		cs.healEpisodes[key] = ep
 	}
 	if ep.declined {
+		cs.healMu.Unlock()
+		return
+	}
+	if !ep.lastCardAt.IsZero() && now.Sub(ep.lastCardAt) < threshold {
+		// The previous card is still on screen; asking again
+		// before it has had the threshold to be answered is spam.
 		cs.healMu.Unlock()
 		return
 	}
@@ -190,13 +197,9 @@ func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequ
 			"Use /close and /use to restart it, or send a message to retry.")
 		return
 	}
-	ep.cards++
-	cards := ep.cards
+	ep.lastCardAt = now
 	cs.healMu.Unlock()
 
-	slog.Warn("chatsession: pending request timed out",
-		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
-		"queue_len", cs.queueLen(), "cards", cards)
 	if em == nil {
 		return
 	}
@@ -220,7 +223,17 @@ func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequ
 	if err != nil {
 		slog.Warn("chatsession: confirmation card send failed",
 			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID, "err", err)
+		return
 	}
+	// The budget is spent by cards the user can actually see.
+	cs.healMu.Lock()
+	if ep := cs.healEpisodes[key]; ep != nil {
+		ep.cards++
+	}
+	cs.healMu.Unlock()
+	slog.Warn("chatsession: pending request timed out",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"queue_len", cs.queueLen())
 }
 
 // forgetHealEpisodes drops the records of the requests that are no
@@ -294,17 +307,32 @@ func (cs *ChatSession) restartWedgedSession(asID, pendingID string, em messages.
 		cs.sendReply(em, "That session has no running agent. Send a message to start it again.")
 		return
 	}
+	// The card was raised on an earlier poll: the request may have
+	// been answered since. Restarting a session that is no longer
+	// wedged would kill a healthy turn, so the bridge's own queue is
+	// the last word on whether the request is still owed.
+	if !stillPending(h, pendingID) {
+		slog.Warn("chatsession: session restart requested for a request that was answered",
+			"chat_id", cs.ChatID, "as_id", asID, "request_id", pendingID,
+			"queue_len", cs.queueLen())
+		cs.sendReply(em, "That question has been answered, so the session is not stuck. Nothing was restarted.")
+		return
+	}
 	if err := h.Close(); err != nil {
 		slog.Warn("chatsession: closing the wedged bridge failed",
 			"chat_id", cs.ChatID, "as_id", asID, "request_id", pendingID, "err", err)
 	}
 
+	ctx := cs.Context()
 	deadline := time.Now().Add(healRespawnWait)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && ctx.Err() == nil {
 		if next := as.Handle(); next != nil && next != h {
 			break
 		}
-		time.Sleep(healPollGap)
+		select {
+		case <-ctx.Done():
+		case <-time.After(healPollGap):
+		}
 	}
 	respawned := as.Status() == StatusRunning && as.Handle() != nil && as.Handle() != h
 	slog.Info("chatsession: wedged session restart",
@@ -315,6 +343,17 @@ func (cs *ChatSession) restartWedgedSession(asID, pendingID string, em messages.
 		return
 	}
 	cs.sendReply(em, "The session was restarted but has not come back yet. Send a message to retry.")
+}
+
+// stillPending reports whether the bridge still owes the agent the
+// request under this key.
+func stillPending(h *agent.Agent, requestID string) bool {
+	for _, pending := range h.PendingRequests() {
+		if pending.ID == requestID {
+			return true
+		}
+	}
+	return false
 }
 
 func (cs *ChatSession) queueLen() int {
@@ -345,9 +384,6 @@ func (cs *ChatSession) forwardStaleAnswer(requestID, option string, card *messag
 	if as := cs.SelectedAgentSession(); as != nil {
 		asID = as.ID
 	}
-	cs.sendReply(cs.Emitter(), "That question is no longer waiting for an answer, so your choice "+
-		"could not be delivered to it. I forwarded it to the agent as a normal message.")
-
 	msg := Message{
 		ID:         fmt.Sprintf("heal-answer:%s:%d", asID, time.Now().UnixNano()),
 		ChatID:     cs.ChatID,
@@ -357,8 +393,14 @@ func (cs *ChatSession) forwardStaleAnswer(requestID, option string, card *messag
 	if err := cs.QueueUserMessage(msg); err != nil {
 		slog.Warn("chatsession: forwarding a stale answer failed",
 			"chat_id", cs.ChatID, "as_id", asID, "request_id", requestID, "err", err)
+		// The user must not be told the answer was kept when the
+		// queue had no room for it.
+		cs.sendReply(cs.Emitter(), "That question is no longer waiting for an answer, and your choice "+
+			"could not be delivered to the agent or queued. Please send it again as a message.")
 		return
 	}
+	cs.sendReply(cs.Emitter(), "That question is no longer waiting for an answer, so your choice "+
+		"could not be delivered to it. I forwarded it to the agent as a normal message.")
 	slog.Warn("chatsession: answer forwarded as a message; its request is gone",
 		"chat_id", cs.ChatID, "as_id", asID, "request_id", requestID,
 		"queue_len", cs.queueLen())

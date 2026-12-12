@@ -17,12 +17,13 @@ import (
 
 // clickDriver records how the chat layer answered a card click.
 type clickDriver struct {
-	mu      sync.Mutex
-	events  chan agent.AgentEvent
-	byKey   []string
-	fifo    []string
-	pending []agent.PendingRequest
-	missing bool
+	mu          sync.Mutex
+	events      chan agent.AgentEvent
+	byKey       []string
+	fifo        []string
+	pending     []agent.PendingRequest
+	missing     bool
+	unsupported bool
 }
 
 func (d *clickDriver) SendBlocks(context.Context, []agent.ContentBlock) error { return nil }
@@ -38,6 +39,9 @@ func (d *clickDriver) SendPermissionFor(requestID, answer string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.byKey = append(d.byKey, requestID+"="+answer)
+	if d.unsupported {
+		return agent.ErrNotSupported
+	}
 	if d.missing {
 		return agent.ErrNoPendingRequest
 	}
@@ -141,7 +145,10 @@ func TestDispatchPermissionClick_KeyedClickAnswersItsRequest(t *testing.T) {
 
 	(&Router{}).dispatchPermissionClick(mgr, &messages.InboundMessage{
 		ChatID: "chat-click",
-		Action: &messages.ActionPayload{RequestID: "acp:1", Option: "allow_once"},
+		Action: &messages.ActionPayload{
+			RequestID: agent.KeyedChoiceRequestID(cs.SelectedAgentSession().ID, "acp:1"),
+			Option:    "allow_once",
+		},
 	})
 
 	byKey, fifo := sp.current().answers()
@@ -159,13 +166,13 @@ func TestDispatchPermissionClick_KeyedClickAnswersItsRequest(t *testing.T) {
 // TestDispatchPermissionClick_StaleKeyForwardsTheAnswer — a click
 // whose request is gone tells the user and queues the answer.
 func TestDispatchPermissionClick_StaleKeyForwardsTheAnswer(t *testing.T) {
-	mgr, _, sp, em := newClickChat(t)
+	mgr, cs, sp, em := newClickChat(t)
 	sp.current().missing = true
 
 	(&Router{}).dispatchPermissionClick(mgr, &messages.InboundMessage{
 		ChatID: "chat-click",
 		Action: &messages.ActionPayload{
-			RequestID: "acp:9",
+			RequestID: agent.KeyedChoiceRequestID(cs.SelectedAgentSession().ID, "acp:9"),
 			Option:    "postgres",
 			Card: &messages.Choice{
 				Questions: []messages.ChoiceQuestion{{ID: "q1", Question: "Which database?"}},
@@ -225,5 +232,30 @@ func TestDispatchPermissionClick_UnkeyedClickKeepsTheFifoPath(t *testing.T) {
 	byKey, fifo := sp.current().answers()
 	if len(byKey) != 0 || len(fifo) != 0 {
 		t.Fatalf("driver answers = %v / %v, want none", byKey, fifo)
+	}
+}
+
+// TestDispatchPermissionClick_BridgeWithoutKeysForwardsTheAnswer —
+// the session the card was raised for is no longer the one that
+// would answer it (a /use switch); the click must not vanish.
+func TestDispatchPermissionClick_BridgeWithoutKeysForwardsTheAnswer(t *testing.T) {
+	mgr, cs, sp, em := newClickChat(t)
+	sp.current().unsupported = true
+
+	(&Router{}).dispatchPermissionClick(mgr, &messages.InboundMessage{
+		ChatID: "chat-click",
+		Action: &messages.ActionPayload{
+			RequestID: agent.KeyedChoiceRequestID(cs.SelectedAgentSession().ID, "acp:1"),
+			Option:    "postgres",
+			Card:      &messages.Choice{Body: "Which database?"},
+		},
+	})
+
+	_, fifo := sp.current().answers()
+	if len(fifo) != 0 {
+		t.Fatalf("fifo answers = %v, want none — the answer must not land on another request", fifo)
+	}
+	if !strings.Contains(em.text(), "no longer waiting") {
+		t.Errorf("chat replies = %q, want the user told", em.text())
 	}
 }

@@ -452,11 +452,15 @@ func (m *Manager) SendPermission(chatID, option string) error {
 // SendPermissionFor answers the pending request the clicked card was
 // raised for, leaving the agent's other pending requests alone.
 //
-// A chat with no selected agent, or with one that has no live
-// bridge, has no pending request to answer either: the click is
-// stale and reports agent.ErrNoPendingRequest so the caller can keep
-// the user's answer instead of dropping it.
-func (m *Manager) SendPermissionFor(chatID, requestID, option string) error {
+// The card names the AgentSession that holds the request — a chat
+// can have several sessions, and only one of them is selected — and
+// the key the bridge answers that request by.
+//
+// A session that is gone, or that has no live bridge, has no pending
+// request to answer either: the click is stale and reports
+// agent.ErrNoPendingRequest so the caller can keep the user's answer
+// instead of dropping it.
+func (m *Manager) SendPermissionFor(chatID, asID, requestID, option string) error {
 	if m == nil {
 		return errors.New("chatsession: manager is nil")
 	}
@@ -464,7 +468,7 @@ func (m *Manager) SendPermissionFor(chatID, requestID, option string) error {
 	if cs == nil {
 		return fmt.Errorf("chatsession: no chat %s", chatID)
 	}
-	as := cs.SelectedAgentSession()
+	as := cs.LookupAS(asID)
 	if as == nil {
 		return agent.ErrNoPendingRequest
 	}

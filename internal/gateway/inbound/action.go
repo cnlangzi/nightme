@@ -31,10 +31,6 @@ import (
 	"github.com/cnlangzi/nightme/internal/messages"
 )
 
-// acpRequestIDPrefix marks a click whose card was raised for one
-// keyed pending request of the ACP bridge family.
-const acpRequestIDPrefix = "acp:"
-
 // tryActionDispatch claims Reaction / Action events. The
 // pattern (msg.Reaction != nil || msg.Action != nil) lives
 // HERE so the chain itself never inspects the message shape.
@@ -152,15 +148,23 @@ func (r *Router) dispatchPermissionClick(mgr *chatsession.Manager, msg *messages
 		// session. The click never reaches the agent.
 		mgr.AnswerHealRequest(msg.ChatID, requestID, option)
 		return
-	case strings.HasPrefix(requestID, acpRequestIDPrefix):
+	}
+	if asID, key, ok := agent.ParseKeyedChoiceRequestID(requestID); ok {
 		// A bridge that keys its pending requests answers by key.
 		// The chat's own choice handler must not see this click:
 		// the answer belongs to the agent's request, not to
 		// whatever choice card happens to share the id space.
-		err := mgr.SendPermissionFor(msg.ChatID, requestID, option)
+		err := mgr.SendPermissionFor(msg.ChatID, asID, key, option)
 		switch {
 		case err == nil:
 		case errors.Is(err, agent.ErrNoPendingRequest):
+			mgr.ForwardStaleAnswer(msg.ChatID, requestID, option, msg.Action.Card)
+		case errors.Is(err, agent.ErrNotSupported):
+			// The session the card was raised for is no longer the
+			// one that would answer it. The answer has nowhere to
+			// go, so the user is told and the answer is kept.
+			slog.Default().Warn("inbound: the agent cannot answer this card by key",
+				"chat_id", msg.ChatID, "request_id", requestID, "err", err)
 			mgr.ForwardStaleAnswer(msg.ChatID, requestID, option, msg.Action.Card)
 		default:
 			slog.Default().Warn("inbound: SendPermissionFor failed",

@@ -325,3 +325,31 @@ func TestNormalTurnEndKeepsTheQueue(t *testing.T) {
 		t.Fatalf("pending = %+v, want the request to survive", pending)
 	}
 }
+
+// failingTransport refuses every write, as a wedged transport does.
+type failingTransport struct{ bufferTransport }
+
+func (t *failingTransport) Write([]byte) (int, error) { return 0, errors.New("transport wedged") }
+
+// TestStop_FailedCancelKeepsTheQueue — a cancel that never lands
+// leaves the turn, and the requests it raised, still live: the
+// clicks for them must keep answering their own request.
+func TestStop_FailedCancelKeepsTheQueue(t *testing.T) {
+	transport := &failingTransport{}
+	d := &driver{
+		transport:            transport,
+		rpc:                  newRPCClient(transport),
+		ctx:                  context.Background(),
+		events:               make(chan agent.AgentEvent, 8),
+		sessionID:            "session-1",
+		cancelAsNotification: true,
+	}
+	queuePermission(t, d, `0`)
+
+	if err := d.Stop(context.Background()); err == nil {
+		t.Fatal("Stop() = nil, want the failed cancel")
+	}
+	if pending := d.PendingRequests(); len(pending) != 1 {
+		t.Fatalf("pending = %+v, want the request to survive a cancel that never landed", pending)
+	}
+}

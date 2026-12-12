@@ -51,6 +51,16 @@ import (
 // that still emit that prefix on EventAgentText now land on
 // OutReply instead of OutThinking.
 func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bool) {
+	return TranslateFor(chatID, "", ev)
+}
+
+// TranslateFor is Translate for a caller that knows which
+// AgentSession produced the event. The session identity is what
+// scopes a keyed pending-request card: the bridge's key identifies a
+// request within one bridge handle, while the card id has to be
+// unique across every chat and resolvable back to the session that
+// holds the request.
+func TranslateFor(chatID, asID string, ev agent.AgentEvent) (messages.OutboundMessage, bool) {
 	switch ev.Kind {
 	case agent.EventAgentThinking:
 		text := strings.TrimSpace(ev.Text)
@@ -139,7 +149,7 @@ func Translate(chatID string, ev agent.AgentEvent) (messages.OutboundMessage, bo
 			kind = messages.ChoiceKindQuestion
 		}
 		card := &messages.Choice{
-			RequestID: permissionRequestID(chatID, req),
+			RequestID: permissionRequestID(chatID, asID, req),
 			Kind:      kind,
 			Title:     title,
 			Body:      permissionBody(req),
@@ -370,9 +380,15 @@ func permissionBody(req *agent.AgentPermissionRequest) string {
 // the key, so the click answers the request the card was raised
 // for; a bridge without keys gets a token that is unique to this
 // card and claims nothing.
-func permissionRequestID(chatID string, req *agent.AgentPermissionRequest) string {
-	if req.RequestID != "" {
-		return req.RequestID
+// permissionRequestID is the correlation token the card carries
+// back on click. A bridge that keys its pending requests supplies
+// the key, and the token scopes it to the AgentSession that holds
+// the request plus this one card; a bridge without a key, or a
+// caller that cannot name the session, gets a token that is unique
+// to this card and claims no request.
+func permissionRequestID(chatID, asID string, req *agent.AgentPermissionRequest) string {
+	if id := agent.KeyedChoiceRequestID(asID, req.RequestID); id != "" {
+		return id
 	}
 	return fmt.Sprintf("perm:%s:%d", chatID, time.Now().UnixNano())
 }

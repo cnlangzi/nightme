@@ -429,14 +429,10 @@ type permissionCall struct {
 	since  time.Time
 }
 
-// pendingRequestKey is the id a card carries for the inbound
-// request id. The prefix keeps the key apart from the chat's own
-// choice cards, which are claimed by request id.
+// pendingRequestKey is the key this bridge answers one inbound
+// request by.
 func pendingRequestKey(id json.RawMessage) string {
-	if len(id) == 0 {
-		return ""
-	}
-	return "acp:" + string(id)
+	return agent.PendingRequestKey(string(id))
 }
 
 // initializeParams / newSessionParams / promptParams / contentBlock /
@@ -1343,10 +1339,6 @@ func (d *driver) New(ctx context.Context) error {
 // coordinates the next-submit transition via the existing
 // KindPromptEnded / EventAgentDone handler.
 func (d *driver) Stop(ctx context.Context) error {
-	// A cancelled turn takes the requests it raised with it: the
-	// agent is no longer waiting for those answers, and a later
-	// click must not be applied to them.
-	d.clearPermissions("stop")
 	if d.transport == nil {
 		return agent.ErrNotSupported
 	}
@@ -1356,6 +1348,11 @@ func (d *driver) Stop(ctx context.Context) error {
 		// succession doesn't surface a spurious failure.
 		return nil
 	}
+
+	// The queue is dropped only once the agent has taken the cancel:
+	// a cancel that never lands leaves the turn — and the requests
+	// it raised — still live, and those clicks must keep answering
+	// their own request.
 
 	// The agent registers session/cancel as a notification, so the
 	// frame carries no id and nothing answers it. Sending a request
@@ -1369,6 +1366,7 @@ func (d *driver) Stop(ctx context.Context) error {
 		}); err != nil {
 			return fmt.Errorf("acp: stop: %w", err)
 		}
+		d.clearPermissions("stop")
 		return nil
 	}
 
@@ -1379,6 +1377,7 @@ func (d *driver) Stop(ctx context.Context) error {
 		SessionID: d.sessionID,
 	})
 	if err == nil {
+		d.clearPermissions("stop")
 		// The agent's normal event stream will deliver the
 		// settled state (tool_end / session_end / message_chunk
 		// end-of-stream depending on the agent's protocol
@@ -1395,7 +1394,12 @@ func (d *driver) Stop(ctx context.Context) error {
 	// session/cancel method. The pre-fix path was always
 	// SIGINT, so this preserves old behaviour for old agents
 	// rather than regressing them.
-	return d.transport.Signal(os.Interrupt)
+	if err := d.transport.Signal(os.Interrupt); err != nil {
+		return err
+	}
+	// The whole process is stopping: nothing will ever answer.
+	d.clearPermissions("stop")
+	return nil
 }
 
 // stopRPCTimeout bounds how long Stop() waits for the agent to

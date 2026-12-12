@@ -136,3 +136,26 @@ func TestAutoAllowSessionPermission_FallsBackToFIFO(t *testing.T) {
 		t.Fatalf("autoAllowSessionPermission on a keyless bridge: %v", err)
 	}
 }
+
+// TestKeyedChoiceRequestID_RoundTrip — the card id carries the
+// session and the bridge key, and a key containing colons survives.
+func TestKeyedChoiceRequestID_RoundTrip(t *testing.T) {
+	asID, key, ok := ParseKeyedChoiceRequestID(KeyedChoiceRequestID("as_1", "acp:7"))
+	if !ok || asID != "as_1" || key != "acp:7" {
+		t.Fatalf("round trip = (%q, %q, %v), want (as_1, acp:7, true)", asID, key, ok)
+	}
+	if _, _, ok := ParseKeyedChoiceRequestID(KeyedChoiceRequestID("as_1", `acp:"a:b"`)); !ok {
+		t.Fatal("a key containing colons did not survive")
+	}
+	if id := KeyedChoiceRequestID("as_1", "acp:7"); id == KeyedChoiceRequestID("as_1", "acp:7") {
+		t.Fatal("two cards for the same request got the same id")
+	}
+	if KeyedChoiceRequestID("", "acp:7") != "" || KeyedChoiceRequestID("as_1", "") != "" {
+		t.Fatal("an id was built without both parts")
+	}
+	for _, id := range []string{"perm:chat:1", "heal:as_1:acp:7", "acp:as_1", "acp:as_1:", "acp::1:acp:7"} {
+		if _, _, ok := ParseKeyedChoiceRequestID(id); ok {
+			t.Errorf("ParseKeyedChoiceRequestID(%q) claimed it", id)
+		}
+	}
+}

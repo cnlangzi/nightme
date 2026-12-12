@@ -179,13 +179,13 @@ mcode 的问卷（`ask_user_question`）走哪条通道，由客户端在 `initi
 
 `action: "decline"` 与残缺的 `accept` 的区别很重要：必答步骤缺答案时 mcode 的问卷校验会失败，整份问卷被 dismiss，**不会**退回权限通道。decline 是明确的拒绝，语义上比半份答案干净。
 
-**挂起请求按 id 应答**：bridge 把每个未应答的请求（`elicitation/create` 与 `session/request_permission`）连同它的 JSON-RPC id 记在挂起队列里，请求 id 的原文加 `acp:` 前缀就是这张卡的 `RequestID`。点击把 `RequestID` 原样带回，`SendPermissionFor(requestID, answer)` 只应答这一条，其余条目保持原有顺序；队列里没有这条时返回 `agent.ErrNoPendingRequest`，队列不变、不写任何帧。没有 JSON-RPC id 的 legacy 权限请求没有 key，卡片用合成的 `perm:<chatID>:<ts>`，点击沿用 FIFO（应答队首）。
+**挂起请求按 id 应答**：bridge 把每个未应答的请求（`elicitation/create` 与 `session/request_permission`）连同它的 JSON-RPC id 记在挂起队列里，请求 id 的原文加 `acp:` 前缀是该请求的 key。卡片的 `RequestID` 是 `acp:<asID>:<nonce>:<key>`：key 只在一条 bridge 连接内唯一，而各 channel 按 `RequestID` 索引在飞的卡片、chat 层也要知道是哪条 AgentSession 持有这个请求，所以卡片 id 带上 AgentSession 与一个每卡唯一的 nonce，key 原样放在最后一段。点击把 `RequestID` 原样带回，chat 层据此找到那条 AgentSession，`SendPermissionFor(requestID, answer)` 只应答这一条，其余条目保持原有顺序；队列里没有这条时返回 `agent.ErrNoPendingRequest`，队列不变、不写任何帧。没有 JSON-RPC id 的 legacy 权限请求没有 key，卡片用合成的 `perm:<chatID>:<ts>`，点击沿用 FIFO（应答队首）。
 
 **点击命中已失效的请求**：nightme 在聊天里提示用户"这份问卷已不再等待作答"，并把"问卷原文（问句与选项文案）+ 我的选择"作为一条普通用户消息入队转给 agent —— 答案不丢，agent 也看得懂自己在问什么。转发消息走正常入队路径（`QueueUserMessage` + `TryFlush`），不进 driver。
 
-**四个清理点**：`/stop`（driver `Stop`）、`/new`（driver `New`）、driver `Close`、prompt 响应 `stopReason == "cancelled"`。清理 = 丢弃全部挂起条目，**不**写任何应答帧。正常 `end_turn` 不清理：mcode 的 `ask_user` 会立刻返回 tool result（`waiting_for_user`），问卷可以跨 turn 存活。
+**四个清理点**：`/stop`（driver `Stop`）、`/new`（driver `New`）、driver `Close`、prompt 响应 `stopReason == "cancelled"`。清理 = 丢弃全部挂起条目，**不**写任何应答帧。`/stop` 只在 cancel 被接受之后清理（notification 发出、request 应答、或 SIGINT 兜底成功）：cancel 没落地时 turn 与它挂起的请求都还活着，那些点击必须继续应答自己的请求。正常 `end_turn` 不清理：mcode 的 `ask_user` 会立刻返回 tool result（`waiting_for_user`），问卷可以跨 turn 存活。
 
-**超时自愈**：chat 层每 30 秒读一次 driver 的 `PendingRequests()`；某条挂起超过 `session.pending_request_timeout_min`（默认 30 分钟，env `NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN`）时发一张 chat 级确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）→ `TryFlush` 链路重启会话并冲掉积压消息；点 `Not now` 则不再发卡。bridge 活着、`Ping` 正常，所以 stall 探测看不到这种故障，自愈是独立信号。
+**超时自愈**：chat 层每 30 秒读一次 driver 的 `PendingRequests()`；某条挂起超过 `session.pending_request_timeout_min`（默认 30 分钟，env `NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN`）时发一张 chat 级确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 先确认 bridge 的挂起队列里确实还有这条请求（卡片是上一轮轮询发的，题目可能已经答完），然后只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）→ `TryFlush` 链路重启会话并冲掉积压消息；点 `Not now` 则不再发卡。bridge 活着、`Ping` 正常，所以 stall 探测看不到这种故障，自愈是独立信号。
 
 **通道二：权限（回落路径）**
 

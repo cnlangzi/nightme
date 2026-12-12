@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
+	"github.com/cnlangzi/nightme/internal/agentsession/agentstest"
 	"github.com/cnlangzi/nightme/internal/messages"
 )
 
@@ -79,6 +80,12 @@ func (d *pendingFakeDriver) sentText() string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+func (d *pendingFakeDriver) answeredByKey() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.byKey...)
 }
 
 func (d *pendingFakeDriver) isClosed() bool {
@@ -156,6 +163,30 @@ func newPendingChat(t *testing.T) (*ChatSession, *pendingSpawner, *testEmitter) 
 	return cs, sp, em
 }
 
+// newPendingChatWithManager is newPendingChat through a Manager, for
+// the paths that are Manager methods.
+func newPendingChatWithManager(t *testing.T) (*Manager, *ChatSession, *pendingSpawner, *testEmitter) {
+	t.Helper()
+	sp := &pendingSpawner{}
+	em := &testEmitter{}
+	mgr := NewManager().WithSpawner(sp).WithEmitter(em)
+	cs, err := mgr.GetOrCreate("chat-pending-mgr", "fake")
+	if err != nil {
+		t.Fatalf("GetOrCreate: %v", err)
+	}
+	if err := cs.SetSelectedCwd("/tmp/ws"); err != nil {
+		t.Fatalf("SetSelectedCwd: %v", err)
+	}
+	if err := cs.SetSelectedAgent("fake"); err != nil {
+		t.Fatalf("SetSelectedAgent: %v", err)
+	}
+	if _, err := cs.LookupSelectedAgentSession(); err != nil {
+		t.Fatalf("LookupSelectedAgentSession: %v", err)
+	}
+	cs.AttachPendingSubscriptions()
+	return mgr, cs, sp, em
+}
+
 func overdueRequest() agent.PendingRequest {
 	return agent.PendingRequest{
 		ID:    "acp:1",
@@ -224,8 +255,18 @@ func TestCheckPendingRequests_RaisesOneConfirmationCard(t *testing.T) {
 func TestCheckPendingRequests_CardBudget(t *testing.T) {
 	cs, sp, em := newPendingChat(t)
 	sp.current().setPending(overdueRequest())
+
+	now := time.Now()
+	// Polling does not stack cards: the second one waits for the
+	// first to have had the same window the request had.
 	for i := 0; i < 3; i++ {
-		cs.CheckPendingRequests(time.Now())
+		cs.CheckPendingRequests(now)
+	}
+	if cards := confirmationCards(em); len(cards) != 1 {
+		t.Fatalf("cards = %d, want the first one only", len(cards))
+	}
+	for i := 1; i <= 3; i++ {
+		cs.CheckPendingRequests(now.Add(time.Duration(i) * cs.pendingRequestThreshold()))
 	}
 	if cards := confirmationCards(em); len(cards) != maxHealCardsPerRequest {
 		t.Fatalf("cards = %d, want %d", len(cards), maxHealCardsPerRequest)
@@ -399,5 +440,54 @@ func TestAnswerHealRequest_UnknownOptionDoesNotRestart(t *testing.T) {
 	cs.CheckPendingRequests(time.Now())
 	if cards := confirmationCards(em); len(cards) != 1 {
 		t.Fatalf("cards = %d, want no further card", len(cards))
+	}
+}
+
+// TestSendPermissionFor_AnswersTheSessionTheCardNames pins the
+// routing: a chat can hold several sessions and only one is
+// selected, so the click is answered by the session whose card it
+// is — never by the selected one that happens to hold the same key.
+func TestSendPermissionFor_AnswersTheSessionTheCardNames(t *testing.T) {
+	mgr, cs, sp, _ := newPendingChatWithManager(t)
+	background := newPendingFakeDriver()
+	background.setPending(overdueRequest())
+	other := NewAgentSession("as_background", cs.ID, "other", "/tmp/other", nil)
+	agentstest.SetHandle(other, background.live())
+	agentstest.SetStatus(other, StatusRunning)
+	cs.attachAgentSession(other)
+	sp.current().setPending(overdueRequest())
+
+	if err := mgr.SendPermissionFor(cs.ChatID, other.ID, "acp:1", "yes"); err != nil {
+		t.Fatalf("SendPermissionFor: %v", err)
+	}
+	if got := background.answeredByKey(); len(got) != 1 || got[0] != "acp:1=yes" {
+		t.Fatalf("background answers = %v, want the named session answered", got)
+	}
+	if got := sp.current().answeredByKey(); len(got) != 0 {
+		t.Fatalf("selected session answers = %v, want none", got)
+	}
+}
+
+// TestAnswerHealRequest_AnsweredRequestDoesNotRestart — the card was
+// raised on an earlier poll; if the request has been answered since,
+// restarting would kill a healthy session.
+func TestAnswerHealRequest_AnsweredRequestDoesNotRestart(t *testing.T) {
+	cs, sp, em := newPendingChat(t)
+	sp.current().setPending(overdueRequest())
+	cs.CheckPendingRequests(time.Now())
+	card := confirmationCards(em)[0]
+
+	// The user answers the questionnaire before clicking the
+	// confirmation card.
+	sp.current().setPending()
+
+	if !cs.AnswerHealRequest(card.RequestID, HealOptionRestart) {
+		t.Fatal("AnswerHealRequest did not claim the click")
+	}
+	if sp.current().isClosed() {
+		t.Fatal("a healthy session was restarted")
+	}
+	if !strings.Contains(replies(em), "has been answered") {
+		t.Errorf("replies = %q, want the user told nothing was restarted", replies(em))
 	}
 }

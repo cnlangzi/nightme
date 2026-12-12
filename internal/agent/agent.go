@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -298,6 +300,60 @@ type PendingRequest struct {
 	Action string
 	// Since is when the bridge queued the request.
 	Since time.Time
+}
+
+// PendingRequestKeyPrefix namespaces the key a bridge answers one
+// inbound request by.
+const PendingRequestKeyPrefix = "acp:"
+
+// PendingRequestKey is the key a bridge answers one inbound request
+// by, built from the raw id of the request frame. Empty for a
+// request the bridge cannot key.
+func PendingRequestKey(rawID string) string {
+	if rawID == "" {
+		return ""
+	}
+	return PendingRequestKeyPrefix + rawID
+}
+
+// KeyedChoiceRequestID is the id a card carries for a keyed pending
+// request.
+//
+// A bridge key identifies a request within one bridge handle, which
+// is narrower than what the id has to do: the channels index their
+// in-flight cards by it across every chat, and the chat layer has to
+// know which AgentSession holds the request. The id therefore
+// carries the AgentSession and a per-card nonce around the key, and
+// the key itself travels unchanged in the last segment.
+//
+// Empty when either part is missing — a caller that has no
+// AgentSession must fall back to an id that claims no request.
+func KeyedChoiceRequestID(asID, key string) string {
+	if asID == "" || key == "" {
+		return ""
+	}
+	return PendingRequestKeyPrefix + asID + ":" +
+		strconv.FormatInt(time.Now().UnixNano(), 10) + ":" + key
+}
+
+// ParseKeyedChoiceRequestID splits a card id back into the
+// AgentSession that holds the request and the key the bridge
+// answers it by. The key is the remainder, so a key containing
+// colons survives.
+func ParseKeyedChoiceRequestID(requestID string) (asID, key string, ok bool) {
+	rest, found := strings.CutPrefix(requestID, PendingRequestKeyPrefix)
+	if !found {
+		return "", "", false
+	}
+	asID, rest, found = strings.Cut(rest, ":") // an AgentSession id never contains a colon
+	if !found || asID == "" {
+		return "", "", false
+	}
+	_, key, found = strings.Cut(rest, ":") // the nonce, then the key
+	if !found || asID == "" || key == "" {
+		return "", "", false
+	}
+	return asID, key, true
 }
 
 // AgentPermissionSettled is the payload for EventAgentPermissionSettled.

@@ -4893,6 +4893,11 @@ func (a *Adapter) handleOptCardAction(
 	}
 
 	card := a.getOptCard(botMsgID)
+	// The click path rewrites the stored card in place, and a
+	// concurrent click on the same card rewrites it too; the
+	// snapshot the inbound action carries is copied under the
+	// adapter lock, so it is the card as the user saw it.
+	snapshot := a.snapshotOptCard(botMsgID)
 	question := currentQuestion(card, a.getWizard(botMsgID))
 	multi := question != nil && question.Multi
 	if multi || multiSubmit {
@@ -4932,6 +4937,7 @@ func (a *Adapter) handleOptCardAction(
 			Action: &messages.ActionPayload{
 				RequestID: requestID,
 				Option:    inboundOption,
+				Card:      snapshot,
 			},
 		}
 		select {
@@ -5326,6 +5332,17 @@ func (a *Adapter) getOptCard(msgID string) *messages.Choice {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.optCards[msgID]
+}
+
+// snapshotOptCard returns a copy of the stored card, taken under the
+// adapter lock so a concurrent click cannot tear it.
+func (a *Adapter) snapshotOptCard(msgID string) *messages.Choice {
+	if a == nil || msgID == "" {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return cloneChoice(a.optCards[msgID])
 }
 
 func (a *Adapter) takeOptCard(msgID string) *messages.Choice {

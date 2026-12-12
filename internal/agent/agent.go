@@ -18,8 +18,12 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -264,6 +268,16 @@ type AgentPermissionRequest struct {
 	// bad-response).
 	Kind string
 
+	// RequestID identifies this one request among the ones a
+	// bridge still owes the agent. A bridge that can answer a
+	// specific request sets it and the channel carries it back
+	// on the click, so a card is answered against the request it
+	// was raised for instead of whatever the bridge happens to
+	// hold at the head of its queue. Empty means the bridge has
+	// no per-request key: the click falls back to the bridge's
+	// own ordering.
+	RequestID string
+
 	// ResponseCh receives the user's selected option string. Buffer 1,
 	// non-blocking — the Bridge reads it once and proceeds.
 	ResponseCh chan string
@@ -273,6 +287,101 @@ const (
 	PermissionKindApproval = "approval"
 	PermissionKindQuestion = "question"
 )
+
+// PendingRequest is one request a bridge received from the agent
+// and has not answered yet.
+type PendingRequest struct {
+	// ID is the key the bridge answers this request by — the
+	// same value as AgentPermissionRequest.RequestID. Empty for
+	// a request the bridge cannot key.
+	ID string
+	// Kind is PermissionKindApproval or PermissionKindQuestion.
+	Kind string
+	// Tool / Action describe the request the way the card did.
+	Tool   string
+	Action string
+	// Since is when the bridge queued the request.
+	Since time.Time
+}
+
+// PendingRequestKeyPrefix namespaces the key a bridge answers one
+// inbound request by.
+const PendingRequestKeyPrefix = "acp:"
+
+// PendingRequestKey is the key a bridge answers one inbound request
+// by, built from the raw id of the request frame. Empty for a
+// request the bridge cannot key.
+func PendingRequestKey(rawID string) string {
+	if rawID == "" {
+		return ""
+	}
+	return PendingRequestKeyPrefix + rawID
+}
+
+// cardNonceSeq numbers the nonces of one process run.
+var cardNonceSeq atomic.Uint64
+
+// cardNonceRun tells the nonces of this run apart from those of an
+// earlier run, so a card rendered before a restart cannot share an
+// id with one rendered after it.
+var cardNonceRun = func() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// The counter keeps the nonces of this run apart; the
+		// prefix only has to tell two runs apart.
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}()
+
+// CardNonce mints the part of a card id that tells two cards apart.
+//
+// The wall clock cannot do this: its resolution is a millisecond on
+// Windows and a microsecond on macOS, so two cards raised inside one
+// tick would carry the same id and overwrite each other in a
+// channel's in-flight map.
+func CardNonce() string {
+	return cardNonceRun + "-" + strconv.FormatUint(cardNonceSeq.Add(1), 16)
+}
+
+// KeyedChoiceRequestID is the id a card carries for a keyed pending
+// request.
+//
+// A bridge key identifies a request within one bridge handle, which
+// is narrower than what the id has to do: the channels index their
+// in-flight cards by it across every chat, and the chat layer has to
+// know which AgentSession holds the request. The id therefore
+// carries the AgentSession and a per-card nonce around the key, and
+// the key itself travels unchanged in the last segment.
+//
+// Empty when either part is missing — a caller that has no
+// AgentSession must fall back to an id that claims no request.
+func KeyedChoiceRequestID(asID, key string) string {
+	if asID == "" || key == "" {
+		return ""
+	}
+	return PendingRequestKeyPrefix + asID + ":" + CardNonce() + ":" + key
+}
+
+// ParseKeyedChoiceRequestID splits a card id back into the
+// AgentSession that holds the request and the key the bridge
+// answers it by. The key is the remainder, so a key containing
+// colons survives.
+func ParseKeyedChoiceRequestID(requestID string) (asID, key string, ok bool) {
+	rest, found := strings.CutPrefix(requestID, PendingRequestKeyPrefix)
+	if !found {
+		return "", "", false
+	}
+	asID, rest, found = strings.Cut(rest, ":") // an AgentSession id never contains a colon
+	if !found || asID == "" {
+		return "", "", false
+	}
+	_, key, found = strings.Cut(rest, ":") // the nonce, then the key
+	if !found || asID == "" || key == "" {
+		return "", "", false
+	}
+	return asID, key, true
+}
 
 // AgentPermissionSettled is the payload for EventAgentPermissionSettled.
 // Outcome uses the host vocabulary (allowed-once / rejected / answered /
@@ -983,6 +1092,36 @@ func (a *Agent) SendPermission(resp string) error {
 	return a.driver.SendPermission(resp)
 }
 
+// SendPermissionFor answers the one pending request the card was
+// raised for, identified by the RequestID the bridge stamped on the
+// event. The other pending requests keep their place.
+//
+// Returns ErrNoPendingRequest when the bridge holds no request
+// under that key — the caller must not fall back to SendPermission
+// then, or the answer would be applied to a different request.
+// Bridges that cannot answer by key return ErrNotSupported.
+func (a *Agent) SendPermissionFor(requestID, answer string) error {
+	d, ok := a.driver.(interface {
+		SendPermissionFor(requestID, answer string) error
+	})
+	if !ok {
+		return ErrNotSupported
+	}
+	return d.SendPermissionFor(requestID, answer)
+}
+
+// PendingRequests returns the requests the bridge still owes the
+// agent, oldest first. nil for a bridge that keeps no queue.
+func (a *Agent) PendingRequests() []PendingRequest {
+	d, ok := a.driver.(interface {
+		PendingRequests() []PendingRequest
+	})
+	if !ok {
+		return nil
+	}
+	return d.PendingRequests()
+}
+
 // New resets the conversation context on the running session.
 // The underlying process (or transport, for long-lived bridges)
 // stays alive. Events() stays open. PID stays the same.
@@ -1571,6 +1710,12 @@ var (
 	// success and a real error on failure. The sentinel is only
 	// for "operation is not implemented on this bridge".
 	ErrNotSupported = errors.New("agent: operation not supported on this bridge")
+
+	// ErrNoPendingRequest is returned by SendPermissionFor when the
+	// bridge holds no unanswered request under the requested key.
+	// The bridge's queue is untouched, and the caller must not
+	// answer some other request in its place.
+	ErrNoPendingRequest = errors.New("agent: no such pending request")
 
 	// ErrResumeUnhealthy is returned by bridges (notably
 	// claudecode) when Start was called with a SessionID that the

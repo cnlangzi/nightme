@@ -89,6 +89,10 @@ session:
   output_chunk_size: 4096        # bytes
   output_flush_interval_ms: 200  # milliseconds
 
+  # How long a permission / questionnaire request may stay
+  # unanswered before the chat offers to restart the session.
+  pending_request_timeout_min: 30  # minutes
+
 logging:
   # One of debug, info, warn, error (case-insensitive).
   level: "info"

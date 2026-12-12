@@ -449,6 +449,87 @@ func (m *Manager) SendPermission(chatID, option string) error {
 	return h.SendPermission(option)
 }
 
+// SendPermissionFor answers the pending request the clicked card was
+// raised for, leaving the agent's other pending requests alone.
+//
+// The card names the AgentSession that holds the request — a chat
+// can have several sessions, and only one of them is selected — and
+// the key the bridge answers that request by.
+//
+// A session that is gone, or that has no live bridge, has no pending
+// request to answer either: the click is stale and reports
+// agent.ErrNoPendingRequest so the caller can keep the user's answer
+// instead of dropping it.
+func (m *Manager) SendPermissionFor(chatID, asID, requestID, option string) error {
+	if m == nil {
+		return errors.New("chatsession: manager is nil")
+	}
+	cs := m.Get(chatID)
+	if cs == nil {
+		return fmt.Errorf("chatsession: no chat %s", chatID)
+	}
+	as := cs.LookupAS(asID)
+	if as == nil {
+		return agent.ErrNoPendingRequest
+	}
+	h := as.Handle()
+	if h == nil {
+		return agent.ErrNoPendingRequest
+	}
+	return h.SendPermissionFor(requestID, option)
+}
+
+// ForwardStaleAnswer keeps an answer whose request is gone: the user
+// is told, and the questionnaire plus the answer are queued for the
+// agent as an ordinary message.
+func (m *Manager) ForwardStaleAnswer(chatID, requestID, option string, card *messages.Choice) {
+	if m == nil {
+		return
+	}
+	cs := m.Get(chatID)
+	if cs == nil {
+		slog.Default().Warn("chatsession: stale answer for a chat that does not exist",
+			"chat_id", chatID, "request_id", requestID)
+		return
+	}
+	cs.forwardStaleAnswer(requestID, option, card)
+}
+
+// AnswerHealRequest handles a click on a session-restart
+// confirmation card. It reports whether the click was one.
+func (m *Manager) AnswerHealRequest(chatID, requestID, option string) bool {
+	if m == nil {
+		return false
+	}
+	cs := m.Get(chatID)
+	if cs == nil {
+		return false
+	}
+	return cs.AnswerHealRequest(requestID, option)
+}
+
+// WithPendingRequestTimeout sets, for every existing and future
+// chat, how long a bridge may hold an unanswered request before the
+// user is offered a session restart. A non-positive value restores
+// the default.
+func (m *Manager) WithPendingRequestTimeout(d time.Duration) *Manager {
+	m.mu.Lock()
+	for _, cs := range m.sessions {
+		if cs != nil {
+			cs.WithPendingRequestTimeout(d)
+		}
+	}
+	prev := m.onCreate
+	m.onCreate = func(cs *ChatSession) {
+		cs.WithPendingRequestTimeout(d)
+		if prev != nil {
+			prev(cs)
+		}
+	}
+	m.mu.Unlock()
+	return m
+}
+
 // AnswerChoice hands the answer of an interactive choice to the
 // handler the chat installed.
 //

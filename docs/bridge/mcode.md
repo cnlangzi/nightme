@@ -179,6 +179,14 @@ mcode 的问卷（`ask_user_question`）走哪条通道，由客户端在 `initi
 
 `action: "decline"` 与残缺的 `accept` 的区别很重要：必答步骤缺答案时 mcode 的问卷校验会失败，整份问卷被 dismiss，**不会**退回权限通道。decline 是明确的拒绝，语义上比半份答案干净。
 
+**挂起请求按 id 应答**：bridge 把每个未应答的请求（`elicitation/create` 与 `session/request_permission`）连同它的 JSON-RPC id 记在挂起队列里，请求 id 的原文加 `acp:` 前缀是该请求的 key。卡片的 `RequestID` 是 `acp:<asID>:<nonce>:<key>`：key 只在一条 bridge 连接内唯一，而各 channel 按 `RequestID` 索引在飞的卡片、chat 层也要知道是哪条 AgentSession 持有这个请求，所以卡片 id 带上 AgentSession 与一个每卡唯一的 nonce，key 原样放在最后一段。点击把 `RequestID` 原样带回，chat 层据此找到那条 AgentSession，`SendPermissionFor(requestID, answer)` 只应答这一条，其余条目保持原有顺序；队列里没有这条时返回 `agent.ErrNoPendingRequest`，队列不变、不写任何帧。没有 JSON-RPC id 的 legacy 权限请求没有 key，卡片用合成的 `perm:<chatID>:<nonce>`，点击沿用 FIFO（应答队首）。
+
+**点击命中已失效的请求**：nightme 在聊天里提示用户"这份问卷已不再等待作答"，并把"问卷原文（问句与选项文案）+ 我的选择"作为一条普通用户消息入队转给 agent —— 答案不丢，agent 也看得懂自己在问什么。转发消息走正常入队路径（`QueueUserMessage` + `TryFlush`），不进 driver。
+
+**四个清理点**：`/stop`（driver `Stop`）、`/new`（driver `New`）、driver `Close`、prompt 响应 `stopReason == "cancelled"`。清理 = 丢弃全部挂起条目，**不**写任何应答帧。`/stop` 只在 cancel 被接受之后清理（notification 发出、request 应答、或 SIGINT 兜底成功）：cancel 没落地时 turn 与它挂起的请求都还活着，那些点击必须继续应答自己的请求。正常 `end_turn` 不清理：mcode 的 `ask_user` 会立刻返回 tool result（`waiting_for_user`），问卷可以跨 turn 存活。
+
+**超时自愈**：chat 层每 30 秒读一次 driver 的 `PendingRequests()`；某条挂起超过 `session.pending_request_timeout_min`（默认 30 分钟，env `NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN`）时发一张 chat 级确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 先确认 bridge 的挂起队列里确实还有这条请求（卡片是上一轮轮询发的，题目可能已经答完），然后只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）→ `TryFlush` 链路重启会话并冲掉积压消息；点 `Not now` 则不再发卡。bridge 活着、`Ping` 正常，所以 stall 探测看不到这种故障，自愈是独立信号。
+
 **通道二：权限（回落路径）**
 
 `elicitation/create` 本身抛异常（bridge 答不了、答成 error）时，mcode 退回权限通道：
@@ -314,7 +322,9 @@ handler 认领两个 method：`elicitation/create`（应答）与 `elicitation/c
 
 卡片本身：`Tool: "AskUserQuestion"`、`Kind: question`、`Action` = 请求的 `message`、`Options` = 第一题的选项文案。
 
-**应答编码**：`SendPermission` 收到的答案有两种形态。
+**挂起请求与应答**：`askUser` 把在飞的 `elicitation/create` 请求连同它的 JSON-RPC id 记进通用 acp 层的挂起队列，并把这个 id（加 `acp:` 前缀）写进事件的 `AgentPermissionRequest.RequestID`，卡片原样带上。点击回来时走 `SendPermissionFor(requestID, answer)`：按 id 找到那一条、只应答它、其余条目保持顺序；队列里没有这条时返回 `agent.ErrNoPendingRequest` 且不写任何帧，chat 层据此提示用户并把答案作为普通消息转发（见「挂起请求按 id 应答」）。`SendPermission`（FIFO）保留给没有 id 的 legacy 请求与升级前渲染的旧卡片。无人值守的一次性 turn 也按事件里的 `RequestID` 应答。
+
+**应答编码**：答案有两种形态。
 
 - **批量**（聊天通道的多题向导发的 `nm-q:` 载荷）：逐题取值，选项文案映射回 option id，自由文本写进该题的伴随属性。没作答的题不进 `content`。
 - **单值**：无人值守的一次性 turn 由通用 `RunSession` 自动放行，回传的是卡片第一题的第一个选项 —— 这意味着"每题取第一个选项"，因为 elicitation 的 schema 不带 `recommended` 标记，schema 顺序里的第一个选项是唯一可用的默认值。回传的若是别的选项文案，就答它所属的那一题。
@@ -322,6 +332,8 @@ handler 认领两个 method：`elicitation/create`（应答）与 `elicitation/c
 **必答步骤缺答案 → decline**：残缺的 accept 会被 mcode 的问卷校验拒绝并 dismiss 整份问卷，且**不会**退回权限通道；decline 是明确的拒绝。
 
 **答不了 → JSON-RPC error**：`mode` 不是 `form`、params 解析失败、`properties` 为空、拿不到问题卡，这四种情况用 error 应答 —— error 让 mcode 退回权限通道（与声明能力之前的行为一致），decline 则会直接结束 turn。
+
+**挂起队列的清理点**：`/stop`（`Stop`）、`/new`（`New`）、`Close`、prompt 响应 `stopReason == "cancelled"` 四个点丢弃全部挂起条目，不写任何应答帧；正常 `end_turn` 不清理。
 
 ---
 
@@ -336,7 +348,7 @@ handler 认领两个 method：`elicitation/create`（应答）与 `elicitation/c
 | usage | `usage_update` 或 prompt 响应；`cacheReadInputTokens` | **只在 prompt 响应里**；字段名不同，`cachedReadTokens` **不被映射** |
 | vendor 扩展 | 走 generic fallback | `initialize._meta["minimax-code/extensions"]` 里广告的 `mcode/session/*` 方法与通知、以及 mcode 自己发的 `available_commands_update` sessionUpdate，都被**安全忽略**（未知的 sessionUpdate kind 走 fallback 的 default 分支，未知的 JSON-RPC method 回一句 -32601） |
 | 问卷（elicitation） | 通用层不认这个 method | bridge 声明 `elicitation.form` 并装 `MethodHandler` 应答 `elicitation/create`：一次请求带全部步骤，映射成一张问题卡；答不了时用 JSON-RPC error 让 mcode 退回权限通道 |
-| stop 时的挂起权限请求 | 不应答（保持 pending） | 同样**不应答**。实测：挂起的权限请求不答、只发 cancel notification，prompt 一样以 `cancelled` 收尾，同一 session 的下一条 prompt 正常；用户在 `/stop` 之后点旧的权限卡片，迟到的应答也被容忍 |
+| stop 时的挂起权限请求 | 丢弃挂起条目，不写应答帧 | 同样**不应答**。实测：挂起的权限请求不答、只发 cancel notification，prompt 一样以 `cancelled` 收尾，同一 session 的下一条 prompt 正常；nightme 本地同时清空挂起队列，`/stop` 之后点旧卡片会走「答案转发」而不是应答 |
 | 进程模型 | — | **一进程一连接**（与 nightme 每 session 一进程一致） |
 | Node | — | `>=22.19 <23 \|\| >=24 <27` |
 
@@ -400,8 +412,8 @@ bridge 原样转述到聊天，不做登录流程 —— 与 copilot 同一先�
 | nightme 重启 / session 重生后恢复 | 通用 bridge 优先 `session/resume`；mcode 声明了 `loadSession`，resume 失败可回落 `session/load`；两者都失败返回 `agent.ErrResumeUnhealthy`，不静默新开 session |
 | resume 时 cwd 与持久化 session 的 workspace 不一致 | mcode 回 `-32602 Invalid params: Requested cwd does not match the persisted session workspace: …`，bridge 归为 `ErrResumeUnhealthy` 上抛 |
 | 有活跃 prompt 时再发 prompt | 通用 bridge 的 `ErrTurnBusy` 守卫拦截；mcode 侧的 `-32602 A prompt is already active for this session.` 不应被触发 |
-| `/stop` 时有挂起的权限请求 | 只发 `session/cancel` notification，不应答该权限请求；prompt 以 `cancelled` 收尾，session 可继续 |
-| `/stop` 之后用户点击旧的权限卡片 | 迟到的应答被 mcode 容忍；nightme 不需要清本地 pending permission 队列 |
+| `/stop` 时有挂起的权限请求 | 只发 `session/cancel` notification，不应答该权限请求；prompt 以 `cancelled` 收尾，session 可继续；本地挂起队列同时清空 |
+| `/stop` 之后用户点击旧的权限卡片 | 挂起队列已清空，按 id 找不到这条请求：聊天里提示用户，并把「问卷原文 + 我的选择」作为普通消息转发给 agent |
 | 无活跃 turn 时发 cancel | 无害；`Stop()` 在 `sessionID` 为空时仍是 no-op |
 | mcode 不再认 `session/cancel` 时 | `/stop` 在本地仍显示成功（`/stop` 先本地 `EndPrompt`），但 agent 侧 turn 会继续跑完；这是接受的代价，不加超时探测 |
 | mcode 在 PTY 下往 stderr 写日志 | 通用 readPump 跳过非 JSON 行 |
@@ -409,7 +421,7 @@ bridge 原样转述到聊天，不做登录流程 —— 与 copilot 同一先�
 | 问卷的必答步骤缺答案 | 应答 `{"action":"decline"}`，不送残缺的 accept |
 | 用户跳过非必答步骤 | 该题不进 `content` |
 | 无人值守的一次性 turn 遇到问卷 | 每题取第一个选项；必答步骤既无选项也无自由文本时 decline |
-| 问卷挂起时 `/stop` | 与挂起的权限请求一致：不应答该 elicitation 请求，mcode 侧的 cancellationSignal 会 dismiss 问卷 |
+| 问卷挂起时 `/stop` | 与挂起的权限请求一致：不应答该 elicitation 请求，本地丢弃这条挂起条目，mcode 侧的 cancellationSignal 会 dismiss 问卷 |
 
 ---
 

@@ -418,6 +418,21 @@ type permissionCall struct {
 	legacy  bool
 	encode  func(answer string) (any, error)
 	answers map[string]struct{}
+	// key is the id the card carries and the click comes back
+	// with; empty for a legacy request that has no JSON-RPC id.
+	key string
+	// kind / tool / action describe the request for
+	// PendingRequests.
+	kind   string
+	tool   string
+	action string
+	since  time.Time
+}
+
+// pendingRequestKey is the key this bridge answers one inbound
+// request by.
+func pendingRequestKey(id json.RawMessage) string {
+	return agent.PendingRequestKey(string(id))
 }
 
 // initializeParams / newSessionParams / promptParams / contentBlock /
@@ -1043,6 +1058,8 @@ func (d *driver) translatePromptResponse(raw json.RawMessage) {
 		// succeed. Emit Error so the runtime can render a
 		// "turn cancelled" footer instead of a normal
 		// completed card.
+		// The turn is over, and with it every request it raised.
+		d.clearPermissions("prompt_cancelled")
 		// Flush built-in buffers first, then bridge-specific buffers
 		// so a cancelled turn does not silently drop trailing fragments.
 		d.flushTextBuffers()
@@ -1139,8 +1156,83 @@ func (d *driver) SendPermission(response string) error {
 	}
 	call := d.permissions[0]
 	d.permissions = d.permissions[1:]
+	queueLen := len(d.permissions)
 	d.permissionMu.Unlock()
+	slog.Info("acp: permission answered",
+		"session_id", d.sessionID, "request_id", call.key,
+		"queue_len", queueLen, "by", "fifo")
+	return d.answerPermission(call, response)
+}
 
+// SendPermissionFor answers the one pending request the card was
+// raised for and leaves every other entry in place.
+func (d *driver) SendPermissionFor(requestID, answer string) error {
+	d.permissionMu.Lock()
+	idx := -1
+	for i, call := range d.permissions {
+		if call.key != "" && call.key == requestID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		queueLen := len(d.permissions)
+		d.permissionMu.Unlock()
+		slog.Warn("acp: no pending permission request for id",
+			"session_id", d.sessionID, "request_id", requestID, "queue_len", queueLen)
+		return agent.ErrNoPendingRequest
+	}
+	call := d.permissions[idx]
+	d.permissions = append(d.permissions[:idx:idx], d.permissions[idx+1:]...)
+	queueLen := len(d.permissions)
+	d.permissionMu.Unlock()
+	slog.Info("acp: permission answered",
+		"session_id", d.sessionID, "request_id", call.key,
+		"queue_len", queueLen, "by", "id")
+	return d.answerPermission(call, answer)
+}
+
+// PendingRequests returns the unanswered requests, oldest first.
+func (d *driver) PendingRequests() []agent.PendingRequest {
+	d.permissionMu.Lock()
+	defer d.permissionMu.Unlock()
+	out := make([]agent.PendingRequest, 0, len(d.permissions))
+	for _, call := range d.permissions {
+		out = append(out, agent.PendingRequest{
+			ID:     call.key,
+			Kind:   call.kind,
+			Tool:   call.tool,
+			Action: call.action,
+			Since:  call.since,
+		})
+	}
+	return out
+}
+
+// clearPermissions drops every unanswered request without writing a
+// frame back: the agent side already moved on, and an answer to a
+// request it no longer waits for would be noise at best.
+func (d *driver) clearPermissions(reason string) {
+	d.permissionMu.Lock()
+	n := len(d.permissions)
+	keys := make([]string, 0, n)
+	for _, call := range d.permissions {
+		keys = append(keys, call.key)
+	}
+	d.permissions = nil
+	d.permissionMu.Unlock()
+	if n == 0 {
+		return
+	}
+	slog.Warn("acp: dropped pending permission requests",
+		"session_id", d.sessionID, "reason", reason,
+		"queue_len", n, "request_ids", keys)
+}
+
+// answerPermission writes the answer for one queued request. The
+// three wire shapes are the extension-method result, the legacy
+// permission_response, and the ACP outcome.
+func (d *driver) answerPermission(call permissionCall, response string) error {
 	if call.encode != nil {
 		result, err := call.encode(response)
 		if err != nil {
@@ -1195,6 +1287,8 @@ func (d *driver) New(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("bridge/acp: session/new: %w", err)
 	}
+	// The old conversation is gone; the requests it raised died with it.
+	d.clearPermissions("new")
 	// Re-arm connectedSent so emitConnected fires again with the
 	// new id. We reuse permissionMu (which already serializes
 	// connectedSent writes through setSessionID/emitConnected) as
@@ -1255,6 +1349,11 @@ func (d *driver) Stop(ctx context.Context) error {
 		return nil
 	}
 
+	// The queue is dropped only once the agent has taken the cancel:
+	// a cancel that never lands leaves the turn — and the requests
+	// it raised — still live, and those clicks must keep answering
+	// their own request.
+
 	// The agent registers session/cancel as a notification, so the
 	// frame carries no id and nothing answers it. Sending a request
 	// instead would draw a -32601 that the branch below reads as
@@ -1267,6 +1366,7 @@ func (d *driver) Stop(ctx context.Context) error {
 		}); err != nil {
 			return fmt.Errorf("acp: stop: %w", err)
 		}
+		d.clearPermissions("stop")
 		return nil
 	}
 
@@ -1277,6 +1377,7 @@ func (d *driver) Stop(ctx context.Context) error {
 		SessionID: d.sessionID,
 	})
 	if err == nil {
+		d.clearPermissions("stop")
 		// The agent's normal event stream will deliver the
 		// settled state (tool_end / session_end / message_chunk
 		// end-of-stream depending on the agent's protocol
@@ -1293,7 +1394,12 @@ func (d *driver) Stop(ctx context.Context) error {
 	// session/cancel method. The pre-fix path was always
 	// SIGINT, so this preserves old behaviour for old agents
 	// rather than regressing them.
-	return d.transport.Signal(os.Interrupt)
+	if err := d.transport.Signal(os.Interrupt); err != nil {
+		return err
+	}
+	// The whole process is stopping: nothing will ever answer.
+	d.clearPermissions("stop")
+	return nil
 }
 
 // stopRPCTimeout bounds how long Stop() waits for the agent to
@@ -1330,6 +1436,7 @@ func isMethodNotFound(err error) bool {
 func (d *driver) Close() error {
 	var err error
 	d.closeOnce.Do(func() {
+		d.clearPermissions("close")
 		// Closing the transport is the portable ACP shutdown
 		// operation. A JSON-RPC notification could block on an
 		// uncooperative PTY peer, so cleanup never waits for an
@@ -1543,9 +1650,22 @@ func (d *driver) askUser(req *agent.AgentPermissionRequest, encode func(answer s
 		req.Kind = agent.PermissionKindQuestion
 	}
 	id := append(json.RawMessage(nil), d.inboundMethodID...)
+	req.RequestID = pendingRequestKey(id)
 	d.permissionMu.Lock()
-	d.permissions = append(d.permissions, permissionCall{id: id, encode: encode})
+	d.permissions = append(d.permissions, permissionCall{
+		id:     id,
+		encode: encode,
+		key:    req.RequestID,
+		kind:   req.Kind,
+		tool:   req.Tool,
+		action: req.Action,
+		since:  time.Now(),
+	})
+	queueLen := len(d.permissions)
 	d.permissionMu.Unlock()
+	slog.Info("acp: permission queued",
+		"session_id", d.sessionID, "request_id", req.RequestID,
+		"queue_len", queueLen, "kind", req.Kind)
 	d.emit(agent.AgentEvent{Kind: agent.EventAgentPermission, Permission: req})
 	return true
 }
@@ -2238,16 +2358,29 @@ func (d *driver) handlePermission(id json.RawMessage, raw json.RawMessage) {
 	}
 	options, optionIDs, answers := splitPermissionOptions(params.Options)
 	d.permissionMu.Lock()
-	call := permissionCall{id: append(json.RawMessage(nil), id...), legacy: len(id) == 0}
+	call := permissionCall{
+		id:     append(json.RawMessage(nil), id...),
+		legacy: len(id) == 0,
+		key:    pendingRequestKey(id),
+		kind:   agent.PermissionKindApproval,
+		tool:   toolName,
+		action: params.Action,
+		since:  time.Now(),
+	}
 	if !call.legacy {
 		// The legacy path answers with permission_response and keeps
 		// its own vocabulary; only the ACP outcome carries option ids.
 		call.answers = answers
 	}
 	d.permissions = append(d.permissions, call)
+	queueLen := len(d.permissions)
 	d.permissionMu.Unlock()
+	slog.Info("acp: permission queued",
+		"session_id", d.sessionID, "request_id", call.key,
+		"queue_len", queueLen, "kind", call.kind)
 	d.emit(agent.AgentEvent{Kind: agent.EventAgentPermission, Permission: &agent.AgentPermissionRequest{
-		Tool: toolName, Action: params.Action, Options: options, OptionIDs: optionIDs, ResponseCh: make(chan string, 1),
+		Tool: toolName, Action: params.Action, Options: options, OptionIDs: optionIDs,
+		RequestID: call.key, ResponseCh: make(chan string, 1),
 	}})
 }
 

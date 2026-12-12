@@ -298,6 +298,11 @@ func WireRuntimeCallbacksAndRestore(
 		// which happens when the active AS is Shutdown (for /use this
 		// happens at daemon exit; for /kill, immediately).
 		go cs.PumpEvents(context.Background())
+
+		// Watch the requests the bridges still owe their agents: a
+		// session wedged on an unanswered one is alive, answers
+		// pings, and therefore invisible to the stall detector.
+		go cs.WatchPendingRequests(context.Background())
 	})
 	return nil // lazy restore via GetOrCreate → Bootstrap (docs/CHATSTORE.md)
 }

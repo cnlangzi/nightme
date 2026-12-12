@@ -236,13 +236,14 @@ func TestStop_CancelAsNotification_WriteFailureIsWrapped(t *testing.T) {
 }
 
 // TestStop_CancelAsNotification_LeavesPendingPermissionUnanswered
-// pins that a stop does not answer the permission request the agent
-// is still waiting on.
+// pins that a stop neither answers the permission request the agent
+// was waiting on nor keeps it around for a later click to answer.
 //
 // Answering it with a "cancelled" outcome is what the ACP spec
 // asks for, but on an agent that tracks "this session is waiting for
-// an answer" the next prompt then fails. The cancel notification
-// alone leaves the session usable.
+// an answer" the next prompt then fails. Dropping it instead leaves
+// the session usable and keeps a later click from being applied to
+// a request the cancelled turn already took with it.
 func TestStop_CancelAsNotification_LeavesPendingPermissionUnanswered(t *testing.T) {
 	log := &wireLog{}
 	a, _, server := newStubDriver(t, log)
@@ -284,10 +285,11 @@ func TestStop_CancelAsNotification_LeavesPendingPermissionUnanswered(t *testing.
 		}
 	}
 
-	// The pending permission survived the stop — the chat layer can
-	// still answer it (a late answer is tolerated by the agent).
-	if err := a.SendPermission("allow-once"); err != nil {
-		t.Errorf("SendPermission after Stop = %v; want nil (the pending request was not consumed)", err)
+	// The pending permission is gone with the cancelled turn, so a
+	// late click cannot answer it — or, worse, answer some other
+	// request that arrived since.
+	if err := a.SendPermissionFor("acp:77", "allow-once"); !errors.Is(err, agent.ErrNoPendingRequest) {
+		t.Errorf("SendPermissionFor after Stop = %v; want agent.ErrNoPendingRequest", err)
 	}
 }
 

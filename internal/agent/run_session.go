@@ -327,6 +327,16 @@ func autoAllowSessionPermission(a *Agent, ev AgentEvent) error {
 	} else if len(ev.Permission.Options) > 0 && ev.Permission.Options[0] != "" {
 		resp = ev.Permission.Options[0]
 	}
+	// Answer the request this event was raised for, so a request the
+	// bridge still owes the agent is not consumed by another one.
+	// A bridge without per-request answering falls back to its own
+	// ordering.
+	if id := ev.Permission.RequestID; id != "" {
+		err := a.SendPermissionFor(id, resp)
+		if !errors.Is(err, ErrNotSupported) {
+			return err
+		}
+	}
 	return a.SendPermission(resp)
 }
 

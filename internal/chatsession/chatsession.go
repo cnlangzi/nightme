@@ -228,6 +228,17 @@ type ChatSession struct {
 	// removal of a handler does not take a newer one with it.
 	choiceGen int
 
+	// pendingRequestTimeout is how long a bridge may hold an
+	// unanswered request before the chat offers to restart the
+	// session. Guarded by mu. See pending_heal.go.
+	pendingRequestTimeout time.Duration
+
+	// healEpisodes tracks, per unanswered request, how many
+	// confirmation cards were raised and whether the user declined.
+	// Guarded by healMu. See pending_heal.go.
+	healMu       sync.Mutex
+	healEpisodes map[string]*healEpisode
+
 	// Currently active AgentSession (pointer into pool). nil means
 	// no active session (ChatSession exists but no /cwd + /use yet).
 	selectedAS *AgentSession
@@ -398,7 +409,8 @@ func New(chatID, primaryAgent string) (*ChatSession, error) {
 		// tracker decides whether to fire an OutHeartbeat to the
 		// channel so the receipt card can show the live "agent is
 		// working" header.
-		heartbeat: NewHeartbeatTracker(DefaultHeartbeatCap),
+		heartbeat:    NewHeartbeatTracker(DefaultHeartbeatCap),
+		healEpisodes: make(map[string]*healEpisode),
 	}
 	cs.ctx, cs.cancel = context.WithCancel(context.Background())
 	// F-54: one Bus per event kind. Constructed eagerly so the

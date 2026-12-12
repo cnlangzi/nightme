@@ -962,3 +962,56 @@ func TestTranslate_EventTaskCreate_NilTaskList(t *testing.T) {
 		t.Error("nil TaskList should drop, not emit (defensive against bridge bugs)")
 	}
 }
+
+// TestTranslate_EventPermission_CarriesTheBridgeRequestKey pins R2:
+// a bridge that keys its pending requests has that key carried by
+// the card, scoped to the AgentSession that holds the request and
+// unique to the card, so the click can be answered against the
+// request it was raised for. A bridge without a key, or a caller
+// that cannot name the session, still gets a card-unique token.
+func TestTranslate_EventPermission_CarriesTheBridgeRequestKey(t *testing.T) {
+	ev := agent.AgentEvent{
+		Kind: agent.EventAgentPermission,
+		Permission: &agent.AgentPermissionRequest{
+			RequestID: "acp:7",
+			Tool:      "Bash",
+			Options:   []string{"Allow once"},
+		},
+	}
+	msg, ok := TranslateFor("chat1", "as_1", ev)
+	if !ok || msg.Choice == nil {
+		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
+	}
+	asID, key, parsed := agent.ParseKeyedChoiceRequestID(msg.Choice.RequestID)
+	if !parsed || asID != "as_1" || key != "acp:7" {
+		t.Fatalf("RequestID = %q, want the session and the bridge key", msg.Choice.RequestID)
+	}
+
+	// Two chats, two sessions, the same JSON-RPC id: the ids the
+	// channels index their in-flight cards by must not collide.
+	other, _ := TranslateFor("chat2", "as_2", ev)
+	if other.Choice.RequestID == msg.Choice.RequestID {
+		t.Fatalf("RequestID = %q, want a per-card unique id", other.Choice.RequestID)
+	}
+
+	// Two cards for one request of one session collide just as
+	// badly: the channels index their in-flight cards by the id.
+	same, _ := TranslateFor("chat1", "as_1", ev)
+	if same.Choice.RequestID == msg.Choice.RequestID {
+		t.Fatalf("RequestID = %q, want a per-card unique id", same.Choice.RequestID)
+	}
+
+	msg, ok = Translate("chat1", ev)
+	if !ok || msg.Choice == nil {
+		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
+	}
+	if !strings.HasPrefix(msg.Choice.RequestID, "perm:chat1:") {
+		t.Errorf("RequestID = %q, want the synthesized perm: token", msg.Choice.RequestID)
+	}
+
+	// A bridge without keys still gets one id per card.
+	again, _ := Translate("chat1", ev)
+	if again.Choice.RequestID == msg.Choice.RequestID {
+		t.Fatalf("RequestID = %q, want a per-card unique id", again.Choice.RequestID)
+	}
+}

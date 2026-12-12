@@ -150,7 +150,7 @@ func NewEventHandler(
 		// pass-through.
 
 		// Translate the AgentEvent to an OutboundMessage.
-		out, ok := outbound.Translate(chatID, *ev)
+		out, ok := outbound.TranslateFor(chatID, s.ID, *ev)
 		if !ok {
 			if logger != nil {
 				logger.Debug("runtime: Translate dropped event",

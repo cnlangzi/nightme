@@ -437,3 +437,22 @@ func TestAsk_RearmedRequestKeepsItsAnswers(t *testing.T) {
 		t.Fatalf("answers = %v, want [PostgreSQL Redis]", content)
 	}
 }
+
+// TestAsk_NewKeepsPendingWhenTheResetFails — a /clear that never
+// reaches cc leaves the conversation alive, so the question it is
+// still waiting on must stay answerable.
+func TestAsk_NewKeepsPendingWhenTheResetFails(t *testing.T) {
+	d, w, _ := newAskDriver(t)
+	defer w.Close()
+
+	armAsk(t, d, "toolu_1", []Question{askTestQuestion()})
+
+	// Closing the write end makes the next write fail.
+	w.Close()
+	if err := d.New(context.Background()); err == nil {
+		t.Fatal("New should fail when the /clear write fails")
+	}
+	if pending := d.PendingRequests(); len(pending) != 1 {
+		t.Fatalf("pending = %d, want 1 — a failed reset leaves the conversation alone", len(pending))
+	}
+}

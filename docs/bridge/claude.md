@@ -565,7 +565,9 @@ func (s *ClaudeSession) detectAskInText(text string) *PermissionRequest {
 
 **累积**:多题请求把每题的答案先记在 driver 里,全部答完才回写一次 `tool_result`;未答完时不写任何东西。同一题重复点击以最后一次为准。请求级 key(不带 `#idx`)命中时,答案记到第一道未答题上。
 
-**清理点**:`Stop`(`/stop`)、`New`(`/new`)、`Close` 三个时机把挂起请求**静默丢弃** —— 不写 `tool_result`,也不写 user-role 文本。对已经中断或已经 `/clear` 的 tool_use 回写是错的。cc 没有外部取消通道,取消只能由 `Stop` 发起,所以没有第四个清理点。
+**清理点**:`Stop`(`/stop`)、`New`(`/new`)、`Close` 三个时机把挂起请求**静默丢弃** —— 不写 `tool_result`,也不写 user-role 文本。对已经中断或已经 `/clear` 的 tool_use 回写是错的。cc 没有外部取消通道,取消只能由 `Stop` 发起,所以没有第四个清理点。`New` 在 `/clear` 写成功之后才清理:写失败说明会话还活着,它等的那个问题还得能答。
+
+**没有看门狗**:claudecode 的挂起请求不过期,不像 dsh / codex 有 5 分钟 decline 兜底。挂太久的请求由 #809 的自愈检测器兜:超过阈值后弹确认卡,用户确认就重启会话,`Close` 顺带把条目清掉。
 
 ```
       (a) tool_use 路径                    (b) text-fallback 路径

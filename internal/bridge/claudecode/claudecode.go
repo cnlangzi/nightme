@@ -171,6 +171,13 @@ func (a *pendingAsk) cardIndex(requestID string) (int, bool) {
 	return 0, false
 }
 
+// recordAnswer records the answer of one card and reports whether
+// every card of the request has an answer now.
+func (a *pendingAsk) recordAnswer(idx int, answer string) bool {
+	a.answers[idx] = answer
+	return len(a.answers) >= len(a.cards)
+}
+
 // pendingAskKeyPrefix namespaces the key this bridge answers one
 // inbound request by.
 const pendingAskKeyPrefix = "cc:"
@@ -828,12 +835,19 @@ func (d *driver) SendPermission(resp string) error {
 		ask, idx = entry, i
 		break
 	}
-	d.pendingMu.Unlock()
-
 	if ask == nil {
+		d.pendingMu.Unlock()
 		return fmt.Errorf("claudecode: no pending AskUserQuestion")
 	}
-	return d.SendPermissionFor(ask.cards[idx].key, resp)
+	// The answer is recorded under the lock that chose the request,
+	// so a concurrent answer cannot turn a valid click into a miss.
+	if !ask.recordAnswer(idx, resp) {
+		d.pendingMu.Unlock()
+		return nil
+	}
+	d.removePendingAskLocked(ask)
+	d.pendingMu.Unlock()
+	return d.writePendingAsk(ask, ask.answers)
 }
 
 // SendPermissionFor answers the one card the click was raised for.
@@ -863,10 +877,10 @@ func (d *driver) SendPermissionFor(requestID, answer string) error {
 			"request_id", requestID, "queue_len", queueLen)
 		return agent.ErrNoPendingRequest
 	}
-	ask.answers[idx] = answer
+	complete := ask.recordAnswer(idx, answer)
 	answered := len(ask.answers)
 	total := len(ask.cards)
-	if answered < total {
+	if !complete {
 		d.pendingMu.Unlock()
 		slog.Default().Info("claudecode: question answered",
 			"request_id", requestID, "answered", answered, "total", total)
@@ -1024,8 +1038,6 @@ func (d *driver) New(ctx context.Context) error {
 	default:
 	}
 	payload := []byte(`{"type":"user","message":{"role":"user","content":"/clear"}}`)
-	// The old conversation is gone; the questions it raised died with it.
-	d.clearPending("new")
 	// The reset is a turn of its own: the flag is raised before the
 	// write (the CLI can report a failure before writeLine returns)
 	// and the stream pump clears it when the reset is acknowledged.
@@ -1034,6 +1046,11 @@ func (d *driver) New(ctx context.Context) error {
 		d.turnActive.Store(false)
 		return err
 	}
+	// The old conversation is gone; the questions it raised died with
+	// it. The clear happens after the write, so a failed reset leaves
+	// the conversation — and the questions it is still waiting on —
+	// alone.
+	d.clearPending("new")
 	return nil
 }
 

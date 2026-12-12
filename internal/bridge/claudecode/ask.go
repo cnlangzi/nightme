@@ -131,11 +131,6 @@ func askOptions(q Question) []string {
 
 // emitAskCards emits one EventAgentPermission per question.
 //
-// We always include a synthetic "Other" option so the user can type
-// a custom answer; Claude Code does this automatically in the CLI but
-// the stream-json wire format doesn't expose it (cc-connect's parse
-// confirms: see session.go).
-//
 // The user's choice is fed back via driver.SendPermissionFor, which
 // answers the card by the key the bridge stamped on it.
 func emitAskCards(questions []Question, events chan<- agent.AgentEvent) {

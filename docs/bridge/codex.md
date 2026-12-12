@@ -358,6 +358,43 @@ case <-timer.C:
 
 单 approval 场景下行为完全不变(因为只有一个 approval 时它就是 last);多 approval 场景下语义正确。
 
+### 6.5 ⛓️ 踩坑:数字 id 反序列化进 string
+
+**问题**:`spawnApproval` 的 key 来自 `json.Unmarshal(rawID, &requestID)`。app-server 在线上用**数字** id(`rpc.go::nextRequestID` 发的是数字),把数字反序列化进 `string` 会失败并留下空串 —— 两条并发请求都落在 `""` 上,先来的那条通道被覆盖,只能等 5 分钟超时 decline。
+
+**修复**:key 取请求 id 的**原文**(`permissions.go::pendingID`):JSON 字符串 id 取解码后的内容,其它 id 取字面量(`1` → `1`)。应答仍然用 `rawID` 原样回写,不改 wire。
+
+| id 原文 | key | 回写 |
+|---|---|---|
+| `1` | `codex:1` | `{"id":1,...}` |
+| `"req-1"` | `codex:req-1` | `{"id":"req-1",...}` |
+
+### 6.6 按 id 应答
+
+每条 server request 在 bridge 侧有一个稳定 key `codex:<id 原文>`,由 `spawnApproval` 在 emit `EventAgentPermission` 之前写进 `AgentPermissionRequest.RequestID`。卡片把这个 key 带回来,`driver.SendPermissionFor(requestID, answer)` 按 key 找到 `pendingApprovals` 里那一条,写入答案并注销该条目,其它条目保持挂起。
+
+| 方法 | 路由 | 未命中 |
+|---|---|---|
+| `SendPermissionFor(requestID, answer)` | 按 key 精确应答 | 返回 `agent.ErrNoPendingRequest`,不改状态、不写任何帧 |
+| `SendPermission(resp)` | 答最新那条(`lastPendingID`) | 返回 `codex: no pending approval` |
+
+`lastPendingID` 的维护:被应答的不是最新那条时保持不变;是最新那条时重指向剩余条目里最新的一条(`pendingOrder` 记录插入顺序,Go map 迭代顺序随机不能用)。空答案沿用既有语义,按 `decline` 处理。
+
+### 6.7 清理点
+
+以下四个时机把挂起请求收尾。app-server 是 JSON-RPC server,**每个它问过的 id 都必须收到一个响应**,所以清理不是静默丢弃:
+
+| 清理点 | 触发 | 每个 id 的响应 |
+|---|---|---|
+| `Stop` | 用户 `/stop`,`turn/interrupt` 被 app-server 接受 | 审批 decline;question 回 error |
+| `New` | 用户 `/new`,旧 thread 连同它提出的请求一起消失 | 审批 decline;question 回 error |
+| `Close` | bridge 关闭 | 审批 decline;question 回 error |
+| `turn/completed{status:"interrupted"}` | app-server 报告这一轮被中断 | 审批 decline;question 回 error |
+
+`item/tool/requestUserInput` 不能伪造答案 —— `parseRequestUserInputResponse` 的兜底会把每题的第一项当成用户的答案。清理时这一类 id 回 JSON-RPC error(`respondErr`),不写 decision。
+
+正常 turn 结束**不**清理。
+
 ---
 
 ## 7. 多模态图片

@@ -104,10 +104,14 @@ func (t *turnState) reset() {
 // flag the instant turn/start returns (before codex actually
 // processes the turn).
 type translator struct {
-	mu                           sync.Mutex
-	turn                         *turnState
-	deliver                      func(agent.AgentEvent) agent.AgentEvent
-	onTurnEnd                    func()
+	mu        sync.Mutex
+	turn      *turnState
+	deliver   func(agent.AgentEvent) agent.AgentEvent
+	onTurnEnd func()
+	// onTurnInterrupted fires when a turn ends because it was
+	// cancelled. The requests that turn raised will never be
+	// answered.
+	onTurnInterrupted            func()
 	agentName, workspace, branch string
 	stderrTail                   *agent.StderrRingBuffer
 }
@@ -467,6 +471,11 @@ func (t *translator) completeTurn(params json.RawMessage, status string) {
 	// kind=EventAgentDone appears, the bug is between this point
 	// and the deliver push.
 	cLog("completeTurn enter", "status", status, "active", t.turn.active)
+	if status == "interrupted" && t.onTurnInterrupted != nil {
+		// The turn was cancelled: the requests it raised will never
+		// be answered.
+		t.onTurnInterrupted()
+	}
 	if !t.turn.active {
 		// No meaningful activity this turn; skip Result + Done.
 		t.turn.doneEmitted = true

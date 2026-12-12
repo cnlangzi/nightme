@@ -112,6 +112,35 @@ func TestAutoAllowSessionPermission_AnswersByKey(t *testing.T) {
 	}
 }
 
+// TestAutoAllowSessionPermission_AnswersEachRequestByItsOwnKey —
+// two requests are pending and the drain sees the second one: only
+// the second one is answered.
+func TestAutoAllowSessionPermission_AnswersEachRequestByItsOwnKey(t *testing.T) {
+	d := &keyedFakeDriver{}
+	a := newKeyedAgent(d)
+	for _, id := range []string{"dsh:rpc-a", "codex:7"} {
+		ev := AgentEvent{
+			Kind: EventAgentPermission,
+			Permission: &AgentPermissionRequest{
+				RequestID: id,
+				Options:   []string{"Allow once", "Deny"},
+			},
+		}
+		if err := autoAllowSessionPermission(a, ev); err != nil {
+			t.Fatalf("autoAllowSessionPermission: %v", err)
+		}
+	}
+	if len(d.byKey) != 2 {
+		t.Fatalf("driver calls = %v, want one answer per request", d.byKey)
+	}
+	if d.byKey[0] != "dsh:rpc-a=Allow once" || d.byKey[1] != "codex:7=Allow once" {
+		t.Fatalf("driver calls = %v, want each request answered by its own key", d.byKey)
+	}
+	if len(d.fifo) != 0 {
+		t.Fatalf("fifo answers = %v, want none", d.fifo)
+	}
+}
+
 // TestAutoAllowSessionPermission_FallsBackToFIFO — a bridge without
 // keys, or an event without one, still gets its answer.
 func TestAutoAllowSessionPermission_FallsBackToFIFO(t *testing.T) {

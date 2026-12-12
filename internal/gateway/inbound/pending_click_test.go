@@ -21,12 +21,22 @@ type clickDriver struct {
 	events      chan agent.AgentEvent
 	byKey       []string
 	fifo        []string
+	sent        []string
 	pending     []agent.PendingRequest
 	missing     bool
 	unsupported bool
 }
 
-func (d *clickDriver) SendBlocks(context.Context, []agent.ContentBlock) error { return nil }
+func (d *clickDriver) SendBlocks(_ context.Context, blocks []agent.ContentBlock) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, b := range blocks {
+		if b.Type == agent.ContentText {
+			d.sent = append(d.sent, b.Text)
+		}
+	}
+	return nil
+}
 
 func (d *clickDriver) SendPermission(resp string) error {
 	d.mu.Lock()
@@ -58,6 +68,13 @@ func (d *clickDriver) answers() (byKey, fifo []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]string(nil), d.byKey...), append([]string(nil), d.fifo...)
+}
+
+// sentText is what the agent received as ordinary messages.
+func (d *clickDriver) sentText() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return strings.Join(d.sent, "\n")
 }
 
 func (d *clickDriver) Reset(context.Context) error { return nil }
@@ -257,5 +274,74 @@ func TestDispatchPermissionClick_BridgeWithoutKeysForwardsTheAnswer(t *testing.T
 	}
 	if !strings.Contains(em.text(), "no longer waiting") {
 		t.Errorf("chat replies = %q, want the user told", em.text())
+	}
+}
+
+// TestDispatchPermissionClick_BridgeKeysAreAnsweredByKey — the dsh,
+// codex and claudecode bridges key their pending requests. A click on
+// one of their cards reaches the bridge that owns it and never the
+// chat's own choice handler.
+func TestDispatchPermissionClick_BridgeKeysAreAnsweredByKey(t *testing.T) {
+	for _, key := range []string{"dsh:rpc-1", "codex:7", "cc:toolu_1#0"} {
+		t.Run(key, func(t *testing.T) {
+			mgr, cs, sp, _ := newClickChat(t)
+			claimed := false
+			cs.SetChoiceHandler(func(string, string) bool { claimed = true; return true })
+
+			(&Router{}).dispatchPermissionClick(mgr, &messages.InboundMessage{
+				ChatID: "chat-click",
+				Action: &messages.ActionPayload{
+					RequestID: agent.KeyedChoiceRequestID(cs.SelectedAgentSession().ID, key),
+					Option:    "allow_once",
+				},
+			})
+
+			byKey, fifo := sp.current().answers()
+			if len(byKey) != 1 || byKey[0] != key+"=allow_once" {
+				t.Fatalf("keyed answers = %v, want the click's own request", byKey)
+			}
+			if len(fifo) != 0 {
+				t.Fatalf("fifo answers = %v, want none", fifo)
+			}
+			if claimed {
+				t.Error("the chat's choice handler claimed the bridge's card click")
+			}
+		})
+	}
+}
+
+// TestDispatchPermissionClick_StaleBridgeKeyForwardsTheAnswer — a
+// click on a bridge card whose request is gone tells the user and
+// keeps the answer instead of dropping it.
+func TestDispatchPermissionClick_StaleBridgeKeyForwardsTheAnswer(t *testing.T) {
+	for _, key := range []string{"dsh:rpc-9", "codex:9", "cc:toolu_9#0"} {
+		t.Run(key, func(t *testing.T) {
+			mgr, cs, sp, em := newClickChat(t)
+			sp.current().missing = true
+
+			(&Router{}).dispatchPermissionClick(mgr, &messages.InboundMessage{
+				ChatID: "chat-click",
+				Action: &messages.ActionPayload{
+					RequestID: agent.KeyedChoiceRequestID(cs.SelectedAgentSession().ID, key),
+					Option:    "postgres",
+					Card: &messages.Choice{
+						Questions: []messages.ChoiceQuestion{{ID: "q1", Question: "Which database?"}},
+					},
+				},
+			})
+
+			if _, fifo := sp.current().answers(); len(fifo) != 0 {
+				t.Fatalf("fifo answers = %v, want none", fifo)
+			}
+			if !strings.Contains(em.text(), "no longer waiting") {
+				t.Errorf("chat replies = %q, want the user told", em.text())
+			}
+			forwarded := sp.current().sentText()
+			for _, want := range []string{"no longer pending", "Which database?", "postgres"} {
+				if !strings.Contains(forwarded, want) {
+					t.Errorf("forwarded = %q, want it to carry %q", forwarded, want)
+				}
+			}
+		})
 	}
 }

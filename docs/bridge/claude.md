@@ -552,45 +552,48 @@ func (s *ClaudeSession) detectAskInText(text string) *PermissionRequest {
 
 如果两条路径都触发,**bridge 同时拦截**(都 emit `EventAgentPermission`),**应答分发按 origin 决定 wire 形状**(见 §5.5)。Channel 层不区分路径,渲染同一张 "Waiting for approval" 卡片。
 
-### 5.5 Bridge 侧应答分发(2026-08 fix-claude-ask-your-question)
+### 5.5 Bridge 侧应答分发
 
-**问题**:2026-08 实测发现,某些 provider / 模型环境下,cc 自己 emit 文本 fallback("AskUserQuestion 不可用..."),同时也可能伴随真 `tool_use` 块。我们的两条拦截路径同时触发,但旧实现只在 tool_use 路径上把用户答案接回 `pendingAsk.ResponseCh`,text-fallback 路径上的 respCh 是孤儿 → 用户点按钮 → `driver.SendPermission` 返 `no pending AskUserQuestion` 错误 → 答案丢失。
+**请求 key**:每条 AskUserQuestion 请求在 bridge 侧有一个稳定 key,写进 `AgentPermissionRequest.RequestID`。卡片把这个 key 带回来,`driver.SendPermissionFor(requestID, answer)` 按 key 精确应答 —— 点哪张卡就答哪条请求。
 
-**修复核心**:把"应答写入 stdin 的 JSON 形状"绑定到 `pendingAsk.TextFallback` 标志位上,而不是绑定到卡片 UI 上。
+| 路径 | 请求 key | 卡片数 |
+|---|---|---|
+| (a) tool_use | `cc:<tool_use_id>` | 每题一张 |
+| (b) text-fallback | `cc:text:<unixnano>` | 一张 |
+
+(a) 路径单题时,卡片 key 就是请求 key `cc:<tool_use_id>`;多题时每题一张卡,卡片 key 是 `cc:<tool_use_id>#<idx>`。`idx` 是该题在**实际发出的卡片**中的序号 —— 空题与选项少于 2 的题被跳过,不占序号。
+
+**累积**:多题请求把每题的答案先记在 driver 里,全部答完才回写一次 `tool_result`;未答完时不写任何东西。同一题重复点击以最后一次为准。请求级 key(不带 `#idx`)命中时,答案记到第一道未答题上。
+
+**清理点**:`Stop`(`/stop`)、`New`(`/new`)、`Close` 三个时机把挂起请求**静默丢弃** —— 不写 `tool_result`,也不写 user-role 文本。对已经中断或已经 `/clear` 的 tool_use 回写是错的。cc 没有外部取消通道,取消只能由 `Stop` 发起,所以没有第四个清理点。
 
 ```
-                    ┌──────────── (a) tool_use 路径 ────────────┐
-                    │  armPendingAsk(block.ID, multi, false)    │
-                    │  pendingAsk = {TF:false, ToolUseID:id,    │
-                    │                 ResponseCh: respCh_a}     │
-                    │  defaultAskHandler → EventAgentPermission │
-                    └──────────────────────────────────────────┘
+      (a) tool_use 路径                    (b) text-fallback 路径
+      armPendingAsk(block.ID,              armPendingAsk("", [q], true)
+                    questions, false)       pendingAsks["cc:text:<nano>"]
+      pendingAsks["cc:<tool_use_id>"]
+      emitAskCards → 每题一张卡
                                        │
-                                       ▼  (用户点按钮 → respCh_a)
+                                       ▼  (用户点按钮 → 卡片带 key)
+                        driver.SendPermissionFor(key, answer)
+                                       │
                                        ▼
-                              driver.SendPermission(resp)
+                        记下该题的答案(重复点击以最后一次为准)
                                        │
-                                ┌──────┴──────┐
+                                       ▼
+                                还有题没答吗?
                                 │             │
-                  TextFallback=false   TextFallback=true
+                               是             否
                                 │             │
                                 ▼             ▼
-                  encodeUserAnswer     writeUserText
-                  (tool_result 形态)   (user-role text 形态)
-                                │             │
-                                ▼             ▼
-                    writeLine(tool_result JSON)  writeLine(user text JSON)
-                                │             │
-                                └──────┬──────┘
-                                       ▼
-                                claude stdin
-
-                    ┌─────── (b) text-fallback 路径 ───────────┐
-                    │  armPendingAsk("", multi, true)           │
-                    │  pendingAsk = {TF:true, ToolUseID:"",     │
-                    │                 ResponseCh: respCh_b}     │
-                    │  emitAskFromText → EventAgentPermission   │
-                    └──────────────────────────────────────────┘
+                          什么都不写     driver.writePendingAsk
+                                          │             │
+                              TextFallback=false   TextFallback=true
+                                          │             │
+                                          ▼             ▼
+                            encodeUserAnswer /    writeUserText
+                            encodeQuestionBatch   (user-role text)
+                            (tool_result)
 ```
 
 **两条路径的 wire 形状差异**:
@@ -603,22 +606,22 @@ func (s *ClaudeSession) detectAskInText(text string) *PermissionRequest {
 **`armPendingAsk` helper**(`internal/bridge/claudecode/claudecode.go`):
 
 ```go
-// armPendingAsk 给 caller 提供 respCh 并把它挂进 pendingAsk。
-// 返回的 armedEvents 必须喂给 emitAskFromText / defaultAskHandler:
+// armPendingAsk 给 caller 提供 respCh 并把它挂进 pendingAsks。
+// 返回的 armedEvents 必须喂给 emitAskCards / emitAskFromText:
 // 流出的 EventAgentPermission.Permission.ResponseCh 会被拦截器
-// 替换成我们持有的 respCh,保证 channel 层一定写到我们的 channel。
-func (d *driver) armPendingAsk(blockID string, multi bool, textFallback bool) (
-    respCh chan string, armedEvents chan<- agent.AgentEvent, done <-chan struct{},
+// 替换成我们持有的 respCh,RequestID 会被替换成这张卡的 key,
+// 保证 channel 层一定写到我们的 channel。
+func (d *driver) armPendingAsk(blockID string, questions []Question, textFallback bool) (
+    armedEvents chan<- agent.AgentEvent, done <-chan struct{},
 )
 ```
 
 **故意不做的**:
 
 - 不做 pending 时把 typed text 路由到 SendPermission(留给用户决定)
-- 不做 (a)→(b) 顺序触发时的 stale sentinel(让 last-write-wins,被覆盖的旧卡片按钮失效)
 - 不清洗 label 里的 `(Recommended)` / `(保留 :8081)` 括号注释(模型自己接受括号字面)
 
-详见 `claudecode.go::SendPermission`(`TextFallback` 分支)和 `ask.go::writeUserText`。
+详见 `claudecode.go::SendPermissionFor` 与 `ask.go::encodeUserAnswer` / `ask.go::encodeQuestionBatch`。
 
 ## 6. User Answer 格式
 
@@ -660,38 +663,61 @@ Claude Code 默认允许用户选 "Other" 自由输入。nightme 飞书卡片需
 
 ### 6.4 答案回写实现
 
-```go
-func (s *ClaudeSession) answerAsk(questions []Question, answers map[string]string) error {
-    var contentBlocks []ContentBlock
-    
-    for i, q := range questions {
-        answer := answers[q.Header]  // 用 header 索引（多问时区分）
-        
-        // 多选编码
-        var content any
-        if q.MultiSelect && strings.Contains(answer, ",") {
-            content = strings.Split(answer, ",")
-        } else if q.MultiSelect {
-            content = []string{answer}
-        } else {
-            content = answer
-        }
-        
-        contentBlocks = append(contentBlocks, ContentBlock{
-            Type:      "tool_result",
-            ToolUseID:  q.ToolUseID,
-            Content:   content,
-        })
-    }
-    
-    msg := UserMessage{
-        Type:    "user",
-        Message: Message{Role: "user", Content: contentBlocks},
-    }
-    
-    return s.writeJSON(msg)
+单题请求的形状与 §6.1 一致:一条 `tool_result`,`content` 是该题选中的 label(多选时是逗号分隔的字符串或数组)。
+
+多题请求的形状:一个 `tool_use` 只能被回写一次,所以所有题的答案合成一个 `tool_result`,`content` 是**按题目顺序**的数组,一个元素一道题:
+
+```json
+{
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": [{
+      "type": "tool_result",
+      "tool_use_id": "toolu_xxx",
+      "content": ["PostgreSQL", "Redis"]
+    }]
+  }
 }
 ```
+
+实现(`claudecode.go::writePendingAsk` + `ask.go::encodeUserAnswer` / `ask.go::encodeQuestionBatch`):
+
+```go
+func (d *driver) writePendingAsk(ask *pendingAsk, answers map[int]string) error {
+    if ask.TextFallback {
+        return d.writeUserText(answers[0])  // §6.5
+    }
+    if len(ask.cards) == 1 {
+        // 单题:沿用 encodeUserAnswer 的形状
+        card := ask.cards[0]
+        data, err := encodeUserAnswer(ask.ToolUseID,
+            askLabels(card.question, answers[0]), card.question.MultiSelect)
+        if err != nil {
+            return err
+        }
+        if len(data) == 0 {
+            return nil
+        }
+        return d.writeLine(data)
+    }
+    // 多题:按题目顺序组成数组,一次回写
+    batch := make([]string, 0, len(ask.cards))
+    for i, card := range ask.cards {
+        batch = append(batch, strings.Join(askLabels(card.question, answers[i]), ","))
+    }
+    data, err := encodeQuestionBatch(ask.ToolUseID, batch)
+    if err != nil {
+        return err
+    }
+    if len(data) == 0 {
+        return nil
+    }
+    return d.writeLine(data)
+}
+```
+
+每题的 `multi` 取该题自己的 `multiSelect`,不是第一题的。
 
 ### 6.5 text-fallback 路径的应答 wire 格式
 
@@ -730,32 +756,31 @@ func (d *driver) writeUserText(text string) error {
 }
 ```
 
-`SendPermission` 根据 `pendingAsk.TextFallback` 决定走 §6.1(tool_result)还是 §6.5(user text):
+`writePendingAsk` 根据 `pendingAsk.TextFallback` 决定走 §6.1(tool_result)还是 §6.5(user text)。
+
+**应答分发**(`claudecode.go::SendPermissionFor`):卡片带 key 回来时按 key 找到那条请求,记下这一题的答案;全部题答完才回写一次。
 
 ```go
-func (d *driver) SendPermission(resp string) error {
-    d.pendingMu.Lock()
-    ask := d.pendingAsk
-    d.pendingAsk = nil
-    d.pendingMu.Unlock()
-
-    if ask == nil {
-        return fmt.Errorf("claudecode: no pending AskUserQuestion")
+func (d *driver) SendPermissionFor(requestID, answer string) error {
+    // ... 按 key 找到请求与题号 ...
+    ask.answers[idx] = answer
+    if len(ask.answers) < len(ask.cards) {
+        return nil   // 还有题没答,什么都不写
     }
-
-    if ask.TextFallback {
-        return d.writeUserText(resp)  // §6.5
-    }
-    // ... encodeUserAnswer + writeLine  // §6.1
+    // ... 从队列里摘掉这条请求 ...
+    return d.writePendingAsk(ask, ask.answers)
 }
 ```
+
+未命中返回 `agent.ErrNoPendingRequest`,不改状态、不写 stdin。`SendPermission` 是没有 key 的旧卡片的回落:答最老的那条请求的第一个未答题。
 
 ### 6.6 ⚠️ 未实测部分
 
 - **实际 wire format** 需要真 Claude 验证（本地测试环境强制 routing 到 MiniMax）
 - **multiSelect array 行为** 在 2.1.220 是否完全稳定需要测
 - **"Other" 路径**的具体格式（CHANGELOG 提到 multi-select "Other" 曾被 silently drop） release note 必须标"待真 Claude 验证"。
-- **text-fallback 应答写 user-role text**（2026-08 fix）当前未在真 Claude 上跑过，wire 形状基于 cc 文档对 `stream-json` 的描述推断；建议在真机测试时打日志验证 cc 端能否正确把这条 user-role 消息解析为"对 fallback 问题的答案"
+- **text-fallback 应答写 user-role text** 当前未在真 Claude 上跑过，wire 形状基于 cc 文档对 `stream-json` 的描述推断；建议在真机测试时打日志验证 cc 端能否正确把这条 user-role 消息解析为"对 fallback 问题的答案"
+- **多题的 tool_result 形状**（`content` 是按题目顺序的数组）当前未在真 Claude 上跑过；Anthropic 的 AskUserQuestion 约定是一题一个 tool_result，而一个 tool_use 只能回写一次，所以这里合成一个
 
 ## 7. 飞书卡片渲染
 
@@ -814,11 +839,7 @@ func (d *driver) SendPermission(resp string) error {
 
 ### 7.3 多问题（questions[] > 1）
 
-每个 question 一张卡片，**连续发送**（不合并）。用户依次回答，最后一张答完才回写全部答案给 Claude。
-
-或者**一张大卡片**，问题分块，用户一次提交全部答案（实现复杂但 UX 好）。
-
-**选择**：**一张大卡片 + 一次提交**（避免多轮等待）。
+每个 question 一张卡片，**连续发送**（不合并）。每张卡带自己的 key（`cc:<tool_use_id>#<idx>`），用户依次回答，最后一张答完才回写全部答案给 Claude（见 §5.5）。
 
 ## 8. Per-agent Bridge 架构
 
@@ -1087,6 +1108,10 @@ bridge 里（`--permission-mode bypassPermissions` 见 `permissions.go`）。
     - `emitAskFromText` 不再自造 `ResponseCh`，由 `armPendingAsk` 注入
     - `pumpStream` 签名加 `armPendingAskFn` 参数
     - 故意不做：pending 时 typed text 劫持、(a)→(b) stale sentinel、label 括号清洗
+  - **按请求 id 应答**：挂起请求按 `tool_use_id` 索引，多题请求按题累积后一次回写。
+    - 每条请求有稳定 key（`cc:<tool_use_id>`、`cc:text:<unixnano>`），写在 `AgentPermissionRequest.RequestID` 上
+    - 多题请求每题一张卡（`cc:<tool_use_id>#<idx>`），全部答完才回写一次 `tool_result`
+    - `Stop` / `New` / `Close` 静默丢弃挂起请求，不回写
 
 ---
 
@@ -1412,7 +1437,7 @@ go test ./internal/bridge/claudecode/ -count=1 -timeout 240s \
 | session / pumpStream / stderr | `internal/bridge/claudecode/claudecode.go`、`internal/bridge/claudecode/stream.go` |
 | 事件解码 | `internal/bridge/claudecode/stream.go` |
 | 后台 subagent 的两条回复 + task 表 | `internal/bridge/claudecode/bgtask.go` |
-| AskUserQuestion 拦截 + `pendingAsk` + `armPendingAsk` + `SendPermission` 分支 | `internal/bridge/claudecode/claudecode.go`、`internal/bridge/claudecode/ask.go` |
+| AskUserQuestion 拦截 + `pendingAsks` + `armPendingAsk` + `SendPermissionFor` 分支 | `internal/bridge/claudecode/claudecode.go`、`internal/bridge/claudecode/ask.go` |
 | `writeUserText`（text-fallback 应答回写） | `internal/bridge/claudecode/claudecode.go` |
 | `emitAskFromText` + `detectAskInText` | `internal/bridge/claudecode/ask.go` |
 | 运行时唯一构造器 | `internal/agentsession/session.go` → `newAgentSessionRuntime` |

@@ -190,7 +190,7 @@ type driver struct {
 	// UUID minted by dsh on every push (dsh-api.md §1.5), so two
 	// sessions never share an rpcId — per-driver maps don't collide.
 	pendingMu        sync.Mutex
-	pendingApprovals map[string]chan string
+	pendingApprovals map[string]*pendingApproval
 	pendingOrder     []string
 	// pendingQuestions maps frame rpcId → the AskUserQuestionItem
 	// batch from the originating host waterfall frame. Present only
@@ -287,7 +287,7 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		// field doc. Callers that want a stricter mode set
 		// cfg.PermissionMode explicitly.
 		permissionMode:   firstNonEmpty(cfg.PermissionMode, "danger-full-access"),
-		pendingApprovals: map[string]chan string{},
+		pendingApprovals: map[string]*pendingApproval{},
 		pendingQuestions: map[string][]questionPayload{},
 		events:           make(chan agent.AgentEvent, eventBufferSize),
 		translate:        newTranslator(s.name, cfg.Workspace),
@@ -551,6 +551,10 @@ func (d *driver) SendBlocks(ctx context.Context, blocks []agent.ContentBlock) er
 // approval or question (FIFO). The pending FIFO is per-driver (each
 // session has its own queue); see the doc comment on pendingApprovals.
 //
+// It is the fallback for cards that carry no request key. A card
+// raised for one specific request answers it through
+// SendPermissionFor, which leaves the other entries in place.
+//
 // The gate is the dsh host $events waterfall (approval/request or
 // user-questions/request). The reply goes to POST
 // /api/$events/result with the typed outcome envelope
@@ -564,6 +568,77 @@ func (d *driver) SendPermission(resp string) error {
 		return errors.New("dsh: no pending approval to answer")
 	}
 	frameRpcID := d.pendingOrder[0]
+	d.pendingMu.Unlock()
+	return d.answerPending(frameRpcID, resp)
+}
+
+// SendPermissionFor answers the one pending request the card was
+// raised for and leaves every other entry in place.
+//
+// The key names the waterfall frame the request came from, so the
+// answer reaches the request the user actually clicked — a dead
+// entry at the head of the FIFO no longer swallows it.
+func (d *driver) SendPermissionFor(requestID, answer string) error {
+	frameRpcID, ok := d.frameRPCIDForKey(requestID)
+	if !ok {
+		slogDefault().Warn("dsh: no pending request for id",
+			"session_id", d.sessionID, "request_id", requestID,
+			"queue_len", d.pendingLen())
+		return agent.ErrNoPendingRequest
+	}
+	return d.answerPending(frameRpcID, answer)
+}
+
+// PendingRequests returns the unanswered requests, oldest first.
+func (d *driver) PendingRequests() []agent.PendingRequest {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	out := make([]agent.PendingRequest, 0, len(d.pendingOrder))
+	for _, id := range d.pendingOrder {
+		if entry, ok := d.pendingApprovals[id]; ok {
+			out = append(out, entry.meta)
+		}
+	}
+	return out
+}
+
+// frameRPCIDForKey maps a request key back to the waterfall frame it
+// names.
+func (d *driver) frameRPCIDForKey(requestID string) (string, bool) {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	for _, id := range d.pendingOrder {
+		entry, ok := d.pendingApprovals[id]
+		if !ok {
+			continue
+		}
+		if entry.meta.ID == requestID {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// pendingLen is the number of queued requests, for logging.
+func (d *driver) pendingLen() int {
+	d.pendingMu.Lock()
+	defer d.pendingMu.Unlock()
+	return len(d.pendingOrder)
+}
+
+// answerPending posts the $events/result envelope for one pending
+// request and removes the entry once the host accepted it.
+//
+// The envelope is built from the entry's own question batch: a
+// question batch belongs to the frame that raised it, so answering
+// one request with another request's batch is not possible.
+func (d *driver) answerPending(frameRpcID, resp string) error {
+	d.pendingMu.Lock()
+	entry, ok := d.pendingApprovals[frameRpcID]
+	if !ok {
+		d.pendingMu.Unlock()
+		return agent.ErrNoPendingRequest
+	}
 	questions, isQuestion := d.pendingQuestions[frameRpcID]
 
 	var (
@@ -590,7 +665,8 @@ func (d *driver) SendPermission(resp string) error {
 	// Snapshot the respCh pointer under the lock; the channel
 	// itself is closed/drained outside the lock so the slow RPC
 	// doesn't block concurrent SendPermission callers.
-	ch := d.pendingApprovals[frameRpcID]
+	ch := entry.ch
+	requestID := entry.meta.ID
 	d.pendingMu.Unlock()
 
 	if ch != nil {
@@ -618,8 +694,8 @@ func (d *driver) SendPermission(resp string) error {
 	if clientID == "" {
 		sendErr = errors.New("dsh: no clientId captured from host $events ready frame; cannot send waterfall result")
 	} else {
-		slogDefault().Info("dsh: SendPermission posting to /api/$events/result",
-			"client_id", clientID, "event_id", frameRpcID)
+		slogDefault().Info("dsh: posting to /api/$events/result",
+			"client_id", clientID, "event_id", frameRpcID, "request_id", requestID)
 		sendErr = d.cli.RPC.SendWaterfallResult(ctx, clientID, frameRpcID, envelope)
 		if sendErr != nil {
 			slogDefault().Info("dsh: SendWaterfallResult FAILED", "err", sendErr)
@@ -627,20 +703,24 @@ func (d *driver) SendPermission(resp string) error {
 	}
 
 	if sendErr != nil {
-		// Pending entry stays alive: a subsequent SendPermission
-		// from the runtime's permission handler (retry click,
+		// Pending entry stays alive: a subsequent answer from the
+		// runtime's permission handler (retry click,
 		// reconnect-during-flight, etc.) can re-route through
 		// the same frameRpcID. The 5-minute permissionTimeout
 		// watchdog is the fallback if no retry arrives.
 		return fmt.Errorf("dsh: %w", sendErr)
 	}
 
-	// RPC succeeded — clear pending state and advance the FIFO.
+	// RPC succeeded — clear pending state.
 	d.pendingMu.Lock()
-	d.pendingOrder = d.pendingOrder[1:]
+	d.removeFromPendingOrderLocked(frameRpcID)
 	delete(d.pendingApprovals, frameRpcID)
 	delete(d.pendingQuestions, frameRpcID)
+	queueLen := len(d.pendingOrder)
 	d.pendingMu.Unlock()
+	slogDefault().Info("dsh: permission answered",
+		"session_id", d.sessionID, "request_id", requestID,
+		"queue_len", queueLen)
 
 	// Wake any in-process handler waiting on the registered channel
 	// (the channel is created by registerApproval / handleApprovalRequested
@@ -649,6 +729,33 @@ func (d *driver) SendPermission(resp string) error {
 	d.cli.Router.AnswerPending(d.sessionID, frameRpcID, outcome)
 
 	return nil
+}
+
+// clearPending drops every unanswered request without posting a
+// result.
+//
+// The dsh host cancels a request on its own side (host/cancel) and
+// times out the rest, so a local drop is enough: posting a second
+// result for a frame the host already closed is what this avoids.
+func (d *driver) clearPending(reason string) {
+	d.pendingMu.Lock()
+	n := len(d.pendingOrder)
+	keys := make([]string, 0, n)
+	for _, id := range d.pendingOrder {
+		if entry, ok := d.pendingApprovals[id]; ok {
+			keys = append(keys, entry.meta.ID)
+		}
+	}
+	d.pendingApprovals = map[string]*pendingApproval{}
+	d.pendingOrder = nil
+	d.pendingQuestions = map[string][]questionPayload{}
+	d.pendingMu.Unlock()
+	if n == 0 {
+		return
+	}
+	slogDefault().Warn("dsh: dropped pending requests",
+		"session_id", d.sessionID, "reason", reason,
+		"queue_len", n, "request_ids", keys)
 }
 
 // canonicalApprovalOutcome maps the runtime's loose vocabulary onto
@@ -722,11 +829,8 @@ func (d *driver) Reset(ctx context.Context) error {
 	d.translate = newTranslator(d.agentName, d.workspace)
 	d.wireState = newWireState()
 	d.dispatcher = newDispatcher(d.translate, d.wireState, d, d.deliver)
-	d.pendingMu.Lock()
-	d.pendingApprovals = map[string]chan string{}
-	d.pendingOrder = nil
-	d.pendingQuestions = map[string][]questionPayload{}
-	d.pendingMu.Unlock()
+	// The old conversation is gone; the requests it raised died with it.
+	d.clearPending("new")
 
 	// Phase 3: bridge.MuxSubscribe (single mux subscription per
 	// session via the relay's central mux pump) replaces the direct
@@ -860,6 +964,10 @@ func (d *driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.closed)
 
+		// 0. The bridge is going away: nothing will ever answer the
+		// requests it still holds.
+		d.clearPending("close")
+
 		// 1. Stop receiving new frames from the relay mux pump.
 		if d.muxUnsub != nil {
 			d.muxUnsub()
@@ -916,6 +1024,9 @@ func (d *driver) Stop(ctx context.Context) error {
 		return fmt.Errorf("dsh: session.cancel: %w", err)
 	}
 	slogDefault().Info("dsh: session cancelled", "session_id", d.sessionID)
+	// The turn is over: the requests it raised will never be
+	// answered, and the host cancels them on its own side.
+	d.clearPending("stop")
 	return nil
 }
 

@@ -147,7 +147,7 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 	// defer-in-SendBlocks pattern cleared it the instant turn/start
 	// returned, opening a window where a concurrent SendBlocks would
 	// race the in-flight turn on codex's side.
-	live.session.translator.Store(newTranslator(
+	tr := newTranslator(
 		live.deliver, s.name, cfg.Workspace, sess.branch, sess.stderrTail,
 		// Captures live (not the template): SendBlocks is
 		// called on the live clone, so the busy guard lives on
@@ -159,7 +159,14 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 			live.pendingTurnActive = false
 			live.pendingMu.Unlock()
 		},
-	))
+	)
+	// A cancelled turn takes the requests it raised with it. The
+	// hook is set before the translator is published, so it is in
+	// place before any notification can reach it.
+	tr.onTurnInterrupted = func() {
+		sess.clearPending("turn_interrupted")
+	}
+	live.session.translator.Store(tr)
 
 	// Synthesize the initial EventAgentReady. The runtime subscribes
 	// to Events(); it will see this immediately and capture the
@@ -395,6 +402,10 @@ func imageExtFromMediaType(mt string) string {
 // unrelated responses, which is wrong for both the binary accept/
 // decline decision and the structured requestUserInput response
 // (whose `<qid>:labels` payload is per-question).
+//
+// It is the fallback for cards that carry no request key. A card
+// raised for one specific request answers it through
+// SendPermissionFor, which leaves the other entries in place.
 func (d *driver) SendPermission(resp string) error {
 	if resp == "" {
 		resp = "decline"
@@ -405,19 +416,30 @@ func (d *driver) SendPermission(resp string) error {
 		return fmt.Errorf("codex: no pending approval")
 	}
 	id := d.session.lastPendingID
-	ch, ok := d.session.pendingApprovals[id]
+	entry, ok := d.session.pendingApprovals[id]
 	if !ok {
 		d.session.lastPendingID = ""
 		return fmt.Errorf("codex: no pending approval")
 	}
 	select {
-	case ch <- resp:
+	case entry.ch <- resp:
 	default:
 		// Channel already has a pending value; do not block.
 	}
-	delete(d.session.pendingApprovals, id)
-	d.session.lastPendingID = ""
+	d.session.removePendingLocked(id)
 	return nil
+}
+
+// SendPermissionFor answers the one pending request the card was
+// raised for and leaves every other entry in place.
+func (d *driver) SendPermissionFor(requestID, answer string) error {
+	return d.session.SendPermissionFor(requestID, answer)
+}
+
+// PendingRequests returns the requests the bridge still owes the
+// app-server, oldest first.
+func (d *driver) PendingRequests() []agent.PendingRequest {
+	return d.session.PendingRequests()
 }
 
 // ─── /new (F-34 §3.2.1) ───
@@ -434,6 +456,8 @@ func (d *driver) New(ctx context.Context) error {
 	if err := d.session.ensureThread(ctx, ""); err != nil {
 		return agent.WithStderrTail(err, d.session.stderrTailText())
 	}
+	// The old conversation is gone; the requests it raised died with it.
+	d.session.clearPending("new")
 	d.deliver(agent.AgentEvent{
 		Kind:      agent.EventAgentReady,
 		SessionID: d.session.sessionID(),
@@ -517,6 +541,10 @@ func (d *driver) Stop(ctx context.Context) error {
 		err := d.session.rpc.request(stopCtx, "turn/interrupt",
 			turnInterruptParams{ThreadID: threadID, TurnID: turnID}, nil)
 		if err == nil {
+			// The app-server took the cancel: the requests the
+			// turn raised will never be answered, and it needs a
+			// response on every id it asked for.
+			d.session.clearPending("stop")
 			// translator will release pendingTurnActive when
 			// turn/completed{status:"interrupted"} arrives.
 			return nil
@@ -538,6 +566,8 @@ func (d *driver) Stop(ctx context.Context) error {
 	if d.session.cmd == nil || d.session.cmd.Process == nil {
 		return agent.ErrNotSupported
 	}
+	// The whole process is going away: nothing will ever answer.
+	d.session.clearPending("stop")
 	return agent.SignalProcessGroup(d.session.cmd.Process, os.Interrupt)
 }
 
@@ -608,6 +638,9 @@ func (d *driver) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.closed)
 		if d.session != nil {
+			// The bridge is going away: the app-server still needs
+			// a response on every id it asked for.
+			d.session.clearPending("close")
 			firstErr = d.session.Close()
 		}
 	})

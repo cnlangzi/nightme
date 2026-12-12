@@ -703,6 +703,12 @@ func handleTurnEnd(env sessionEventEnvelope, view json.RawMessage, tr *translato
 		},
 	})
 
+	if data.StopReason == "abort" {
+		// The turn was cancelled: the requests it raised will never
+		// be answered, and the host drops them on its own side.
+		d.clearPending("turn_aborted")
+	}
+
 	// Reset per-turn state.
 	tr.active = false
 	tr.textDelivered = false

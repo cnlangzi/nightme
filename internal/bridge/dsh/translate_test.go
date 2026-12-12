@@ -168,7 +168,12 @@ func TestHandleTurnEnd_Abort_Interrupted(t *testing.T) {
 	tr := newTranslator("dsh", "/tmp")
 	st := newWireState()
 	c := &collectDeliver{}
-	dispatcher := newDispatcher(tr, st, nil, c.deliver)
+	drv := &driver{
+		pendingApprovals: map[string]*pendingApproval{},
+		pendingQuestions: map[string][]questionPayload{},
+		closed:           make(chan struct{}),
+	}
+	dispatcher := newDispatcher(tr, st, drv, c.deliver)
 	tr.active = true
 
 	env, _ := decodeMuxEvent(t, makeMuxEvent(t, "turn/end", `{"turn":1,"stopReason":"abort"}`))

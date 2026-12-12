@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -134,6 +135,26 @@ func TestAutoAllowSessionPermission_FallsBackToFIFO(t *testing.T) {
 	}
 	if err := autoAllowSessionPermission(plain, keyed); err != nil {
 		t.Fatalf("autoAllowSessionPermission on a keyless bridge: %v", err)
+	}
+}
+
+// TestCardNonce_Uniqueness pins the property the card id depends
+// on: the nonce tells two cards for the same request apart, and it
+// does not come from the wall clock — the clock's resolution is a
+// millisecond on Windows and a microsecond on macOS, so two cards
+// raised inside one tick would share an id. A colon in the nonce
+// would cut the key short when the id is parsed back.
+func TestCardNonce_Uniqueness(t *testing.T) {
+	seen := map[string]bool{}
+	for range 1000 {
+		n := CardNonce()
+		if seen[n] {
+			t.Fatalf("CardNonce returned %q twice", n)
+		}
+		seen[n] = true
+		if strings.Contains(n, ":") {
+			t.Fatalf("CardNonce = %q, want no colon", n)
+		}
 	}
 }
 

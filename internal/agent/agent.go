@@ -18,6 +18,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -316,6 +318,32 @@ func PendingRequestKey(rawID string) string {
 	return PendingRequestKeyPrefix + rawID
 }
 
+// cardNonceSeq numbers the nonces of one process run.
+var cardNonceSeq atomic.Uint64
+
+// cardNonceRun tells the nonces of this run apart from those of an
+// earlier run, so a card rendered before a restart cannot share an
+// id with one rendered after it.
+var cardNonceRun = func() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// The counter keeps the nonces of this run apart; the
+		// prefix only has to tell two runs apart.
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}()
+
+// CardNonce mints the part of a card id that tells two cards apart.
+//
+// The wall clock cannot do this: its resolution is a millisecond on
+// Windows and a microsecond on macOS, so two cards raised inside one
+// tick would carry the same id and overwrite each other in a
+// channel's in-flight map.
+func CardNonce() string {
+	return cardNonceRun + "-" + strconv.FormatUint(cardNonceSeq.Add(1), 16)
+}
+
 // KeyedChoiceRequestID is the id a card carries for a keyed pending
 // request.
 //
@@ -332,8 +360,7 @@ func KeyedChoiceRequestID(asID, key string) string {
 	if asID == "" || key == "" {
 		return ""
 	}
-	return PendingRequestKeyPrefix + asID + ":" +
-		strconv.FormatInt(time.Now().UnixNano(), 10) + ":" + key
+	return PendingRequestKeyPrefix + asID + ":" + CardNonce() + ":" + key
 }
 
 // ParseKeyedChoiceRequestID splits a card id back into the

@@ -23,7 +23,6 @@ package outbound
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
 	"github.com/cnlangzi/nightme/internal/messages"
@@ -377,11 +376,6 @@ func permissionBody(req *agent.AgentPermissionRequest) string {
 
 // permissionRequestID is the correlation token the card carries
 // back on click. A bridge that keys its pending requests supplies
-// the key, so the click answers the request the card was raised
-// for; a bridge without keys gets a token that is unique to this
-// card and claims nothing.
-// permissionRequestID is the correlation token the card carries
-// back on click. A bridge that keys its pending requests supplies
 // the key, and the token scopes it to the AgentSession that holds
 // the request plus this one card; a bridge without a key, or a
 // caller that cannot name the session, gets a token that is unique
@@ -390,7 +384,7 @@ func permissionRequestID(chatID, asID string, req *agent.AgentPermissionRequest)
 	if id := agent.KeyedChoiceRequestID(asID, req.RequestID); id != "" {
 		return id
 	}
-	return fmt.Sprintf("perm:%s:%d", chatID, time.Now().UnixNano())
+	return fmt.Sprintf("perm:%s:%s", chatID, agent.CardNonce())
 }
 
 // permissionChoiceOptions maps a permission request onto card

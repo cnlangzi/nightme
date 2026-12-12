@@ -179,7 +179,7 @@ mcode 的问卷（`ask_user_question`）走哪条通道，由客户端在 `initi
 
 `action: "decline"` 与残缺的 `accept` 的区别很重要：必答步骤缺答案时 mcode 的问卷校验会失败，整份问卷被 dismiss，**不会**退回权限通道。decline 是明确的拒绝，语义上比半份答案干净。
 
-**挂起请求按 id 应答**：bridge 把每个未应答的请求（`elicitation/create` 与 `session/request_permission`）连同它的 JSON-RPC id 记在挂起队列里，请求 id 的原文加 `acp:` 前缀是该请求的 key。卡片的 `RequestID` 是 `acp:<asID>:<nonce>:<key>`：key 只在一条 bridge 连接内唯一，而各 channel 按 `RequestID` 索引在飞的卡片、chat 层也要知道是哪条 AgentSession 持有这个请求，所以卡片 id 带上 AgentSession 与一个每卡唯一的 nonce，key 原样放在最后一段。点击把 `RequestID` 原样带回，chat 层据此找到那条 AgentSession，`SendPermissionFor(requestID, answer)` 只应答这一条，其余条目保持原有顺序；队列里没有这条时返回 `agent.ErrNoPendingRequest`，队列不变、不写任何帧。没有 JSON-RPC id 的 legacy 权限请求没有 key，卡片用合成的 `perm:<chatID>:<ts>`，点击沿用 FIFO（应答队首）。
+**挂起请求按 id 应答**：bridge 把每个未应答的请求（`elicitation/create` 与 `session/request_permission`）连同它的 JSON-RPC id 记在挂起队列里，请求 id 的原文加 `acp:` 前缀是该请求的 key。卡片的 `RequestID` 是 `acp:<asID>:<nonce>:<key>`：key 只在一条 bridge 连接内唯一，而各 channel 按 `RequestID` 索引在飞的卡片、chat 层也要知道是哪条 AgentSession 持有这个请求，所以卡片 id 带上 AgentSession 与一个每卡唯一的 nonce，key 原样放在最后一段。点击把 `RequestID` 原样带回，chat 层据此找到那条 AgentSession，`SendPermissionFor(requestID, answer)` 只应答这一条，其余条目保持原有顺序；队列里没有这条时返回 `agent.ErrNoPendingRequest`，队列不变、不写任何帧。没有 JSON-RPC id 的 legacy 权限请求没有 key，卡片用合成的 `perm:<chatID>:<nonce>`，点击沿用 FIFO（应答队首）。
 
 **点击命中已失效的请求**：nightme 在聊天里提示用户"这份问卷已不再等待作答"，并把"问卷原文（问句与选项文案）+ 我的选择"作为一条普通用户消息入队转给 agent —— 答案不丢，agent 也看得懂自己在问什么。转发消息走正常入队路径（`QueueUserMessage` + `TryFlush`），不进 driver。
 

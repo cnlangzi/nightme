@@ -994,11 +994,24 @@ func TestTranslate_EventPermission_CarriesTheBridgeRequestKey(t *testing.T) {
 		t.Fatalf("RequestID = %q, want a per-card unique id", other.Choice.RequestID)
 	}
 
+	// Two cards for one request of one session collide just as
+	// badly: the channels index their in-flight cards by the id.
+	same, _ := TranslateFor("chat1", "as_1", ev)
+	if same.Choice.RequestID == msg.Choice.RequestID {
+		t.Fatalf("RequestID = %q, want a per-card unique id", same.Choice.RequestID)
+	}
+
 	msg, ok = Translate("chat1", ev)
 	if !ok || msg.Choice == nil {
 		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
 	}
 	if !strings.HasPrefix(msg.Choice.RequestID, "perm:chat1:") {
 		t.Errorf("RequestID = %q, want the synthesized perm: token", msg.Choice.RequestID)
+	}
+
+	// A bridge without keys still gets one id per card.
+	again, _ := Translate("chat1", ev)
+	if again.Choice.RequestID == msg.Choice.RequestID {
+		t.Fatalf("RequestID = %q, want a per-card unique id", again.Choice.RequestID)
 	}
 }

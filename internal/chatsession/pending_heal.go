@@ -385,7 +385,7 @@ func (cs *ChatSession) forwardStaleAnswer(requestID, option string, card *messag
 		asID = as.ID
 	}
 	msg := Message{
-		ID:         fmt.Sprintf("heal-answer:%s:%d", asID, time.Now().UnixNano()),
+		ID:         fmt.Sprintf("heal-answer:%s:%s", asID, agent.CardNonce()),
 		ChatID:     cs.ChatID,
 		Blocks:     []agent.ContentBlock{{Type: agent.ContentText, Text: staleAnswerText(card, option)}},
 		ReceivedAt: time.Now(),

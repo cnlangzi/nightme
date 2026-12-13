@@ -3,7 +3,7 @@ package config
 import "testing"
 
 // TestPendingRequestTimeout_Default pins the shipped threshold: a
-// request may stay unanswered for half an hour before the chat
+// request may stay unanswered for five minutes before the chat
 // offers to restart the session.
 func TestPendingRequestTimeout_Default(t *testing.T) {
 	t.Setenv("NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN", "")
@@ -12,8 +12,8 @@ func TestPendingRequestTimeout_Default(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Session.PendingRequestTimeoutMin != 30 {
-		t.Errorf("PendingRequestTimeoutMin = %d, want 30", cfg.Session.PendingRequestTimeoutMin)
+	if cfg.Session.PendingRequestTimeoutMin != 5 {
+		t.Errorf("PendingRequestTimeoutMin = %d, want 5", cfg.Session.PendingRequestTimeoutMin)
 	}
 }
 
@@ -40,7 +40,7 @@ func TestPendingRequestTimeout_UnparseableEnvKeepsTheDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Session.PendingRequestTimeoutMin != 30 {
-		t.Errorf("PendingRequestTimeoutMin = %d, want 30", cfg.Session.PendingRequestTimeoutMin)
+	if cfg.Session.PendingRequestTimeoutMin != 5 {
+		t.Errorf("PendingRequestTimeoutMin = %d, want 5", cfg.Session.PendingRequestTimeoutMin)
 	}
 }

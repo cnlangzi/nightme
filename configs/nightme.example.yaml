@@ -91,7 +91,7 @@ session:
 
   # How long a permission / questionnaire request may stay
   # unanswered before the chat offers to restart the session.
-  pending_request_timeout_min: 30  # minutes
+  pending_request_timeout_min: 5  # minutes
 
 logging:
   # One of debug, info, warn, error (case-insensitive).

@@ -29,7 +29,7 @@ import (
 const (
 	// DefaultPendingRequestTimeout is how long a request may stay
 	// unanswered before the user is offered a session restart.
-	DefaultPendingRequestTimeout = 30 * time.Minute
+	DefaultPendingRequestTimeout = 5 * time.Minute
 
 	// pendingRequestPollInterval is how often the watcher looks at
 	// the bridges' pending queues.
@@ -44,6 +44,12 @@ const (
 	healRespawnWait = 15 * time.Second
 	healPollGap     = 100 * time.Millisecond
 )
+
+// pendingPollStallWarn is how long one poll of the bridges' pending
+// queues may take before the watcher says so. A poll that blocks
+// this long is stuck on a bridge that does not answer — the same
+// shape as the outbound stall it exists to detect.
+var pendingPollStallWarn = 15 * time.Second
 
 // HealRequestIDPrefix marks a click on a confirmation card. Such a
 // click is answered by the chat layer and must never reach a bridge's
@@ -68,6 +74,16 @@ type healEpisode struct {
 	// capped is set once the card budget is spent, so the
 	// "no longer asking" notice goes out once and not on every poll.
 	capped bool
+}
+
+// healObservation is what the watcher remembers about a pending
+// request it has seen: who owes it, and since when the watcher
+// first saw it. It is the source of the "first seen" and "cleared"
+// lines that make a stuck request traceable from the log alone.
+type healObservation struct {
+	asID      string
+	requestID string
+	firstSeen time.Time
 }
 
 func healRequestID(asID, requestID string) string {
@@ -126,8 +142,37 @@ func (cs *ChatSession) WatchPendingRequests(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cs.CheckPendingRequests(time.Now())
+			cs.checkPendingRequestsWatched(time.Now())
 		}
+	}
+}
+
+// checkPendingRequestsWatched runs one poll under a watchdog. A poll
+// that does not come back within pendingPollStallWarn is stuck on a
+// bridge that stopped answering; the line it leaves is the only
+// evidence that the watcher itself is wedged.
+func (cs *ChatSession) checkPendingRequestsWatched(now time.Time) {
+	started := time.Now()
+	done := make(chan struct{})
+	timer := time.NewTimer(pendingPollStallWarn)
+	go func() {
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			slog.Warn("chatsession: pending request poll has not returned",
+				"chat_id", cs.ChatID,
+				"stalled_ms", time.Since(started).Milliseconds(),
+				"queue_len", cs.queueLen())
+		}
+	}()
+	cs.CheckPendingRequests(now)
+	close(done)
+	if elapsed := time.Since(started); elapsed > pendingPollStallWarn {
+		slog.Warn("chatsession: pending request poll was slow",
+			"chat_id", cs.ChatID,
+			"elapsed_ms", elapsed.Milliseconds(),
+			"queue_len", cs.queueLen())
 	}
 }
 
@@ -139,18 +184,22 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 	threshold := cs.pendingRequestThreshold()
 	em := cs.Emitter()
 	seen := make(map[string]struct{})
+	observed := make(map[string]struct{})
 	for _, as := range cs.Pool() {
 		h := as.Handle()
 		if h == nil {
 			continue
 		}
 		for _, pending := range h.PendingRequests() {
+			key := episodeKey(as.ID, pending.ID)
+			observed[key] = struct{}{}
+			cs.notePendingObservation(key, as, pending, now, threshold)
 			if pending.ID == "" {
 				// A request the bridge cannot key cannot be
 				// healed by key; leave it to the FIFO path.
 				continue
 			}
-			seen[episodeKey(as.ID, pending.ID)] = struct{}{}
+			seen[key] = struct{}{}
 			if pending.Since.IsZero() || now.Sub(pending.Since) < threshold {
 				continue
 			}
@@ -158,6 +207,72 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 		}
 	}
 	cs.forgetHealEpisodes(seen)
+	cs.forgetObservations(observed, now)
+}
+
+// notePendingObservation records the moment the watcher first saw a
+// pending request and logs it. Every request the bridge owes gets
+// exactly one such line, so the log alone says when the request was
+// queued and how long it has been waiting.
+func (cs *ChatSession) notePendingObservation(key string, as *AgentSession, pending agent.PendingRequest, now time.Time, threshold time.Duration) {
+	cs.healMu.Lock()
+	if cs.healObservations == nil {
+		cs.healObservations = make(map[string]healObservation)
+	}
+	if _, ok := cs.healObservations[key]; ok {
+		cs.healMu.Unlock()
+		return
+	}
+	cs.healObservations[key] = healObservation{
+		asID:      as.ID,
+		requestID: pending.ID,
+		firstSeen: now,
+	}
+	cs.healMu.Unlock()
+
+	age := time.Duration(0)
+	if !pending.Since.IsZero() {
+		age = now.Sub(pending.Since)
+	}
+	slog.Info("chatsession: pending request observed",
+		"chat_id", cs.ChatID,
+		"as_id", as.ID,
+		"request_id", pending.ID,
+		"kind", pending.Kind,
+		"tool", pending.Tool,
+		"action", pending.Action,
+		"since", pendingSince(pending),
+		"age_ms", age.Milliseconds(),
+		"threshold_ms", threshold.Milliseconds(),
+		"queue_len", cs.queueLen())
+}
+
+// forgetObservations drops the records of the requests that left the
+// bridges' queues and says how long they were watched.
+func (cs *ChatSession) forgetObservations(observed map[string]struct{}, now time.Time) {
+	cs.healMu.Lock()
+	defer cs.healMu.Unlock()
+	for key, obs := range cs.healObservations {
+		if _, ok := observed[key]; ok {
+			continue
+		}
+		delete(cs.healObservations, key)
+		slog.Info("chatsession: pending request cleared",
+			"chat_id", cs.ChatID,
+			"as_id", obs.asID,
+			"request_id", obs.requestID,
+			"watched_ms", now.Sub(obs.firstSeen).Milliseconds(),
+			"queue_len", cs.queueLen())
+	}
+}
+
+// pendingSince renders a request's enqueue time for the log. A
+// request that never reported one has no timestamp to show.
+func pendingSince(pending agent.PendingRequest) string {
+	if pending.Since.IsZero() {
+		return ""
+	}
+	return pending.Since.UTC().Format(time.RFC3339)
 }
 
 // raiseHealCard asks the user whether to restart the session, until
@@ -200,9 +315,22 @@ func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequ
 	ep.lastCardAt = now
 	cs.healMu.Unlock()
 
+	age := time.Duration(0)
+	if !pending.Since.IsZero() {
+		age = now.Sub(pending.Since)
+	}
+	slog.Warn("chatsession: raising the confirmation card",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"kind", pending.Kind, "tool", pending.Tool,
+		"since", pendingSince(pending),
+		"age_ms", age.Milliseconds(), "threshold_ms", threshold.Milliseconds(),
+		"queue_len", cs.queueLen())
 	if em == nil {
+		slog.Warn("chatsession: confirmation card not sent, no emitter",
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID)
 		return
 	}
+	sentAt := time.Now()
 	_, err := em.Send(cs.Context(), messages.OutboundMessage{
 		ChatID: cs.ChatID,
 		Kind:   messages.OutChoice,
@@ -222,9 +350,13 @@ func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequ
 	})
 	if err != nil {
 		slog.Warn("chatsession: confirmation card send failed",
-			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID, "err", err)
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+			"send_elapsed_ms", time.Since(sentAt).Milliseconds(), "err", err)
 		return
 	}
+	slog.Warn("chatsession: confirmation card sent",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"send_elapsed_ms", time.Since(sentAt).Milliseconds())
 	// The budget is spent by cards the user can actually see.
 	cs.healMu.Lock()
 	if ep := cs.healEpisodes[key]; ep != nil {

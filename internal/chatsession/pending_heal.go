@@ -148,26 +148,21 @@ func (cs *ChatSession) WatchPendingRequests(ctx context.Context) {
 }
 
 // checkPendingRequestsWatched runs one poll under a watchdog. A poll
-// that does not come back within pendingPollStallWarn is stuck on a
-// bridge that stopped answering; the line it leaves is the only
-// evidence that the watcher itself is wedged.
+// that does not come back within pendingPollStallWarn is stuck — on a
+// bridge that stopped answering PendingRequests, or on a
+// confirmation card whose send has not returned. The card's own
+// lines (raising the confirmation card / confirmation card sent)
+// say which of the two it was.
 func (cs *ChatSession) checkPendingRequestsWatched(now time.Time) {
 	started := time.Now()
-	done := make(chan struct{})
-	timer := time.NewTimer(pendingPollStallWarn)
-	go func() {
-		select {
-		case <-done:
-			timer.Stop()
-		case <-timer.C:
-			slog.Warn("chatsession: pending request poll has not returned",
-				"chat_id", cs.ChatID,
-				"stalled_ms", time.Since(started).Milliseconds(),
-				"queue_len", cs.queueLen())
-		}
-	}()
+	timer := time.AfterFunc(pendingPollStallWarn, func() {
+		slog.Warn("chatsession: pending request poll has not returned",
+			"chat_id", cs.ChatID,
+			"stalled_ms", time.Since(started).Milliseconds(),
+			"queue_len", cs.queueLen())
+	})
 	cs.CheckPendingRequests(now)
-	close(done)
+	timer.Stop()
 	if elapsed := time.Since(started); elapsed > pendingPollStallWarn {
 		slog.Warn("chatsession: pending request poll was slow",
 			"chat_id", cs.ChatID,
@@ -191,15 +186,14 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 			continue
 		}
 		for _, pending := range h.PendingRequests() {
-			key := episodeKey(as.ID, pending.ID)
-			observed[key] = struct{}{}
-			cs.notePendingObservation(key, as, pending, now, threshold)
+			observed[observationKey(as.ID, pending)] = struct{}{}
+			cs.notePendingObservation(as, pending, now, threshold)
 			if pending.ID == "" {
 				// A request the bridge cannot key cannot be
 				// healed by key; leave it to the FIFO path.
 				continue
 			}
-			seen[key] = struct{}{}
+			seen[episodeKey(as.ID, pending.ID)] = struct{}{}
 			if pending.Since.IsZero() || now.Sub(pending.Since) < threshold {
 				continue
 			}
@@ -210,11 +204,24 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 	cs.forgetObservations(observed, now)
 }
 
+// observationKey identifies one pending request for the watcher's
+// first-observation log. A keyed request is named by its id; an
+// unkeyed one by the fields that describe it, so two unkeyed
+// requests of the same session do not collapse into one line.
+func observationKey(asID string, pending agent.PendingRequest) string {
+	if pending.ID != "" {
+		return episodeKey(asID, pending.ID)
+	}
+	return episodeKey(asID, "\x00"+pending.Tool+"|"+pending.Action+"|"+
+		pending.Since.UTC().Format(time.RFC3339Nano))
+}
+
 // notePendingObservation records the moment the watcher first saw a
 // pending request and logs it. Every request the bridge owes gets
 // exactly one such line, so the log alone says when the request was
 // queued and how long it has been waiting.
-func (cs *ChatSession) notePendingObservation(key string, as *AgentSession, pending agent.PendingRequest, now time.Time, threshold time.Duration) {
+func (cs *ChatSession) notePendingObservation(as *AgentSession, pending agent.PendingRequest, now time.Time, threshold time.Duration) {
+	key := observationKey(as.ID, pending)
 	cs.healMu.Lock()
 	if cs.healObservations == nil {
 		cs.healObservations = make(map[string]healObservation)

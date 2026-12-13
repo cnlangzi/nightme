@@ -179,6 +179,30 @@ func TestRaiseHealCard_LogsBeforeAndAfterTheSend(t *testing.T) {
 	}
 }
 
+// TestCheckPendingRequests_UnkeyedRequestsAreObservedSeparately pins
+// that two requests the bridge cannot key are two lines: they share
+// no id, so nothing but their own fields tells them apart.
+func TestCheckPendingRequests_UnkeyedRequestsAreObservedSeparately(t *testing.T) {
+	buf := captureLogs(t, slog.LevelInfo)
+	cs, sp, _ := newPendingChat(t)
+
+	sp.current().setPending(
+		agent.PendingRequest{Tool: "Bash", Since: time.Now().Add(-time.Minute)},
+		agent.PendingRequest{Tool: "Read", Since: time.Now().Add(-2 * time.Minute)},
+	)
+	cs.CheckPendingRequests(time.Now())
+
+	logs := buf.String()
+	if got := strings.Count(logs, "pending request observed"); got != 2 {
+		t.Errorf("observation lines = %d, want one per unkeyed request:\n%s", got, logs)
+	}
+	for _, want := range []string{"tool=Bash", "tool=Read"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs = %q, want them to carry %q", logs, want)
+		}
+	}
+}
+
 // TestCheckPendingRequests_PollWatchdog pins that a poll that stops
 // answering says so instead of leaving no trace at all.
 func TestCheckPendingRequests_PollWatchdog(t *testing.T) {

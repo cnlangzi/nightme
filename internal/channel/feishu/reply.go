@@ -194,36 +194,26 @@ func (a *Adapter) ReplyInBoth(ctx context.Context, parentMsgID string, body *lar
 	if body == nil {
 		return "", errors.New("feishu: ReplyInBoth: body is nil")
 	}
-	var messageID string
-	// The limiter wait and the SDK call share one attempt deadline.
-	err := boundedCall(ctx, func(callCtx context.Context) error {
-		// F-35: outbound rate limiter (5 QPS per bot).
-		if err := a.limiter.Wait(callCtx); err != nil {
-			return fmt.Errorf("feishu: ReplyInBoth rate limit: %w", err)
-		}
+	return a.boundedReply(ctx, "ReplyInBoth", func(callCtx context.Context) (string, error) {
 		req := larkim.NewReplyMessageReqBuilder().
 			MessageId(parentMsgID).
 			Body(body.Build()).
 			Build()
 		resp, err := a.larkClient.Im.V1.Message.Reply(callCtx, req)
 		if err != nil {
-			return fmt.Errorf("feishu: ReplyInBoth reply: %w", err)
+			return "", fmt.Errorf("feishu: ReplyInBoth reply: %w", err)
 		}
 		if resp == nil {
-			return errors.New("feishu: ReplyInBoth: nil response")
+			return "", errors.New("feishu: ReplyInBoth: nil response")
 		}
 		if !resp.Success() {
-			return fmt.Errorf("feishu: ReplyInBoth failed: code=%d msg=%s", resp.Code, resp.Msg)
+			return "", fmt.Errorf("feishu: ReplyInBoth failed: code=%d msg=%s", resp.Code, resp.Msg)
 		}
 		if resp.Data != nil && resp.Data.MessageId != nil {
-			messageID = *resp.Data.MessageId
+			return *resp.Data.MessageId, nil
 		}
-		return nil
+		return "", nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return messageID, nil
 }
 
 // ReplyInThread sends a reply to parentMsgID visible ONLY in the Thread
@@ -278,12 +268,7 @@ func (a *Adapter) ReplyInThread(ctx context.Context, parentMsgID string, body *l
 	if body == nil {
 		return "", errors.New("feishu: ReplyInThread: body is nil")
 	}
-	var messageID string
-	// The limiter wait and the SDK call share one attempt deadline.
-	err := boundedCall(ctx, func(callCtx context.Context) error {
-		if err := a.limiter.Wait(callCtx); err != nil {
-			return fmt.Errorf("feishu: ReplyInThread rate limit: %w", err)
-		}
+	return a.boundedReply(ctx, "ReplyInThread", func(callCtx context.Context) (string, error) {
 		// Force reply_in_thread=true directly on the SDK builder. Idempotent
 		// even if the caller already set it on the body.
 		body.ReplyInThread(true)
@@ -294,23 +279,19 @@ func (a *Adapter) ReplyInThread(ctx context.Context, parentMsgID string, body *l
 			Build()
 		resp, err := a.larkClient.Im.V1.Message.Reply(callCtx, req)
 		if err != nil {
-			return fmt.Errorf("feishu: ReplyInThread reply: %w", err)
+			return "", fmt.Errorf("feishu: ReplyInThread reply: %w", err)
 		}
 		if resp == nil {
-			return errors.New("feishu: ReplyInThread: nil response")
+			return "", errors.New("feishu: ReplyInThread: nil response")
 		}
 		if !resp.Success() {
-			return fmt.Errorf("feishu: ReplyInThread failed: code=%d msg=%s", resp.Code, resp.Msg)
+			return "", fmt.Errorf("feishu: ReplyInThread failed: code=%d msg=%s", resp.Code, resp.Msg)
 		}
 		if resp.Data != nil && resp.Data.MessageId != nil {
-			messageID = *resp.Data.MessageId
+			return *resp.Data.MessageId, nil
 		}
-		return nil
+		return "", nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return messageID, nil
 }
 
 // ReplyInChat sends a brand-new top-level message to chatID without any
@@ -340,12 +321,7 @@ func (a *Adapter) ReplyInChat(ctx context.Context, chatID string, body *larkim.C
 	if body == nil {
 		return "", errors.New("feishu: ReplyInChat: body is nil")
 	}
-	var messageID string
-	// The limiter wait and the SDK call share one attempt deadline.
-	err := boundedCall(ctx, func(callCtx context.Context) error {
-		if err := a.limiter.Wait(callCtx); err != nil {
-			return fmt.Errorf("feishu: ReplyInChat rate limit: %w", err)
-		}
+	return a.boundedReply(ctx, "ReplyInChat", func(callCtx context.Context) (string, error) {
 		// chatID was set when the caller built the body with
 		// NewCreateMessageReqBody(chatID), but they may have overridden it.
 		// Force the method-arg chatID here to defend against wrong-wiring.
@@ -356,17 +332,40 @@ func (a *Adapter) ReplyInChat(ctx context.Context, chatID string, body *larkim.C
 			Build()
 		resp, err := a.larkClient.Im.V1.Message.Create(callCtx, req)
 		if err != nil {
-			return fmt.Errorf("feishu: ReplyInChat create: %w", err)
+			return "", fmt.Errorf("feishu: ReplyInChat create: %w", err)
 		}
 		if resp == nil {
-			return errors.New("feishu: ReplyInChat: nil response")
+			return "", errors.New("feishu: ReplyInChat: nil response")
 		}
 		if !resp.Success() {
-			return fmt.Errorf("feishu: ReplyInChat failed: code=%d msg=%s", resp.Code, resp.Msg)
+			return "", fmt.Errorf("feishu: ReplyInChat failed: code=%d msg=%s", resp.Code, resp.Msg)
 		}
 		if resp.Data != nil && resp.Data.MessageId != nil {
-			messageID = *resp.Data.MessageId
+			return *resp.Data.MessageId, nil
 		}
+		return "", nil
+	})
+}
+
+// boundedReply runs one outbound reply / create under the attempt
+// deadline. The F-35 limiter wait and the SDK call share it, so a
+// reply that neither the limiter nor Feishu answers cannot hold the
+// caller for longer than one attempt.
+//
+// op names the operation in the error text ("ReplyInChat"); call
+// performs the SDK call and returns the created message id.
+func (a *Adapter) boundedReply(ctx context.Context, op string, call func(context.Context) (string, error)) (string, error) {
+	var messageID string
+	err := boundedCall(ctx, func(callCtx context.Context) error {
+		// F-35: outbound rate limiter (5 QPS per bot).
+		if err := a.limiter.Wait(callCtx); err != nil {
+			return fmt.Errorf("feishu: %s rate limit: %w", op, err)
+		}
+		id, err := call(callCtx)
+		if err != nil {
+			return err
+		}
+		messageID = id
 		return nil
 	})
 	if err != nil {

@@ -1780,12 +1780,19 @@ func (a *Adapter) Send(ctx context.Context, msg messages.OutboundMessage) (strin
 		// prepended to the card title by buildInteractiveCard so
 		// the user can scan the main chat and immediately see
 		// the prompt (same pattern as 💭 for OutThinking).
+		started := time.Now()
 		msgID, err := a.sendContent(ctx, msg.ChatID, interactiveMessageType, content, "", false)
+		if err == nil && msgID == "" {
+			err = errors.New("feishu: OutChoice send returned empty message id")
+		}
+		a.logOutgoing("send_choice_card", msg.ChatID, msgID, err,
+			slog.String("request_id", msg.Choice.RequestID),
+			slog.Int("options", len(msg.Choice.Options)),
+			slog.Int("questions", len(msg.Choice.Questions)),
+			slog.Int("choice_kind", int(msg.Choice.Kind)),
+			slog.Int64("elapsed_ms", time.Since(started).Milliseconds()))
 		if err != nil {
 			return "", err
-		}
-		if msgID == "" {
-			return "", errors.New("feishu: OutChoice send returned empty message id")
 		}
 		a.rememberOptCard(msg.ChatID, msgID, msg.Choice)
 		return msgID, nil
@@ -1806,7 +1813,14 @@ func (a *Adapter) Send(ctx context.Context, msg messages.OutboundMessage) (strin
 		if target == "" {
 			return "", nil
 		}
-		if err := a.patchOptCardSettled(ctx, target, msg.Choice); err != nil {
+		started := time.Now()
+		err := a.patchOptCardSettled(ctx, target, msg.Choice)
+		a.logOutgoing("patch_choice_card", msg.ChatID, target, err,
+			slog.String("request_id", msg.Choice.RequestID),
+			slog.Int("options", len(msg.Choice.Options)),
+			slog.Int("questions", len(msg.Choice.Questions)),
+			slog.Int64("elapsed_ms", time.Since(started).Milliseconds()))
+		if err != nil {
 			return "", err
 		}
 		return "", nil
@@ -3514,11 +3528,13 @@ func (a *Adapter) BuildBlocks(text string, attachments []messages.Attachment) []
 // but not what the bot sent back.
 //
 // `kind` is one of "send_text", "add_reaction", "delete_reaction",
-// "update_message", "send_card". `target` is the chat ID for text
-// sends and the message ID for reactions / updates. `id` is the
-// created resource ID (message ID, reaction ID) or "" if not
-// applicable. err is non-nil for failed calls.
-func (a *Adapter) logOutgoing(kind, target, id string, err error) {
+// "update_message", "send_card", "send_choice_card",
+// "patch_choice_card". `target` is the chat ID for text sends and
+// the message ID for reactions / updates. `id` is the created
+// resource ID (message ID, reaction ID) or "" if not applicable.
+// err is non-nil for failed calls. extra carries the call-specific
+// fields — the request id of a choice card, the time the call took.
+func (a *Adapter) logOutgoing(kind, target, id string, err error, extra ...slog.Attr) {
 	a.mu.RLock()
 	logger := a.logger
 	health := a.health
@@ -3531,6 +3547,7 @@ func (a *Adapter) logOutgoing(kind, target, id string, err error) {
 		slog.String("target", target),
 		slog.String("id", id),
 	}
+	attrs = append(attrs, extra...)
 	if err != nil {
 		// F-40: surface failed sends on the health event ring so
 		// `nightme health` shows the recent degradation timeline.
@@ -3733,13 +3750,13 @@ func (a *Adapter) AddReaction(ctx context.Context, messageID, reactionType strin
 	if a.larkClient == nil || a.larkClient.Im == nil || a.larkClient.Im.V1 == nil || a.larkClient.Im.V1.MessageReaction == nil {
 		return "", errors.New("feishu: REST client not initialized")
 	}
-	// F-35: 出口过限速器，预防触发飞书 230001。
-	if err := a.limiter.Wait(ctx); err != nil {
-		return "", err
-	}
 	// F-36: transient 错误（timeout/EOF）按指数退避重试。
 	// permanent 错误（含 reaction 不存在 / reaction 重复添加）立即返回。
-	return WithTransientRetryMsg(ctx, RetryOpts{
+	// 每个 attempt 有自己的时限，整次调用有总预算；deadline 是终态，
+	// 重试会加上第二个 reaction。
+	budgetCtx, cancelBudget := context.WithTimeout(ctx, feishuSendBudget)
+	defer cancelBudget()
+	return WithTransientRetryMsg(budgetCtx, RetryOpts{
 		Op:     "add_reaction",
 		Cfg:    DefaultRetryConfig,
 		Logger: a.logger,
@@ -3748,7 +3765,9 @@ func (a *Adapter) AddReaction(ctx context.Context, messageID, reactionType strin
 			"reaction_type", reactionType,
 		},
 	}, func() (string, error) {
-		return a.addReactionOnce(ctx, messageID, reactionType)
+		return boundedCallMsg(budgetCtx, func(attemptCtx context.Context) (string, error) {
+			return a.addReactionOnce(attemptCtx, messageID, reactionType)
+		})
 	})
 }
 
@@ -3756,6 +3775,10 @@ func (a *Adapter) AddReaction(ctx context.Context, messageID, reactionType strin
 // loop in AddReaction calls this so a transient failure re-executes
 // the whole SDK call (including the limiter wait).
 func (a *Adapter) addReactionOnce(ctx context.Context, messageID, reactionType string) (string, error) {
+	// F-35: 出口过限速器，预防触发飞书 230001。
+	if err := a.limiter.Wait(ctx); err != nil {
+		return "", err
+	}
 	body := larkim.NewCreateMessageReactionReqBodyBuilder().
 		ReactionType(larkim.NewEmojiBuilder().EmojiType(reactionType).Build()).
 		Build()
@@ -3798,18 +3821,21 @@ func (a *Adapter) DeleteReaction(ctx context.Context, messageID, reactionID stri
 		MessageId(messageID).
 		ReactionId(reactionID).
 		Build()
-	resp, err := a.larkClient.Im.V1.MessageReaction.Delete(ctx, req)
-	if err != nil {
-		err = fmt.Errorf("feishu: delete reaction: %w", err)
-		a.logOutgoing("delete_reaction", messageID, reactionID, err)
-		return err
-	}
-	if resp == nil || !resp.Success() {
-		code := 0
-		if resp != nil {
-			code = resp.Code
+	err := boundedCall(ctx, func(callCtx context.Context) error {
+		resp, err := a.larkClient.Im.V1.MessageReaction.Delete(callCtx, req)
+		if err != nil {
+			return fmt.Errorf("feishu: delete reaction: %w", err)
 		}
-		err = fmt.Errorf("feishu: delete reaction failed with code %d", code)
+		if resp == nil || !resp.Success() {
+			code := 0
+			if resp != nil {
+				code = resp.Code
+			}
+			return fmt.Errorf("feishu: delete reaction failed with code %d", code)
+		}
+		return nil
+	})
+	if err != nil {
 		a.logOutgoing("delete_reaction", messageID, reactionID, err)
 		return err
 	}
@@ -3849,18 +3875,21 @@ func (a *Adapter) UpdateMessage(ctx context.Context, messageID, text string) err
 		MessageId(messageID).
 		Body(body).
 		Build()
-	resp, err := a.larkClient.Im.V1.Message.Update(ctx, req)
-	if err != nil {
-		err = fmt.Errorf("feishu: update message: %w", err)
-		a.logOutgoing("update_message", messageID, "", err)
-		return err
-	}
-	if resp == nil || !resp.Success() {
-		code := 0
-		if resp != nil {
-			code = resp.Code
+	err = boundedCall(ctx, func(callCtx context.Context) error {
+		resp, err := a.larkClient.Im.V1.Message.Update(callCtx, req)
+		if err != nil {
+			return fmt.Errorf("feishu: update message: %w", err)
 		}
-		err = fmt.Errorf("feishu: update message failed with code %d", code)
+		if resp == nil || !resp.Success() {
+			code := 0
+			if resp != nil {
+				code = resp.Code
+			}
+			return fmt.Errorf("feishu: update message failed with code %d", code)
+		}
+		return nil
+	})
+	if err != nil {
 		a.logOutgoing("update_message", messageID, "", err)
 		return err
 	}
@@ -3931,7 +3960,13 @@ func (a *Adapter) sendContent(ctx context.Context, chatID, msgType, content, roo
 	// 指数退避重试；permanent 错误（含 230011/231003 terminal）
 	// 立即返回。retry 与 F-35 limiter 正交：limiter 在 SDK call
 	// 内部防 230001，本层在 sendContent 外层防 transient。
-	msgID, err := WithTransientRetryMsg(ctx, RetryOpts{
+	//
+	// 每个 attempt 有自己的时限，整次发送有总预算；两者都从传入
+	// ctx 派生，传入 ctx 的 deadline 更早时以传入者为准。
+	budgetCtx, cancelBudget := context.WithTimeout(ctx, feishuSendBudget)
+	defer cancelBudget()
+
+	msgID, err := WithTransientRetryMsg(budgetCtx, RetryOpts{
 		Op:     "send",
 		Cfg:    DefaultRetryConfig,
 		Logger: a.logger,
@@ -3942,7 +3977,9 @@ func (a *Adapter) sendContent(ctx context.Context, chatID, msgType, content, roo
 			"reply_in_thread", replyInThread,
 		},
 	}, func() (string, error) {
-		return send(ctx, chatID, msgType, content, rootID, replyInThread)
+		return boundedCallMsg(budgetCtx, func(attemptCtx context.Context) (string, error) {
+			return send(attemptCtx, chatID, msgType, content, rootID, replyInThread)
+		})
 	})
 
 	// §15.2 fallback：Reply target unavailable（230011/231003），
@@ -3962,7 +3999,7 @@ func (a *Adapter) sendContent(ctx context.Context, chatID, msgType, content, roo
 				"reason", "reply_target_unavailable",
 			},
 		}, 0, 0, err, nil)
-		return WithTransientRetryMsg(ctx, RetryOpts{
+		return WithTransientRetryMsg(budgetCtx, RetryOpts{
 			Op:     "send_top_level",
 			Cfg:    DefaultRetryConfig,
 			Logger: a.logger,
@@ -3972,7 +4009,9 @@ func (a *Adapter) sendContent(ctx context.Context, chatID, msgType, content, roo
 				"root_id", "", // fallback intentionally clears root_id
 			},
 		}, func() (string, error) {
-			return send(ctx, chatID, msgType, content, "", false)
+			return boundedCallMsg(budgetCtx, func(attemptCtx context.Context) (string, error) {
+				return send(attemptCtx, chatID, msgType, content, "", false)
+			})
 		})
 	}
 	return msgID, err
@@ -4198,6 +4237,10 @@ func (a *Adapter) SendCardForReceipt(ctx context.Context, chatID, content, rootI
 // single most common pitfall here — see docs/channel/feishu.md §3.4
 // and §6.3.
 //
+// Each attempt is bounded (feishuCallTimeout) and the whole PATCH
+// gets a budget (feishuSendBudget); a deadline is final, because a
+// retried PATCH can land twice.
+//
 // Returns "" on success (PATCH has no useful body). The
 // receipt's render is the only caller today; it ignores the
 // return value other than nil/non-nil.
@@ -4214,7 +4257,24 @@ func (a *Adapter) PatchMessage(ctx context.Context, messageID, content string) e
 	if update == nil {
 		return errors.New("feishu: update client is nil")
 	}
-	err := update(ctx, messageID, content)
+	// F-36: transient 错误（timeout/EOF）按指数退避重试。
+	// permanent 错误立即返回。PATCH 5/s per message_id 由 receipt
+	// 的 300ms 显式节流保证，mutex 只提供串行化；F-35 limiter 在
+	// retry 内层守住全局 5/s per-user / per-group 桶。
+	budgetCtx, cancelBudget := context.WithTimeout(ctx, feishuSendBudget)
+	defer cancelBudget()
+	err := WithTransientRetry(budgetCtx, RetryOpts{
+		Op:     "patch_message",
+		Cfg:    DefaultRetryConfig,
+		Logger: a.logger,
+		Attrs: []any{
+			"message_id", messageID,
+		},
+	}, func() error {
+		return boundedCall(budgetCtx, func(attemptCtx context.Context) error {
+			return update(attemptCtx, messageID, content)
+		})
+	})
 	a.logOutgoing("patch_message", "", messageID, err)
 	return err
 }
@@ -4292,28 +4352,18 @@ func (a *Adapter) runOptPatch(messageID string) {
 // and calls larkClient.Im.V1.Message.Patch (the PATCH endpoint). The
 // body must already be the JSON-encoded card envelope (or text/post
 // envelope) the API expects.
+//
+// One attempt, no retry: the retry loop and the deadlines live in
+// PatchMessage, the only caller.
 func (a *Adapter) updateViaLark(ctx context.Context, messageID, content string) error {
 	if a.larkClient == nil || a.larkClient.Im == nil || a.larkClient.Im.V1 == nil || a.larkClient.Im.V1.Message == nil {
 		return errors.New("feishu: REST client is nil")
 	}
-	// F-36: transient 错误（timeout/EOF）按指数退避重试。
-	// PATCH 5/s per message_id 由 receipt 的 300ms 显式节流保证，
-	// mutex 只提供串行化；F-35 limiter 在 retry 内层守住全局
-	// 5/s per-user / per-group 桶。
-	return WithTransientRetry(ctx, RetryOpts{
-		Op:     "patch_message",
-		Cfg:    DefaultRetryConfig,
-		Logger: a.logger,
-		Attrs: []any{
-			"message_id", messageID,
-		},
-	}, func() error {
-		return a.patchMessageOnce(ctx, messageID, content)
-	})
+	return a.patchMessageOnce(ctx, messageID, content)
 }
 
-// patchMessageOnce is the unwrapped PATCH body — F-36 retry loop
-// in updateViaLark calls this so a transient failure re-executes the
+// patchMessageOnce is the unwrapped PATCH body — the retry loop in
+// PatchMessage calls this so a transient failure re-executes the
 // whole SDK call (including the F-35 limiter wait).
 func (a *Adapter) patchMessageOnce(ctx context.Context, messageID, content string) error {
 	// F-35: 出口过限速器。

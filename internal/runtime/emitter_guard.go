@@ -66,17 +66,11 @@ func (g *guardedEmitter) Send(ctx context.Context, msg messages.OutboundMessage)
 		ctx = context.Background()
 	}
 	started := time.Now()
-	done := make(chan struct{})
-	timer := time.NewTimer(sendWatchdog)
-	go func() {
-		select {
-		case <-done:
-			timer.Stop()
-		case <-timer.C:
-			g.log().Warn("runtime: outbound send has not returned",
-				append(g.attrs(msg), "stalled_ms", time.Since(started).Milliseconds())...)
-		}
-	}()
+	timer := time.AfterFunc(sendWatchdog, func() {
+		g.log().Warn("runtime: outbound send has not returned",
+			append(g.attrs(msg), "stalled_ms", time.Since(started).Milliseconds())...)
+	})
+	defer timer.Stop()
 
 	sendCtx, cancel := context.WithTimeout(ctx, sendDeadline)
 	defer cancel()
@@ -99,15 +93,14 @@ func (g *guardedEmitter) Send(ctx context.Context, msg messages.OutboundMessage)
 	case res := <-result:
 		id, err = res.id, res.err
 	case <-sendCtx.Done():
-		// The send may have landed as the deadline expired.
+		// The send may have landed as the context ended.
 		select {
 		case res := <-result:
 			id, err = res.id, res.err
 		default:
-			err = &sendTimeoutError{timeout: sendDeadline}
+			err = g.giveUp(ctx)
 		}
 	}
-	close(done)
 
 	elapsed := time.Since(started)
 	attrs := append(g.attrs(msg), "elapsed_ms", elapsed.Milliseconds())
@@ -120,6 +113,17 @@ func (g *guardedEmitter) Send(ctx context.Context, msg messages.OutboundMessage)
 		g.log().Debug("runtime: outbound send done", attrs...)
 	}
 	return id, err
+}
+
+// giveUp says why the guard stopped waiting. The caller's context
+// ending is the caller's business — a session closing mid-send is a
+// cancellation, not a stall — so its error is passed through
+// unchanged. Only the guard's own deadline becomes a timeout error.
+func (g *guardedEmitter) giveUp(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return &sendTimeoutError{timeout: sendDeadline}
 }
 
 // attrs are the correlation fields of the message being sent: which

@@ -854,6 +854,8 @@ L1 的总预算（30s）小于 L2 的时限（45s），因此通道层先给出�
 
 两个时限都用 `context.WithTimeout` 从**调用点传入的 ctx** 派生。传入 ctx 带更早 deadline 时以传入者为准——时限只收紧，不放宽。出站路径上不把 ctx 换成 `context.Background()`。
 
+调用方的 ctx 被取消（session 关闭、daemon 退出）时，泵侧装饰器报的是调用方的取消，不是它自己的时限——取消不是卡顿，日志不该把两者混为一谈。
+
 ### 1.3 deadline 是终态，不重试
 
 超时的 create 可能已经在飞书侧落地。重试一次超时的 create 会变成重复卡片，所以 `context.DeadlineExceeded` 不进退避重试：立即返回错误，记一条 warn（op / chat_id / msg_type / 已耗时）。

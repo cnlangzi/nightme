@@ -6,6 +6,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -76,6 +77,42 @@ func TestGuardedEmitter_BlockedSendIsDropped(t *testing.T) {
 	}
 	if id != "om_second" {
 		t.Errorf("id = %q, want the message the second send created", id)
+	}
+}
+
+// TestGuardedEmitter_CancelledParentIsNotATimeout pins that a
+// session closing mid-send reads as the cancellation it is, not as a
+// stall the guard invented.
+func TestGuardedEmitter_CancelledParentIsNotATimeout(t *testing.T) {
+	prev := sendDeadline
+	sendDeadline = time.Minute
+	t.Cleanup(func() { sendDeadline = prev })
+
+	inner := guardEmitter(func(ctx context.Context, _ messages.OutboundMessage) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	})
+
+	em := newGuardedEmitter(inner, slog.New(slog.NewTextHandler(&safeBuffer{}, nil)))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+
+	_, err := em.Send(ctx, messages.OutboundMessage{
+		Kind:   messages.OutChoice,
+		ChatID: "oc_test",
+	})
+	if err == nil {
+		t.Fatal("the cancelled send returned no error")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want the caller's cancellation", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want it not to read as a deadline", err)
 	}
 }
 

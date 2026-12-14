@@ -111,6 +111,26 @@ func logDegradation(logger *slog.Logger, kind degradationKind, opts RetryOpts, a
 	logger.Warn("feishu degradation", attrs...)
 }
 
+// logCallTimeout reports an outbound call that ran out of time.
+// A deadline is final — the request may already have reached
+// Feishu, so a retry would risk a duplicate card — and the call site
+// gets the error instead of another attempt.
+//
+// Schema:
+//
+//	op           — operation label (same as the degradation log)
+//	attempts     — attempts made before the deadline
+//	elapsed_ms   — how long the whole call took
+//	+ opts.Attrs — call-site extras (chat_id, msg_type, ...)
+func logCallTimeout(logger *slog.Logger, opts RetryOpts, attempts int, elapsed time.Duration) {
+	logger.Warn("feishu: outbound call timed out",
+		append([]any{
+			"op", opts.Op,
+			"attempts", attempts,
+			"elapsed_ms", elapsed.Milliseconds(),
+		}, opts.attrs()...)...)
+}
+
 // IsTransient 判断 err 是否为可重试的瞬时错误。
 //
 // 规则（按 cc-connect 思路 + Go 网络错误模型）：
@@ -230,6 +250,8 @@ func (o RetryOpts) attrs() []any {
 //   - 实际等待 = backoff * (1 + jitter*(2*r - 1))，r 均匀分布
 //   - ctx.Done() 在任何等待点都立即返回 ctx.Err()（emit ctx cancel 降级日志）
 //   - 第一次成功立即返回 nil
+//   - deadline 到期立即返回（不重试）：请求可能已到达飞书，
+//     重试会造成重复卡片
 //   - 第一次非 transient 错误立即返回（不重试）
 //   - 所有尝试都失败 → 返回最后一次的错误（emit retry exhausted 降级日志）
 func WithTransientRetry(ctx context.Context, opts RetryOpts, fn func() error) error {
@@ -258,6 +280,10 @@ func WithTransientRetry(ctx context.Context, opts RetryOpts, fn func() error) er
 			return nil
 		}
 		lastErr = err
+		if errors.Is(err, context.DeadlineExceeded) {
+			logCallTimeout(logger, opts, attempt, time.Since(started))
+			return err
+		}
 		if !IsTransient(err) {
 			return err
 		}
@@ -331,6 +357,10 @@ func WithTransientRetryMsg(ctx context.Context, opts RetryOpts, fn func() (strin
 			return msgID, nil
 		}
 		lastMsgID, lastErr = msgID, err
+		if errors.Is(err, context.DeadlineExceeded) {
+			logCallTimeout(logger, opts, attempt, time.Since(started))
+			return msgID, err
+		}
 		if !IsTransient(err) {
 			return msgID, err
 		}

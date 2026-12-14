@@ -845,6 +845,11 @@ func buildStack(
 			return cs.GitStatus(ctx)
 		},
 	})
+	// Every send that leaves the daemon through this emitter gets a
+	// deadline. The event pump runs inline, so a send that hangs
+	// would hold every later event with it — including the question
+	// card the agent is blocked on.
+	em = newGuardedEmitter(em, opts.logger)
 	// The tracker sees what the daemon says about the messages a
 	// program sent. The tap forwards the message unchanged first.
 	if opts.tracker != nil {

@@ -825,3 +825,85 @@ F-41 是 Channel 自治范围内的事(WS 连接管理 = 飞书实现细节),不
 
 ---
 
+## A4. 出站时限 (Outbound Deadlines)
+
+> **Source**: `../channel/feishu-reliability.md`
+
+---
+
+## 0. 背景
+
+事件泵是**内联执行**的：`EventBus.Publish` 同步调用订阅者，runtime 的出站 handler 因此跑在排空 bridge 事件的协程上。handler 里的一次 `em.Send(...)` 卡住，排在它后面的所有事件都跟着排队——包括 agent 正在等用户回答的问卷卡 / 权限卡。
+
+出站链路上没有时限，卡住的那一次发送就会冻结整轮对话。
+
+---
+
+## 1. 设计原则
+
+### 1.1 两层时限
+
+| 层 | 位置 | 单次 | 总预算 | 作用 |
+|---|---|---|---|---|
+| L1 | `internal/channel/feishu` | `feishuCallTimeout` = 10s | `feishuSendBudget` = 30s（含重试） | 一次出站调用不会无限期占住调用方 |
+| L2 | `internal/runtime`（Emitter 装饰器） | — | `sendDeadline` = 45s | 事件泵不会被一次发送冻结 |
+
+L1 的总预算（30s）小于 L2 的时限（45s），因此通道层先给出具体的 op 错误，L2 只是兜底。
+
+### 1.2 时限从传入的 ctx 派生
+
+两个时限都用 `context.WithTimeout` 从**调用点传入的 ctx** 派生。传入 ctx 带更早 deadline 时以传入者为准——时限只收紧，不放宽。出站路径上不把 ctx 换成 `context.Background()`。
+
+调用方的 ctx 被取消（session 关闭、daemon 退出）时，泵侧装饰器报的是调用方的取消，不是它自己的时限——取消不是卡顿，日志不该把两者混为一谈。
+
+### 1.3 deadline 是终态，不重试
+
+超时的 create 可能已经在飞书侧落地。重试一次超时的 create 会变成重复卡片，所以 `context.DeadlineExceeded` 不进退避重试：立即返回错误，记一条 warn（op / chat_id / msg_type / 已耗时）。
+
+代价是可能留下孤儿卡片——这是有界化必须付的账。
+
+### 1.4 看门狗只取证，不改行为
+
+L2 的 5s 看门狗（`sendWatchdog`）只打日志：发送超过 5s 未返回时记一条 warn，返回后再记一条带耗时的日志（超过 5s 用 warn，否则 debug）。它不改变发送行为。
+
+---
+
+## 2. 接入点
+
+L1（`deadline.go`）覆盖每个出站入口：`sendContent`（send / reply / create 的共同入口）、`sendCardContent` / `SendCardForReceipt`、`PatchMessage`、`UpdateMessage`、`AddReaction`、`DeleteReaction`，以及 `reply.go` 的 `ReplyInChat` / `ReplyInBoth` / `ReplyInThread`（限速等待与 SDK 调用共享同一个 attempt 时限）。
+
+L2（`internal/runtime/emitter_guard.go`）包住 `buildStack` 里 `outbound.New` 返回的 Emitter，因此 runtime handler、heartbeat、eventbus、入站命令回复都走同一道时限。
+
+---
+
+## 3. 日志
+
+| 场景 | 行 | 关键字段 |
+|---|---|---|
+| 出站调用超时 | `feishu: outbound call timed out` | `op` / `chat_id` / `msg_type` / `elapsed_ms` |
+| 选择卡发送 | `feishu: outgoing`（kind=`send_choice_card`） | `request_id` / `options` / `questions` / `choice_kind` / `elapsed_ms` |
+| 选择卡失败 | `feishu: outgoing failed`（kind=`send_choice_card`） | 同上 + `err` |
+| 选择卡 PATCH | `feishu: outgoing`（kind=`patch_choice_card`） | `request_id` / `elapsed_ms` |
+| 泵侧发送未返回 | `runtime: outbound send has not returned` | `kind` / `chat_id` / `user_msg_id` / `session_id` / `stalled_ms` |
+| 泵侧发送超时 | `runtime: outbound send failed` | 同上 + `elapsed_ms` / `err` |
+
+**示例（grep 模式）**：
+
+```bash
+# 找出所有出站超时
+grep 'feishu: outbound call timed out' /var/log/nightme.log
+
+# 找出卡在通道里的发送
+grep 'runtime: outbound send has not returned' /var/log/nightme.log
+```
+
+---
+
+## 4. 不在本节 scope
+
+- **异步出站队列**（每 chat 一个有界队列 + 单 worker 串行发送）：丢一条事件比整轮冻结好，但队列要引入背压 / 溢出 / 关闭语义并改变保序模型
+- **非超时 transient 错误的重试语义**：`MaxAttempts = 3` / `InitialBackoff = 500ms` / `MaxBackoff = 5s` / `JitterPercent = 0.25` 不变
+- **`MessageReceipt.render` 持锁跨飞书往返**：独立的正确性问题；有界 ctx 已把最坏影响封顶
+- **入站 webhook 处理与附件下载路径的时限**
+
+---

@@ -235,9 +235,12 @@ type ChatSession struct {
 
 	// healEpisodes tracks, per unanswered request, how many
 	// confirmation cards were raised and whether the user declined.
-	// Guarded by healMu. See pending_heal.go.
-	healMu       sync.Mutex
-	healEpisodes map[string]*healEpisode
+	// healObservations records when the watcher first saw each
+	// pending request, so a stuck request can be traced from the
+	// moment it was queued. Guarded by healMu. See pending_heal.go.
+	healMu           sync.Mutex
+	healEpisodes     map[string]*healEpisode
+	healObservations map[string]healObservation
 
 	// Currently active AgentSession (pointer into pool). nil means
 	// no active session (ChatSession exists but no /cwd + /use yet).
@@ -409,8 +412,9 @@ func New(chatID, primaryAgent string) (*ChatSession, error) {
 		// tracker decides whether to fire an OutHeartbeat to the
 		// channel so the receipt card can show the live "agent is
 		// working" header.
-		heartbeat:    NewHeartbeatTracker(DefaultHeartbeatCap),
-		healEpisodes: make(map[string]*healEpisode),
+		heartbeat:        NewHeartbeatTracker(DefaultHeartbeatCap),
+		healEpisodes:     make(map[string]*healEpisode),
+		healObservations: make(map[string]healObservation),
 	}
 	cs.ctx, cs.cancel = context.WithCancel(context.Background())
 	// F-54: one Bus per event kind. Constructed eagerly so the

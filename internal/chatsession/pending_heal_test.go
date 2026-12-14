@@ -26,6 +26,9 @@ type pendingFakeDriver struct {
 	fifo    []string
 	sent    []agent.ContentBlock
 	closed  bool
+	// gate, when set, holds PendingRequests until it is closed — a
+	// bridge that stops answering.
+	gate chan struct{}
 }
 
 func newPendingFakeDriver() *pendingFakeDriver {
@@ -61,8 +64,21 @@ func (d *pendingFakeDriver) SendPermissionFor(requestID, answer string) error {
 
 func (d *pendingFakeDriver) PendingRequests() []agent.PendingRequest {
 	d.mu.Lock()
+	gate := d.gate
+	d.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]agent.PendingRequest(nil), d.pending...)
+}
+
+// setPendingGate makes PendingRequests block until the gate closes.
+func (d *pendingFakeDriver) setPendingGate(gate chan struct{}) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.gate = gate
 }
 
 func (d *pendingFakeDriver) setPending(pending ...agent.PendingRequest) {

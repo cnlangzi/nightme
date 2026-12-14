@@ -637,7 +637,7 @@ func applyDefaults(c *Config) {
 		c.Session.OutputFlushIntervalMs = 200
 	}
 	if c.Session.PendingRequestTimeoutMin == 0 {
-		c.Session.PendingRequestTimeoutMin = 30
+		c.Session.PendingRequestTimeoutMin = 5
 	}
 	// Logging.Level intentionally left empty when unset. The
 	// logger resolves "" to WARN via internal/logging.levelFor

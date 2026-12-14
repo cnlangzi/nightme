@@ -168,6 +168,8 @@ driver 的挂起队列带着请求的载荷：`PendingRequests()[i].Request` 是
 
 `SendPermissionFor(key, "")` 表示"没人作答"：请求带 `Decline` 编码器就用它应答，没有就用 JSON-RPC error 作废该请求。空答案**不会**变成任何一个选项 —— 超时对审批是"取消"，不是"同意"。
 
+`session/request_permission` 的审批自带 `Decline`，编码的是 ACP 自己的取消结果 `{"outcome":{"outcome":"cancelled"}}` —— agent 拿到的是一个被关掉的问题，而不是一个协议错误。
+
 ---
 
 ## 3. bridge-local 状态与 per-event 盖章

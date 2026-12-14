@@ -1285,6 +1285,13 @@ func (d *driver) declinePermission(call permissionCall) error {
 		if err != nil {
 			return d.rpc.respond(call.id, nil, &rpcError{Code: -32000, Message: err.Error()})
 		}
+		if call.legacy {
+			// The legacy path has no JSON-RPC id to answer; it keeps
+			// its own vocabulary.
+			return d.rpc.requestAsync("permission_response", map[string]any{
+				"response": result,
+			})
+		}
 		slog.Info("acp: permission declined",
 			"session_id", d.sessionID, "request_id", call.key)
 		return d.rpc.respond(call.id, result, nil)
@@ -2416,6 +2423,14 @@ func (d *driver) handlePermission(id json.RawMessage, raw json.RawMessage) {
 	req := &agent.AgentPermissionRequest{
 		Tool: toolName, Action: params.Action, Options: options, OptionIDs: optionIDs,
 		RequestID: key, ResponseCh: make(chan string, 1),
+		// A request nobody answered is cancelled. ACP has an outcome
+		// for that, and answering with it leaves the agent with a
+		// closed question instead of a protocol error.
+		Decline: func() (any, error) {
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "cancelled"},
+			}, nil
+		},
 	}
 	queuedAt := time.Now()
 	d.permissionMu.Lock()

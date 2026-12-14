@@ -227,10 +227,10 @@ func TestSendPermissionFor_EmptyAnswerDeclines(t *testing.T) {
 	}
 }
 
-// TestSendPermissionFor_EmptyAnswerVoidsAnApproval pins R6 for a
-// request without a decline encoder: it is voided with a JSON-RPC
-// error rather than answered with one of its options.
-func TestSendPermissionFor_EmptyAnswerVoidsAnApproval(t *testing.T) {
+// TestSendPermissionFor_EmptyAnswerCancelsAnApproval pins R6 for an
+// approval: a request nobody answered is cancelled with ACP's own
+// outcome shape, not answered with one of its options.
+func TestSendPermissionFor_EmptyAnswerCancelsAnApproval(t *testing.T) {
 	var output bytes.Buffer
 	d := newPendingDriver(&output)
 	queuePermission(t, d, `0`)
@@ -240,14 +240,51 @@ func TestSendPermissionFor_EmptyAnswerVoidsAnApproval(t *testing.T) {
 		t.Fatalf("SendPermissionFor: %v", err)
 	}
 	got := output.String()
-	if !strings.Contains(got, `"error"`) {
-		t.Fatalf("response = %s, want the request voided", got)
+	if !strings.Contains(got, `"cancelled"`) {
+		t.Fatalf("response = %s, want the request cancelled", got)
 	}
 	if strings.Contains(got, "allow_once") || strings.Contains(got, "selected") {
 		t.Fatalf("response = %s, want no option", got)
 	}
 	if pending := d.PendingRequests(); len(pending) != 0 {
 		t.Fatalf("pending = %+v, want the request answered", pending)
+	}
+}
+
+// TestSendPermissionFor_EmptyAnswerVoidsAnUndecodableRequest pins the
+// last resort: a request that carries no decline encoder is voided
+// with a JSON-RPC error rather than answered with a wrong option.
+func TestSendPermissionFor_EmptyAnswerVoidsAnUndecodableRequest(t *testing.T) {
+	var output bytes.Buffer
+	d := newPendingDriver(&output)
+	d.SetMethodHandler(func(method string, _ json.RawMessage, _ func(json.RawMessage, any, error) bool) bool {
+		if method != "vendor/ask" {
+			return false
+		}
+		return d.View().AskUser(&agent.AgentPermissionRequest{
+			Tool:    "AskUserQuestion",
+			Kind:    agent.PermissionKindQuestion,
+			Options: []string{"Yes", "No"},
+		}, func(string) (any, error) { return map[string]any{"action": "accept"}, nil })
+	})
+	d.handleMethod(rpcMessage{
+		JSONRPC: jsonRPCVersion,
+		ID:      json.RawMessage(`7`),
+		Method:  "vendor/ask",
+		Params:  json.RawMessage(`{}`),
+	})
+	receiveEvent(t, d.events)
+	output.Reset()
+
+	if err := d.SendPermissionFor("acp:7", ""); err != nil {
+		t.Fatalf("SendPermissionFor: %v", err)
+	}
+	got := output.String()
+	if !strings.Contains(got, `"error"`) {
+		t.Fatalf("response = %s, want the request voided", got)
+	}
+	if strings.Contains(got, "Yes") || strings.Contains(got, "No") {
+		t.Fatalf("response = %s, want no option", got)
 	}
 }
 

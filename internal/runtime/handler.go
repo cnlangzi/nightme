@@ -284,30 +284,34 @@ func NewEventHandler(
 
 		sentAt := time.Now()
 		_, err := em.Send(context.Background(), out)
-		if err != nil && logger != nil {
-			logger.Warn("channel send failed",
-				"chat_id", chatID,
-				"user_msg_id", userMsgID,
-				"agent_session_id", s.ID,
-				"err", err)
-		}
 		// Whether the card reached the chat is what tells a user
 		// apart from an agent that waits for an answer nobody can
 		// give, so the hop is logged with the request it answers.
 		if isAnswerCard(out) && logger != nil {
-			level := slog.LevelInfo
-			what := "answer card sent"
-			if err != nil {
-				level = slog.LevelWarn
-				what = "answer card send failed"
-			}
 			_, requestKey, _ := agent.ParseKeyedChoiceRequestID(out.Choice.RequestID)
-			logger.Log(context.Background(), level, what,
+			if err != nil {
+				logger.Warn("runtime: answer card send failed",
+					"chat_id", chatID,
+					"user_msg_id", userMsgID,
+					"agent_session_id", s.ID,
+					"request_id", out.Choice.RequestID,
+					"request_key", requestKey,
+					"send_elapsed_ms", time.Since(sentAt).Milliseconds(),
+					"err", err)
+			} else {
+				logger.Info("runtime: answer card sent",
+					"chat_id", chatID,
+					"user_msg_id", userMsgID,
+					"agent_session_id", s.ID,
+					"request_id", out.Choice.RequestID,
+					"request_key", requestKey,
+					"send_elapsed_ms", time.Since(sentAt).Milliseconds())
+			}
+		} else if err != nil && logger != nil {
+			logger.Warn("channel send failed",
 				"chat_id", chatID,
+				"user_msg_id", userMsgID,
 				"agent_session_id", s.ID,
-				"request_id", out.Choice.RequestID,
-				"request_key", requestKey,
-				"send_elapsed_ms", time.Since(sentAt).Milliseconds(),
 				"err", err)
 		}
 		if logger != nil {

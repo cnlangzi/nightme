@@ -91,7 +91,9 @@ session:
 
   # How long a permission / questionnaire request may stay
   # unanswered before the chat re-sends the answer card; twice that,
-  # the request is declined.
+  # the request is declined. A bridge that keeps no payload for the
+  # request cannot re-send its card, so the chat offers a session
+  # restart instead.
   pending_request_timeout_min: 5  # minutes
 
 logging:

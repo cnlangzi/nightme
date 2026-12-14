@@ -82,6 +82,10 @@ type healEpisode struct {
 	// resent marks that the answer card was re-sent for this
 	// request.
 	resent bool
+	// resentAt is when the re-sent card reached the chat. The
+	// request is not declined before it has had a threshold to be
+	// answered in.
+	resentAt time.Time
 	// degraded marks that the request was declined because nobody
 	// answered it.
 	degraded bool
@@ -482,6 +486,11 @@ func (cs *ChatSession) resendAnswerCard(as *AgentSession, pending agent.PendingR
 	slog.Warn("chatsession: answer card sent",
 		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
 		"send_elapsed_ms", time.Since(sentAt).Milliseconds())
+	cs.healMu.Lock()
+	if ep := cs.healEpisodes[key]; ep != nil {
+		ep.resentAt = now
+	}
+	cs.healMu.Unlock()
 }
 
 // markAnswerCardNotSent gives the request its re-send budget back:
@@ -502,6 +511,12 @@ func (cs *ChatSession) markAnswerCardNotSent(key string) {
 // the protocol's own refusal — a decline where the protocol has one,
 // a voided request where it does not. The request is never answered
 // with one of its options.
+//
+// The card the user answers gets a window of its own: the request is
+// not declined before it has had a threshold since the card went out.
+// A request the watcher sees for the first time long after it was
+// queued would otherwise be declined in the same pass that re-sends
+// its card, and the card would arrive already dead.
 func (cs *ChatSession) degradeUnansweredRequest(as *AgentSession, pending agent.PendingRequest, now time.Time, threshold time.Duration) {
 	if pending.Since.IsZero() {
 		return
@@ -521,6 +536,10 @@ func (cs *ChatSession) degradeUnansweredRequest(as *AgentSession, pending agent.
 		cs.healEpisodes[key] = ep
 	}
 	if ep.degraded {
+		cs.healMu.Unlock()
+		return
+	}
+	if !ep.resentAt.IsZero() && now.Sub(ep.resentAt) < threshold {
 		cs.healMu.Unlock()
 		return
 	}

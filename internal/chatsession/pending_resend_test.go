@@ -4,6 +4,7 @@
 package chatsession
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -162,6 +163,79 @@ func TestCheckPendingRequests_DeclinesAnUnansweredRequest(t *testing.T) {
 	got := sp.current().answeredByKey()
 	if len(got) != 1 || got[0] != "acp:1=" {
 		t.Fatalf("answers = %v, want the request declined with an empty answer", got)
+	}
+}
+
+// TestCheckPendingRequests_FreshRequestIsLeftAlone pins that a
+// request the user still has time to answer is left alone.
+func TestCheckPendingRequests_FreshRequestIsLeftAlone(t *testing.T) {
+	cs, sp, em := newPendingChat(t)
+	cs.WithPendingRequestTimeout(time.Minute)
+	now := time.Now()
+	pending := questionRequest()
+	pending.Since = now.Add(-10 * time.Second)
+	sp.current().setPending(pending)
+
+	cs.CheckPendingRequests(now)
+
+	if cards := confirmationCards(em); len(cards) != 0 {
+		t.Fatalf("cards = %d, want none for a request the user still has time to answer", len(cards))
+	}
+	if got := sp.current().answeredByKey(); len(got) != 0 {
+		t.Fatalf("answers = %v, want none", got)
+	}
+}
+
+// TestCheckPendingRequests_CardThatDidNotArriveIsSentAgain pins that a
+// card the chat could not deliver is sent again: the user has no card
+// to answer, so the request keeps its re-send budget.
+func TestCheckPendingRequests_CardThatDidNotArriveIsSentAgain(t *testing.T) {
+	cs, sp, em := newPendingChat(t)
+	cs.WithPendingRequestTimeout(time.Minute)
+	now := time.Now()
+	pending := questionRequest()
+	pending.Since = now.Add(-90 * time.Second)
+	sp.current().setPending(pending)
+
+	em.SendErr = errors.New("channel unreachable")
+	cs.CheckPendingRequests(now)
+	if cards := questionCards(em); len(cards) != 1 {
+		t.Fatalf("question cards = %d, want the failed attempt", len(cards))
+	}
+
+	em.SendErr = nil
+	cs.CheckPendingRequests(now.Add(time.Minute))
+	if cards := questionCards(em); len(cards) != 2 {
+		t.Fatalf("question cards = %d, want the card sent again", len(cards))
+	}
+}
+
+// TestCheckPendingRequests_FirstObservationGetsItsOwnWindow pins that
+// a request the watcher sees for the first time long after it was
+// queued is not declined in the same pass that re-sends its card: the
+// card would arrive already dead.
+func TestCheckPendingRequests_FirstObservationGetsItsOwnWindow(t *testing.T) {
+	cs, sp, em := newPendingChat(t)
+	cs.WithPendingRequestTimeout(time.Minute)
+	now := time.Now()
+	pending := questionRequest()
+	pending.Since = now.Add(-30 * time.Minute)
+	sp.current().setPending(pending)
+
+	cs.CheckPendingRequests(now)
+
+	if cards := questionCards(em); len(cards) != 1 {
+		t.Fatalf("question cards = %d, want the re-sent answer card", len(cards))
+	}
+	if got := sp.current().answeredByKey(); len(got) != 0 {
+		t.Fatalf("answers = %v, want the request left to the card", got)
+	}
+
+	// A threshold after the card went out, the request is declined.
+	cs.CheckPendingRequests(now.Add(time.Minute))
+	got := sp.current().answeredByKey()
+	if len(got) != 1 || got[0] != "acp:1=" {
+		t.Fatalf("answers = %v, want the request declined after the card's window", got)
 	}
 }
 

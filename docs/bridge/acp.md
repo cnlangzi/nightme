@@ -160,6 +160,14 @@ driver.SetFlushHandler(myFlushHook)
 
 回传值不在该请求的选项对应的答案里时（选项的 `optionId`，没有 id 的选项则是它的文案），`SendPermission` 仍然原样转发 —— 拒答会让 agent 一直挂起 —— 并记一条 warn。
 
+### 2.5 挂起请求的载荷与"没人作答"
+
+driver 的挂起队列带着请求的载荷：`PendingRequests()[i].Request` 是原始的 `AgentPermissionRequest` 快照（题目、选项、`OptionIDs`，`ResponseCh` 置 nil）。chat 层据此重建应答卡片 —— 卡片是挂起请求的投影，bridge 不知道卡片有没有送到。
+
+`AgentPermissionRequest.Decline` 是这个请求"没人作答"时的应答编码器：线格式属于提出请求的那一侧，所以由 bridge 提供（mcode 的问卷给 `{"action":"decline"}`），通用 driver 只负责调用它。
+
+`SendPermissionFor(key, "")` 表示"没人作答"：请求带 `Decline` 编码器就用它应答，没有就用 JSON-RPC error 作废该请求。空答案**不会**变成任何一个选项 —— 超时对审批是"取消"，不是"同意"。
+
 ---
 
 ## 3. bridge-local 状态与 per-event 盖章

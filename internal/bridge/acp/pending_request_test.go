@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -105,6 +106,148 @@ func TestPermissionEventsCarryTheRequestKey(t *testing.T) {
 
 	if ev := queuePermission(t, d, ""); ev.Permission.RequestID != "" {
 		t.Fatalf("legacy RequestID = %q, want empty", ev.Permission.RequestID)
+	}
+}
+
+// TestPendingRequestsCarryThePayload pins R1: the pending list
+// carries the questions and the options the request was raised with,
+// so a caller that never saw the card can rebuild it.
+func TestPendingRequestsCarryThePayload(t *testing.T) {
+	var output bytes.Buffer
+	d := newPendingDriver(&output)
+	d.SetMethodHandler(func(method string, _ json.RawMessage, _ func(json.RawMessage, any, error) bool) bool {
+		if method != "elicitation/create" {
+			return false
+		}
+		return d.View().AskUser(&agent.AgentPermissionRequest{
+			Tool:    "AskUserQuestion",
+			Kind:    agent.PermissionKindQuestion,
+			Options: []string{"Yes", "No"},
+			Questions: []agent.AgentPermissionQuestion{
+				{ID: "q1", Question: "Which one?", Options: []string{"Yes", "No"}},
+			},
+		}, func(string) (any, error) { return map[string]any{"action": "accept"}, nil })
+	})
+	d.handleMethod(rpcMessage{
+		JSONRPC: jsonRPCVersion,
+		ID:      json.RawMessage(`7`),
+		Method:  "elicitation/create",
+		Params:  json.RawMessage(`{}`),
+	})
+	receiveEvent(t, d.events)
+
+	pending := d.PendingRequests()
+	if len(pending) != 1 {
+		t.Fatalf("pending = %+v, want one entry", pending)
+	}
+	if pending[0].Request == nil {
+		t.Fatal("the pending request carries no payload")
+	}
+	if pending[0].Request.ResponseCh != nil {
+		t.Error("the payload keeps the channel the answer comes back on")
+	}
+	if !reflect.DeepEqual(pending[0].Request.Options, []string{"Yes", "No"}) {
+		t.Errorf("payload options = %v, want the offered options", pending[0].Request.Options)
+	}
+	if len(pending[0].Request.Questions) != 1 || pending[0].Request.Questions[0].Question != "Which one?" {
+		t.Errorf("payload questions = %+v, want the asked question", pending[0].Request.Questions)
+	}
+	if pending[0].Request.RequestID != "acp:7" {
+		t.Errorf("payload request id = %q, want acp:7", pending[0].Request.RequestID)
+	}
+}
+
+// TestPendingRequestsCarryTheApprovalPayload pins R1 for the
+// approval path: the tool and the options the agent offered are
+// part of the payload too.
+func TestPendingRequestsCarryTheApprovalPayload(t *testing.T) {
+	var output bytes.Buffer
+	d := newPendingDriver(&output)
+	queuePermission(t, d, `0`)
+
+	pending := d.PendingRequests()
+	if len(pending) != 1 || pending[0].Request == nil {
+		t.Fatalf("pending = %+v, want one entry with a payload", pending)
+	}
+	if pending[0].Request.ResponseCh != nil {
+		t.Error("the payload keeps the channel the answer comes back on")
+	}
+	if pending[0].Request.Tool != "Bash" {
+		t.Errorf("payload tool = %q, want Bash", pending[0].Request.Tool)
+	}
+	if !reflect.DeepEqual(pending[0].Request.Options, []string{"Allow once"}) {
+		t.Errorf("payload options = %v, want the offered options", pending[0].Request.Options)
+	}
+	if !reflect.DeepEqual(pending[0].Request.OptionIDs, []string{"allow_once"}) {
+		t.Errorf("payload option ids = %v, want the option ids", pending[0].Request.OptionIDs)
+	}
+}
+
+// TestSendPermissionFor_EmptyAnswerDeclines pins R6: an empty answer
+// means nobody answered, so a request that carries a decline encoder
+// is declined and one that does not is voided. Neither is answered
+// with one of the request's own options.
+func TestSendPermissionFor_EmptyAnswerDeclines(t *testing.T) {
+	var output bytes.Buffer
+	d := newPendingDriver(&output)
+	d.SetMethodHandler(func(method string, _ json.RawMessage, _ func(json.RawMessage, any, error) bool) bool {
+		if method != "elicitation/create" {
+			return false
+		}
+		return d.View().AskUser(&agent.AgentPermissionRequest{
+			Tool:    "AskUserQuestion",
+			Kind:    agent.PermissionKindQuestion,
+			Options: []string{"Yes", "No"},
+			Decline: func() (any, error) {
+				return map[string]any{"action": "decline"}, nil
+			},
+		}, func(string) (any, error) { return map[string]any{"action": "accept"}, nil })
+	})
+	d.handleMethod(rpcMessage{
+		JSONRPC: jsonRPCVersion,
+		ID:      json.RawMessage(`7`),
+		Method:  "elicitation/create",
+		Params:  json.RawMessage(`{}`),
+	})
+	receiveEvent(t, d.events)
+	output.Reset()
+
+	if err := d.SendPermissionFor("acp:7", ""); err != nil {
+		t.Fatalf("SendPermissionFor: %v", err)
+	}
+	got := output.String()
+	if !strings.Contains(got, `"decline"`) {
+		t.Fatalf("response = %s, want the decline", got)
+	}
+	if strings.Contains(got, "Yes") || strings.Contains(got, "No") {
+		t.Fatalf("response = %s, want no option", got)
+	}
+	if pending := d.PendingRequests(); len(pending) != 0 {
+		t.Fatalf("pending = %+v, want the request answered", pending)
+	}
+}
+
+// TestSendPermissionFor_EmptyAnswerVoidsAnApproval pins R6 for a
+// request without a decline encoder: it is voided with a JSON-RPC
+// error rather than answered with one of its options.
+func TestSendPermissionFor_EmptyAnswerVoidsAnApproval(t *testing.T) {
+	var output bytes.Buffer
+	d := newPendingDriver(&output)
+	queuePermission(t, d, `0`)
+	output.Reset()
+
+	if err := d.SendPermissionFor("acp:0", ""); err != nil {
+		t.Fatalf("SendPermissionFor: %v", err)
+	}
+	got := output.String()
+	if !strings.Contains(got, `"error"`) {
+		t.Fatalf("response = %s, want the request voided", got)
+	}
+	if strings.Contains(got, "allow_once") || strings.Contains(got, "selected") {
+		t.Fatalf("response = %s, want no option", got)
+	}
+	if pending := d.PendingRequests(); len(pending) != 0 {
+		t.Fatalf("pending = %+v, want the request answered", pending)
 	}
 }
 

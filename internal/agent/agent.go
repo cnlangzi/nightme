@@ -281,6 +281,12 @@ type AgentPermissionRequest struct {
 	// ResponseCh receives the user's selected option string. Buffer 1,
 	// non-blocking — the Bridge reads it once and proceeds.
 	ResponseCh chan string
+
+	// Decline encodes the answer this request gets when nobody
+	// answers it. The wire shape belongs to the protocol that raised
+	// the request, so the bridge that raised it provides the encoder.
+	// Nil means the bridge voids the request instead.
+	Decline func() (any, error)
 }
 
 const (
@@ -302,6 +308,11 @@ type PendingRequest struct {
 	Action string
 	// Since is when the bridge queued the request.
 	Since time.Time
+	// Request is the payload the request was raised with — the
+	// questions and the options the card was built from. It lets a
+	// caller that never saw the card rebuild it. Nil for a bridge
+	// that keeps no payload.
+	Request *AgentPermissionRequest
 }
 
 // PendingRequestKeyPrefix namespaces the key a bridge answers one

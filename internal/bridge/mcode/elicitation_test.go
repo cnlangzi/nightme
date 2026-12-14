@@ -270,6 +270,34 @@ func TestElicitation_RequiredStepWithoutAnswerDeclines(t *testing.T) {
 	}
 }
 
+// TestElicitation_DeclineEncoder pins the answer a questionnaire
+// nobody answered gets: mcode reads the decline as the user's
+// refusal and ends the round instead of waiting for an answer that
+// never comes.
+func TestElicitation_DeclineEncoder(t *testing.T) {
+	run := runElicitation(t, questionnaireRequest, "")
+	if run.request == nil {
+		t.Fatal("no question card was raised")
+	}
+	if run.request.Decline == nil {
+		t.Fatal("the questionnaire carries no decline encoder")
+	}
+	result, err := run.request.Decline()
+	if err != nil {
+		t.Fatalf("decline: %v", err)
+	}
+	declined, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("decline = %v, want an object", result)
+	}
+	if declined["action"] != "decline" {
+		t.Errorf("decline = %v, want a decline", declined)
+	}
+	if _, ok := declined["content"]; ok {
+		t.Errorf("decline = %v, want no content", declined)
+	}
+}
+
 // TestElicitation_PlainAnswerNamesAnOption pins that a plain answer
 // that names an option answers the step that offers it: the chat
 // sends the label of the clicked button, and the label belongs to

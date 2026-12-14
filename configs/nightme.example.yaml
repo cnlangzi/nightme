@@ -90,7 +90,8 @@ session:
   output_flush_interval_ms: 200  # milliseconds
 
   # How long a permission / questionnaire request may stay
-  # unanswered before the chat offers to restart the session.
+  # unanswered before the chat re-sends the answer card; twice that,
+  # the request is declined.
   pending_request_timeout_min: 5  # minutes
 
 logging:

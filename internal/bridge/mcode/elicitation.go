@@ -142,6 +142,12 @@ func (h *elicitationHandler) handleCreate(params json.RawMessage, respond func(i
 		Options:   options,
 		Questions: questions,
 		Kind:      agent.PermissionKindQuestion,
+		// A questionnaire nobody answered is declined: mcode reads
+		// the decline as the user's refusal and ends the round
+		// instead of waiting for an answer that never comes.
+		Decline: func() (any, error) {
+			return map[string]any{"action": "decline"}, nil
+		},
 	}, func(answer string) (any, error) {
 		return encodeElicitationAnswer(steps, answer)
 	})

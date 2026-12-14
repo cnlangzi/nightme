@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -1013,5 +1014,54 @@ func TestTranslate_EventPermission_CarriesTheBridgeRequestKey(t *testing.T) {
 	again, _ := Translate("chat1", ev)
 	if again.Choice.RequestID == msg.Choice.RequestID {
 		t.Fatalf("RequestID = %q, want a per-card unique id", again.Choice.RequestID)
+	}
+}
+
+// TestTranslate_EventPermission_MatchesChoiceFromPermission pins that
+// the runtime and the chat layer build the same card from the same
+// request: the card a user answers the request with and the card the
+// chat re-sends when the original never arrived must not differ.
+func TestTranslate_EventPermission_MatchesChoiceFromPermission(t *testing.T) {
+	req := &agent.AgentPermissionRequest{
+		Tool:      "AskUserQuestion",
+		Action:    "Which database?",
+		Options:   []string{"postgres", "sqlite"},
+		OptionIDs: []string{"pg", "lite"},
+		Questions: []agent.AgentPermissionQuestion{
+			{
+				ID:       "q1",
+				Header:   "DB",
+				Question: "Which database?",
+				Options:  []string{"postgres", "sqlite"},
+				Multi:    true,
+				Required: true,
+			},
+		},
+		Kind:      agent.PermissionKindQuestion,
+		RequestID: "acp:1",
+	}
+	msg, ok := TranslateFor("chat1", "as_1", agent.AgentEvent{
+		Kind:       agent.EventAgentPermission,
+		Permission: req,
+	})
+	if !ok || msg.Choice == nil {
+		t.Fatalf("got (%v, %v), want OutChoice", msg.Kind, ok)
+	}
+	want := messages.ChoiceFromPermission("chat1", "as_1", req)
+	if want == nil {
+		t.Fatal("ChoiceFromPermission returned no card")
+	}
+	// The card id carries a per-card nonce, so the two ids differ
+	// while naming the same request.
+	if msg.Choice.RequestID == want.RequestID {
+		t.Fatalf("RequestID = %q, want a per-card unique id", msg.Choice.RequestID)
+	}
+	asID, key, parsed := agent.ParseKeyedChoiceRequestID(msg.Choice.RequestID)
+	if !parsed || asID != "as_1" || key != "acp:1" {
+		t.Fatalf("RequestID = %q, want the session and the bridge key", msg.Choice.RequestID)
+	}
+	want.RequestID = msg.Choice.RequestID
+	if !reflect.DeepEqual(msg.Choice, want) {
+		t.Errorf("card = %+v, want %+v", msg.Choice, want)
 	}
 }

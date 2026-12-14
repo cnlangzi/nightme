@@ -375,7 +375,7 @@ type SessionConfig struct {
 
 	// PendingRequestTimeoutMin is how long a bridge may hold a
 	// permission / questionnaire request unanswered before the chat
-	// offers to restart the session.
+	// re-sends the answer card. Twice that, the request is declined.
 	PendingRequestTimeoutMin int `yaml:"pending_request_timeout_min"`
 }
 

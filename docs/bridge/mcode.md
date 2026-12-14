@@ -185,7 +185,11 @@ mcode 的问卷（`ask_user_question`）走哪条通道，由客户端在 `initi
 
 **四个清理点**：`/stop`（driver `Stop`）、`/new`（driver `New`）、driver `Close`、prompt 响应 `stopReason == "cancelled"`。清理 = 丢弃全部挂起条目，**不**写任何应答帧。`/stop` 只在 cancel 被接受之后清理（notification 发出、request 应答、或 SIGINT 兜底成功）：cancel 没落地时 turn 与它挂起的请求都还活着，那些点击必须继续应答自己的请求。正常 `end_turn` 不清理：mcode 的 `ask_user` 会立刻返回 tool result（`waiting_for_user`），问卷可以跨 turn 存活。
 
-**超时自愈**：chat 层每 30 秒读一次 driver 的 `PendingRequests()`；某条挂起超过 `session.pending_request_timeout_min`（默认 5 分钟，env `NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN`）时发一张 chat 级确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 先确认 bridge 的挂起队列里确实还有这条请求（卡片是上一轮轮询发的，题目可能已经答完），然后只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）→ `TryFlush` 链路重启会话并冲掉积压消息；点 `Not now` 则不再发卡。bridge 活着、`Ping` 正常，所以 stall 探测看不到这种故障，自愈是独立信号。
+**超时自愈**：chat 层每 30 秒读一次 driver 的 `PendingRequests()`。driver 的挂起队列带着载荷（题目与选项），所以卡住时 chat 层能**重发那张应答卡片**：内容与原卡一致，`RequestID` 仍是 `acp:<asID>:<nonce>:<key>`，点击照样按 key 应答原来那条挂起请求。重发由 chat 自己的 goroutine 发出，不经过 agent 事件投递路径，所以原卡没送达也能补上；同一请求最多重发一张。
+
+某条挂起超过 `session.pending_request_timeout_min`（默认 5 分钟，env `NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN`）时重发；挂起满 **2 倍阈值**（默认 10 分钟）仍无人作答，chat 层给 bridge 发一个**空答案**（`SendPermissionFor(key, "")`），表示"没人作答"：driver 用请求自带的 decline 编码器应答，mcode 收到 `{"action":"decline"}`，问卷就此结束，agent 不再无限期 park。空答案**不会**被当成任何一个选项 —— 超时对审批是"取消"，不是"同意"。
+
+driver 侧没有载荷的挂起请求走 chat 级的确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 先确认 bridge 的挂起队列里确实还有这条请求（卡片是上一轮轮询发的，题目可能已经答完），然后只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）链路重启会话；重启完成后 chat 层补一次 `TryFlush` —— 旧桥将死时那次 flush 写进的是一个正在死的进程，补的那次才让积压消息进到新桥。点 `Not now` 则不再发卡。bridge 活着、`Ping` 正常，所以 stall 探测看不到这种故障，自愈是独立信号。
 
 **通道二：权限（回落路径）**
 

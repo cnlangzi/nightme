@@ -427,6 +427,11 @@ type permissionCall struct {
 	tool   string
 	action string
 	since  time.Time
+	// request is the payload the request was raised with. It is the
+	// source of the card the chat layer re-sends when the original
+	// one never arrived, and of the answer a request nobody answered
+	// is declined with.
+	request *agent.AgentPermissionRequest
 }
 
 // pendingRequestKey is the key this bridge answers one inbound
@@ -1199,11 +1204,12 @@ func (d *driver) PendingRequests() []agent.PendingRequest {
 	out := make([]agent.PendingRequest, 0, len(d.permissions))
 	for _, call := range d.permissions {
 		out = append(out, agent.PendingRequest{
-			ID:     call.key,
-			Kind:   call.kind,
-			Tool:   call.tool,
-			Action: call.action,
-			Since:  call.since,
+			ID:      call.key,
+			Kind:    call.kind,
+			Tool:    call.tool,
+			Action:  call.action,
+			Since:   call.since,
+			Request: call.request,
 		})
 	}
 	return out
@@ -1232,7 +1238,14 @@ func (d *driver) clearPermissions(reason string) {
 // answerPermission writes the answer for one queued request. The
 // three wire shapes are the extension-method result, the legacy
 // permission_response, and the ACP outcome.
+//
+// An empty answer means nobody answered: the request is declined
+// rather than answered with an option, so a timeout never looks like
+// a user's consent.
 func (d *driver) answerPermission(call permissionCall, response string) error {
+	if response == "" {
+		return d.declinePermission(call)
+	}
 	if call.encode != nil {
 		result, err := call.encode(response)
 		if err != nil {
@@ -1258,6 +1271,37 @@ func (d *driver) answerPermission(call permissionCall, response string) error {
 			"optionId": response,
 		},
 	}, nil)
+}
+
+// declinePermission answers a request nobody answered.
+//
+// A request that carries a decline encoder is answered with it — the
+// wire shape belongs to the protocol that raised the request. A
+// request without one is voided with a JSON-RPC error, which leaves
+// the agent without an answer instead of with a wrong one.
+func (d *driver) declinePermission(call permissionCall) error {
+	if call.request != nil && call.request.Decline != nil {
+		result, err := call.request.Decline()
+		if err != nil {
+			return d.rpc.respond(call.id, nil, &rpcError{Code: -32000, Message: err.Error()})
+		}
+		if call.legacy {
+			// The legacy path has no JSON-RPC id to answer; it keeps
+			// its own vocabulary.
+			return d.rpc.requestAsync("permission_response", map[string]any{
+				"response": result,
+			})
+		}
+		slog.Info("acp: permission declined",
+			"session_id", d.sessionID, "request_id", call.key)
+		return d.rpc.respond(call.id, result, nil)
+	}
+	slog.Warn("acp: unanswered permission request voided",
+		"session_id", d.sessionID, "request_id", call.key)
+	return d.rpc.respond(call.id, nil, &rpcError{
+		Code:    -32000,
+		Message: "the request was not answered",
+	})
 }
 
 // New resets the conversation context on the running session without
@@ -1651,23 +1695,41 @@ func (d *driver) askUser(req *agent.AgentPermissionRequest, encode func(answer s
 	}
 	id := append(json.RawMessage(nil), d.inboundMethodID...)
 	req.RequestID = pendingRequestKey(id)
+	queuedAt := time.Now()
 	d.permissionMu.Lock()
 	d.permissions = append(d.permissions, permissionCall{
-		id:     id,
-		encode: encode,
-		key:    req.RequestID,
-		kind:   req.Kind,
-		tool:   req.Tool,
-		action: req.Action,
-		since:  time.Now(),
+		id:      id,
+		encode:  encode,
+		key:     req.RequestID,
+		kind:    req.Kind,
+		tool:    req.Tool,
+		action:  req.Action,
+		since:   queuedAt,
+		request: pendingRequestPayload(req),
 	})
 	queueLen := len(d.permissions)
 	d.permissionMu.Unlock()
 	slog.Info("acp: permission queued",
 		"session_id", d.sessionID, "request_id", req.RequestID,
-		"queue_len", queueLen, "kind", req.Kind)
+		"queue_len", queueLen, "kind", req.Kind,
+		"step_ms", time.Since(queuedAt).Milliseconds())
 	d.emit(agent.AgentEvent{Kind: agent.EventAgentPermission, Permission: req})
+	slog.Info("acp: permission event emitted",
+		"session_id", d.sessionID, "request_id", req.RequestID,
+		"step_ms", time.Since(queuedAt).Milliseconds())
 	return true
+}
+
+// pendingRequestPayload is the snapshot of a request the pending
+// queue keeps: the questions and the options the card was built from,
+// without the channel the answer comes back on.
+func pendingRequestPayload(req *agent.AgentPermissionRequest) *agent.AgentPermissionRequest {
+	if req == nil {
+		return nil
+	}
+	payload := *req
+	payload.ResponseCh = nil
+	return &payload
 }
 
 // ─── internals ───
@@ -2357,15 +2419,30 @@ func (d *driver) handlePermission(id json.RawMessage, raw json.RawMessage) {
 		toolName = params.ToolLegacy
 	}
 	options, optionIDs, answers := splitPermissionOptions(params.Options)
+	key := pendingRequestKey(id)
+	req := &agent.AgentPermissionRequest{
+		Tool: toolName, Action: params.Action, Options: options, OptionIDs: optionIDs,
+		RequestID: key, ResponseCh: make(chan string, 1),
+		// A request nobody answered is cancelled. ACP has an outcome
+		// for that, and answering with it leaves the agent with a
+		// closed question instead of a protocol error.
+		Decline: func() (any, error) {
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "cancelled"},
+			}, nil
+		},
+	}
+	queuedAt := time.Now()
 	d.permissionMu.Lock()
 	call := permissionCall{
-		id:     append(json.RawMessage(nil), id...),
-		legacy: len(id) == 0,
-		key:    pendingRequestKey(id),
-		kind:   agent.PermissionKindApproval,
-		tool:   toolName,
-		action: params.Action,
-		since:  time.Now(),
+		id:      append(json.RawMessage(nil), id...),
+		legacy:  len(id) == 0,
+		key:     key,
+		kind:    agent.PermissionKindApproval,
+		tool:    toolName,
+		action:  params.Action,
+		since:   queuedAt,
+		request: pendingRequestPayload(req),
 	}
 	if !call.legacy {
 		// The legacy path answers with permission_response and keeps
@@ -2377,11 +2454,12 @@ func (d *driver) handlePermission(id json.RawMessage, raw json.RawMessage) {
 	d.permissionMu.Unlock()
 	slog.Info("acp: permission queued",
 		"session_id", d.sessionID, "request_id", call.key,
-		"queue_len", queueLen, "kind", call.kind)
-	d.emit(agent.AgentEvent{Kind: agent.EventAgentPermission, Permission: &agent.AgentPermissionRequest{
-		Tool: toolName, Action: params.Action, Options: options, OptionIDs: optionIDs,
-		RequestID: call.key, ResponseCh: make(chan string, 1),
-	}})
+		"queue_len", queueLen, "kind", call.kind,
+		"step_ms", time.Since(queuedAt).Milliseconds())
+	d.emit(agent.AgentEvent{Kind: agent.EventAgentPermission, Permission: req})
+	slog.Info("acp: permission event emitted",
+		"session_id", d.sessionID, "request_id", call.key,
+		"step_ms", time.Since(queuedAt).Milliseconds())
 }
 
 // permissionOption is one option of a session/request_permission

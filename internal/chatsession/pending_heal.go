@@ -7,12 +7,17 @@
 // accepts clicks but never moves on.
 //
 // The watcher below asks every AgentSession of the chat what it still
-// owes, and when one request has been unanswered for longer than the
-// configured threshold it asks the user whether to restart the
-// session. Restarting kills a process, so it is never automatic: the
-// click closes the bridge handle and lets the existing
-// readpump → lifecycle → RestartFromDeath → TryFlush chain do the
-// recovery.
+// owes. A request the bridge keeps its payload for is a question the
+// user can still answer: the watcher re-sends the answer card, and a
+// request nobody answers by the second threshold is declined so the
+// agent stops waiting for it.
+//
+// A request the bridge keeps no payload for cannot be re-sent — the
+// chat knows neither the question nor its options. There the watcher
+// asks the user whether to restart the session instead. Restarting
+// kills a process, so it is never automatic: the click closes the
+// bridge handle and lets the existing readpump → lifecycle →
+// RestartFromDeath → TryFlush chain do the recovery.
 package chatsession
 
 import (
@@ -64,9 +69,9 @@ const (
 )
 
 // healEpisode is what the chat remembers about one unanswered
-// request: how many confirmation cards it raised and whether the
-// user declined. It is forgotten the moment the request leaves the
-// bridge's queue.
+// request: how many confirmation cards it raised, whether the answer
+// card was re-sent, and whether the user declined. It is forgotten
+// the moment the request leaves the bridge's queue.
 type healEpisode struct {
 	cards      int
 	lastCardAt time.Time
@@ -74,6 +79,16 @@ type healEpisode struct {
 	// capped is set once the card budget is spent, so the
 	// "no longer asking" notice goes out once and not on every poll.
 	capped bool
+	// resent marks that the answer card was re-sent for this
+	// request.
+	resent bool
+	// resentAt is when the re-sent card reached the chat. The
+	// request is not declined before it has had a threshold to be
+	// answered in.
+	resentAt time.Time
+	// degraded marks that the request was declined because nobody
+	// answered it.
+	degraded bool
 }
 
 // healObservation is what the watcher remembers about a pending
@@ -171,10 +186,11 @@ func (cs *ChatSession) checkPendingRequestsWatched(now time.Time) {
 	}
 }
 
-// CheckPendingRequests is one pass of the watcher: it raises a
-// confirmation card for every request that has been unanswered
-// longer than the threshold, and forgets the requests that have been
-// answered or dropped.
+// CheckPendingRequests is one pass of the watcher: it re-sends the
+// answer card for every request that has been unanswered longer than
+// the threshold, declines the ones nobody answered by the second
+// threshold, and forgets the requests that have been answered or
+// dropped.
 func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 	threshold := cs.pendingRequestThreshold()
 	em := cs.Emitter()
@@ -197,11 +213,29 @@ func (cs *ChatSession) CheckPendingRequests(now time.Time) {
 			if pending.Since.IsZero() || now.Sub(pending.Since) < threshold {
 				continue
 			}
-			cs.raiseHealCard(as, pending, em, now, threshold)
+			cs.healOverdueRequest(as, pending, em, now, threshold)
 		}
 	}
 	cs.forgetHealEpisodes(seen)
 	cs.forgetObservations(observed, now)
+}
+
+// healOverdueRequest deals with a request the bridge still owes the
+// agent.
+//
+// A request the bridge keeps its payload for is one the user can
+// still answer: the answer card is re-sent, and a request nobody
+// answers by the second threshold is declined so the agent stops
+// waiting for it. A request without a payload cannot be re-sent — the
+// chat knows neither the question nor its options — so there the user
+// is offered a session restart instead.
+func (cs *ChatSession) healOverdueRequest(as *AgentSession, pending agent.PendingRequest, em messages.Emitter, now time.Time, threshold time.Duration) {
+	if pending.Request == nil {
+		cs.raiseHealCard(as, pending, em, now, threshold)
+		return
+	}
+	cs.resendAnswerCard(as, pending, em, now, threshold)
+	cs.degradeUnansweredRequest(as, pending, now, threshold)
 }
 
 // observationKey identifies one pending request for the watcher's
@@ -375,6 +409,168 @@ func (cs *ChatSession) raiseHealCard(as *AgentSession, pending agent.PendingRequ
 		"queue_len", cs.queueLen())
 }
 
+// resendAnswerCard re-sends the card the user answers a request
+// with.
+//
+// The card the bridge raised travels the agent event path. A request
+// whose card never arrived leaves the user with nothing to answer,
+// while the card is only a projection of the request itself — so the
+// watcher rebuilds it from the bridge's own queue and sends it from
+// the chat's goroutine, a path that does not depend on the agent
+// events still flowing.
+//
+// One card per request: a second one would only put a duplicate in
+// the chat.
+func (cs *ChatSession) resendAnswerCard(as *AgentSession, pending agent.PendingRequest, em messages.Emitter, now time.Time, threshold time.Duration) {
+	key := episodeKey(as.ID, pending.ID)
+	cs.healMu.Lock()
+	if cs.healEpisodes == nil {
+		cs.healEpisodes = make(map[string]*healEpisode)
+	}
+	ep := cs.healEpisodes[key]
+	if ep == nil {
+		ep = &healEpisode{}
+		cs.healEpisodes[key] = ep
+	}
+	if ep.resent {
+		cs.healMu.Unlock()
+		return
+	}
+	ep.resent = true
+	cs.healMu.Unlock()
+
+	card := messages.ChoiceFromPermission(cs.ChatID, as.ID, pending.Request)
+	if card == nil {
+		return
+	}
+	// The card must answer the request it re-sends, so its id names
+	// the key the bridge answers that request by.
+	requestID := agent.KeyedChoiceRequestID(as.ID, pending.ID)
+	if requestID == "" {
+		slog.Warn("chatsession: answer card not re-sent, the request has no key",
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID)
+		return
+	}
+	card.RequestID = requestID
+
+	age := time.Duration(0)
+	if !pending.Since.IsZero() {
+		age = now.Sub(pending.Since)
+	}
+	slog.Warn("chatsession: re-sending the answer card",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"kind", pending.Kind, "tool", pending.Tool,
+		"since", pendingSince(pending),
+		"age_ms", age.Milliseconds(), "threshold_ms", threshold.Milliseconds(),
+		"card_request_id", card.RequestID,
+		"queue_len", cs.queueLen())
+	if em == nil {
+		slog.Warn("chatsession: answer card not sent, no emitter",
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID)
+		cs.markAnswerCardNotSent(key)
+		return
+	}
+	sentAt := time.Now()
+	_, err := em.Send(cs.Context(), messages.OutboundMessage{
+		ChatID: cs.ChatID,
+		Kind:   messages.OutChoice,
+		Choice: card,
+	})
+	if err != nil {
+		slog.Warn("chatsession: answer card send failed",
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+			"send_elapsed_ms", time.Since(sentAt).Milliseconds(), "err", err)
+		cs.markAnswerCardNotSent(key)
+		return
+	}
+	slog.Warn("chatsession: answer card sent",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"send_elapsed_ms", time.Since(sentAt).Milliseconds())
+	cs.healMu.Lock()
+	if ep := cs.healEpisodes[key]; ep != nil {
+		ep.resentAt = now
+	}
+	cs.healMu.Unlock()
+}
+
+// markAnswerCardNotSent gives the request its re-send budget back:
+// a card that never reached the chat is not a card the user has.
+func (cs *ChatSession) markAnswerCardNotSent(key string) {
+	cs.healMu.Lock()
+	if ep := cs.healEpisodes[key]; ep != nil {
+		ep.resent = false
+	}
+	cs.healMu.Unlock()
+}
+
+// degradeUnansweredRequest declines a request nobody answered, so
+// the agent stops waiting for it.
+//
+// A timeout on a request is a cancellation, not an agreement: the
+// empty answer says "nobody answered", and the bridge turns it into
+// the protocol's own refusal — a decline where the protocol has one,
+// a voided request where it does not. The request is never answered
+// with one of its options.
+//
+// The card the user answers gets a window of its own: the request is
+// not declined before it has had a threshold since the card went out.
+// A request the watcher sees for the first time long after it was
+// queued would otherwise be declined in the same pass that re-sends
+// its card, and the card would arrive already dead.
+func (cs *ChatSession) degradeUnansweredRequest(as *AgentSession, pending agent.PendingRequest, now time.Time, threshold time.Duration) {
+	if pending.Since.IsZero() {
+		return
+	}
+	age := now.Sub(pending.Since)
+	if age < 2*threshold {
+		return
+	}
+	key := episodeKey(as.ID, pending.ID)
+	cs.healMu.Lock()
+	if cs.healEpisodes == nil {
+		cs.healEpisodes = make(map[string]*healEpisode)
+	}
+	ep := cs.healEpisodes[key]
+	if ep == nil {
+		ep = &healEpisode{}
+		cs.healEpisodes[key] = ep
+	}
+	if ep.degraded {
+		cs.healMu.Unlock()
+		return
+	}
+	if !ep.resentAt.IsZero() && now.Sub(ep.resentAt) < threshold {
+		cs.healMu.Unlock()
+		return
+	}
+	ep.degraded = true
+	cs.healMu.Unlock()
+
+	h := as.Handle()
+	if h == nil {
+		slog.Warn("chatsession: unanswered request not declined, no live bridge",
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+			"queue_len", cs.queueLen())
+		return
+	}
+	slog.Warn("chatsession: declining an unanswered request",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"kind", pending.Kind, "tool", pending.Tool,
+		"since", pendingSince(pending),
+		"age_ms", age.Milliseconds(), "threshold_ms", threshold.Milliseconds(),
+		"queue_len", cs.queueLen())
+	sentAt := time.Now()
+	if err := h.SendPermissionFor(pending.ID, ""); err != nil {
+		slog.Warn("chatsession: declining an unanswered request failed",
+			"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+			"send_elapsed_ms", time.Since(sentAt).Milliseconds(), "err", err)
+		return
+	}
+	slog.Warn("chatsession: unanswered request declined, the agent may continue",
+		"chat_id", cs.ChatID, "as_id", as.ID, "request_id", pending.ID,
+		"send_elapsed_ms", time.Since(sentAt).Milliseconds())
+}
+
 // forgetHealEpisodes drops the records of the requests that are no
 // longer pending — answered, cleared by the bridge, or gone with
 // their AgentSession.
@@ -478,6 +674,15 @@ func (cs *ChatSession) restartWedgedSession(asID, pendingID string, em messages.
 		"chat_id", cs.ChatID, "as_id", asID, "request_id", pendingID,
 		"queue_len", cs.queueLen(), "respawned", respawned)
 	if respawned {
+		// The messages that queued behind the wedged turn belong to
+		// the new bridge. The flush that ran while the old one was
+		// dying wrote them into a dead process, so the queue is
+		// flushed once more now that the session is back.
+		if err := cs.TryFlush(); err != nil {
+			slog.Warn("chatsession: flushing the queued messages after the restart failed",
+				"chat_id", cs.ChatID, "as_id", asID, "request_id", pendingID,
+				"queue_len", cs.queueLen(), "err", err)
+		}
 		cs.sendReply(em, "Session restarted. The messages queued behind it are being sent.")
 		return
 	}

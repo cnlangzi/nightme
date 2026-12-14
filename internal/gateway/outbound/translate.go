@@ -139,38 +139,9 @@ func TranslateFor(chatID, asID string, ev agent.AgentEvent) (messages.OutboundMe
 		if ev.Permission == nil {
 			return messages.OutboundMessage{}, false
 		}
-		req := ev.Permission
-		isQuestion := req.Kind == agent.PermissionKindQuestion || len(req.Questions) > 0
-		title := "Waiting for approval"
-		kind := messages.ChoiceKindPermission
-		if isQuestion {
-			title = "Action Needed"
-			kind = messages.ChoiceKindQuestion
-		}
-		card := &messages.Choice{
-			RequestID: permissionRequestID(chatID, asID, req),
-			Kind:      kind,
-			Title:     title,
-			Body:      permissionBody(req),
-			Options:   permissionChoiceOptions(req),
-		}
-		if n := len(req.Questions); n > 0 {
-			card.Title = "Action Needed"
-			card.Kind = messages.ChoiceKindQuestion
-			card.Questions = make([]messages.ChoiceQuestion, n)
-			for i, q := range req.Questions {
-				card.Questions[i] = messages.ChoiceQuestion{
-					ID:       q.ID,
-					Header:   q.Header,
-					Question: q.Question,
-					Options:  messages.ChoiceOptionsFromLabels(q.Options),
-					Multi:    q.Multi,
-					Required: q.Required,
-				}
-			}
-			if n > 0 {
-				card.Options = append([]messages.ChoiceOption(nil), card.Questions[0].Options...)
-			}
+		card := messages.ChoiceFromPermission(chatID, asID, ev.Permission)
+		if card == nil {
+			return messages.OutboundMessage{}, false
 		}
 		return messages.OutboundMessage{
 			ChatID: chatID,
@@ -361,51 +332,4 @@ func TranslateFor(chatID, asID string, ev agent.AgentEvent) (messages.OutboundMe
 		}, true
 	}
 	return messages.OutboundMessage{}, false
-}
-
-// permissionBody is the card's text line: the tool, plus the action
-// when the agent described one. A request without an action (ACP's
-// questionnaire-over-permission path) has nothing to add, so the
-// separator would dangle.
-func permissionBody(req *agent.AgentPermissionRequest) string {
-	if req.Action == "" {
-		return req.Tool
-	}
-	return req.Tool + ": " + req.Action
-}
-
-// permissionRequestID is the correlation token the card carries
-// back on click. A bridge that keys its pending requests supplies
-// the key, and the token scopes it to the AgentSession that holds
-// the request plus this one card; a bridge without a key, or a
-// caller that cannot name the session, gets a token that is unique
-// to this card and claims no request.
-func permissionRequestID(chatID, asID string, req *agent.AgentPermissionRequest) string {
-	if id := agent.KeyedChoiceRequestID(asID, req.RequestID); id != "" {
-		return id
-	}
-	return fmt.Sprintf("perm:%s:%s", chatID, agent.CardNonce())
-}
-
-// permissionChoiceOptions maps a permission request onto card
-// buttons: the label is what the agent calls the option, the id is
-// what it wants back. A bridge that offers one string per option
-// leaves OptionIDs empty and the answer is the label itself.
-func permissionChoiceOptions(req *agent.AgentPermissionRequest) []messages.ChoiceOption {
-	if len(req.Options) == 0 {
-		return nil
-	}
-	ids := req.OptionIDs
-	if len(ids) != len(req.Options) {
-		ids = nil
-	}
-	out := make([]messages.ChoiceOption, len(req.Options))
-	for i, label := range req.Options {
-		id := label
-		if ids != nil && ids[i] != "" {
-			id = ids[i]
-		}
-		out[i] = messages.ChoiceOption{ID: id, Label: label}
-	}
-	return out
 }

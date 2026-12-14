@@ -6,6 +6,7 @@ package chatsession
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,12 @@ type pendingFakeDriver struct {
 	fifo    []string
 	sent    []agent.ContentBlock
 	closed  bool
+	// failSend makes SendBlocks refuse the write, as a bridge that
+	// is dying does.
+	failSend bool
+	// failSends makes the next n writes fail, as a bridge that is
+	// not accepting writes yet does.
+	failSends int
 	// gate, when set, holds PendingRequests until it is closed — a
 	// bridge that stops answering.
 	gate chan struct{}
@@ -44,6 +51,12 @@ func (d *pendingFakeDriver) live() *agent.Agent {
 func (d *pendingFakeDriver) SendBlocks(_ context.Context, blocks []agent.ContentBlock) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.failSend || d.failSends > 0 {
+		if d.failSends > 0 {
+			d.failSends--
+		}
+		return errors.New("bridge: write failed: the bridge is gone")
+	}
 	d.sent = append(d.sent, blocks...)
 	return nil
 }
@@ -132,11 +145,15 @@ func (d *pendingFakeDriver) Close() error {
 type pendingSpawner struct {
 	mu      sync.Mutex
 	drivers []*pendingFakeDriver
+	// failSends makes every bridge it hands out refuse its first n
+	// writes.
+	failSends int
 }
 
 func (s *pendingSpawner) Spawn(context.Context, string, string, []string, string) (*agent.Agent, error) {
 	d := newPendingFakeDriver()
 	s.mu.Lock()
+	d.failSends = s.failSends
 	s.drivers = append(s.drivers, d)
 	s.mu.Unlock()
 	return d.live(), nil
@@ -155,6 +172,16 @@ func (s *pendingSpawner) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.drivers)
+}
+
+// at returns the n-th bridge the spawner handed out.
+func (s *pendingSpawner) at(n int) *pendingFakeDriver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n < 0 || n >= len(s.drivers) {
+		return nil
+	}
+	return s.drivers[n]
 }
 
 func newPendingChat(t *testing.T) (*ChatSession, *pendingSpawner, *testEmitter) {

@@ -17,7 +17,9 @@ package runtime
 import (
 	"context"
 	"log/slog"
+	"time"
 
+	"github.com/cnlangzi/nightme/internal/agent"
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/gateway/outbound"
 	"github.com/cnlangzi/nightme/internal/messages"
@@ -150,6 +152,7 @@ func NewEventHandler(
 		// pass-through.
 
 		// Translate the AgentEvent to an OutboundMessage.
+		translatedAt := time.Now()
 		out, ok := outbound.TranslateFor(chatID, s.ID, *ev)
 		if !ok {
 			if logger != nil {
@@ -169,6 +172,18 @@ func NewEventHandler(
 			// docs/channel/feishu-rendering.md §A10 for
 			// the per-turn snapshot contract.
 			return
+		}
+		// A question card is the one outbound message the user has to
+		// answer for the agent to move on, so the hop that built it
+		// is logged with the request it answers.
+		if isAnswerCard(out) && logger != nil {
+			_, requestKey, _ := agent.ParseKeyedChoiceRequestID(out.Choice.RequestID)
+			logger.Info("runtime: answer card translated",
+				"chat_id", chatID,
+				"agent_session_id", s.ID,
+				"request_id", out.Choice.RequestID,
+				"request_key", requestKey,
+				"step_ms", time.Since(translatedAt).Milliseconds())
 		}
 		// The runtime is a passive pass-through: out.Usage is
 		// populated by gateway.Translate from the bridge event
@@ -267,7 +282,32 @@ func NewEventHandler(
 			}
 		}
 
-		if _, err := em.Send(context.Background(), out); err != nil && logger != nil {
+		sentAt := time.Now()
+		_, err := em.Send(context.Background(), out)
+		// Whether the card reached the chat is what tells a user
+		// apart from an agent that waits for an answer nobody can
+		// give, so the hop is logged with the request it answers.
+		if isAnswerCard(out) && logger != nil {
+			_, requestKey, _ := agent.ParseKeyedChoiceRequestID(out.Choice.RequestID)
+			if err != nil {
+				logger.Warn("runtime: answer card send failed",
+					"chat_id", chatID,
+					"user_msg_id", userMsgID,
+					"agent_session_id", s.ID,
+					"request_id", out.Choice.RequestID,
+					"request_key", requestKey,
+					"send_elapsed_ms", time.Since(sentAt).Milliseconds(),
+					"err", err)
+			} else {
+				logger.Info("runtime: answer card sent",
+					"chat_id", chatID,
+					"user_msg_id", userMsgID,
+					"agent_session_id", s.ID,
+					"request_id", out.Choice.RequestID,
+					"request_key", requestKey,
+					"send_elapsed_ms", time.Since(sentAt).Milliseconds())
+			}
+		} else if err != nil && logger != nil {
 			logger.Warn("channel send failed",
 				"chat_id", chatID,
 				"user_msg_id", userMsgID,
@@ -283,4 +323,16 @@ func NewEventHandler(
 				"text_len", len(out.Text))
 		}
 	}
+}
+
+// isAnswerCard reports whether the outbound message is a card the
+// user answers for the agent: a tool approval or a question. The
+// chat's own decision cards are not one — they are the chat asking
+// the user something, not the agent.
+func isAnswerCard(out messages.OutboundMessage) bool {
+	if out.Kind != messages.OutChoice || out.Choice == nil {
+		return false
+	}
+	return out.Choice.Kind == messages.ChoiceKindPermission ||
+		out.Choice.Kind == messages.ChoiceKindQuestion
 }

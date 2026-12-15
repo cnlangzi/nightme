@@ -340,6 +340,13 @@ type ChatSession struct {
 	workMu sync.Mutex
 	works  map[string]*Work
 
+	// flushMu serializes the queue drains (TryFlush). The queue's
+	// Peek → Submit → Commit/Rewind protocol marks a batch
+	// in-flight until the submit returns, and a submit can take a
+	// whole turn — two drains running at once would let one commit
+	// the other's batch.
+	flushMu sync.Mutex
+
 	// ctx is the per-ChatSession context. Lives for the chat's
 	// lifetime (until daemon shutdown). It is the PARENT context
 	// every AgentSession active on this chat derives its own
@@ -1444,12 +1451,11 @@ func (cs *ChatSession) buildPromptLocked(batch []Message) *Prompt {
 // successful submission" semantic.
 //
 // Behavior:
+//   - Probe the active AgentSession. If there is none, or it is not
+//     ready (currentPrompt in flight), or it has exited, the drain is
+//     a no-op and the queue keeps its messages for the next trigger.
 //   - Peek the next batch from the queue (Peek auto-segments at
 //     MessageKindQueue barriers).
-//   - If batch is empty or no active AS, return nil (and Rewind
-//     the in-flight batch so it can be retried later).
-//   - If active AS is not ready (currentPrompt in flight), return
-//     nil (and Rewind).
 //   - Build a candidate Prompt from the batch.
 //   - Call as.Submit(p) outside cs.mu (SendBlocks can block).
 //   - On success: Commit the in-flight batch, flip Stage =
@@ -1461,7 +1467,42 @@ func (cs *ChatSession) buildPromptLocked(batch []Message) *Prompt {
 // queue has its own mutex, and the batch slice returned by Peek
 // is a stable snapshot — the caller may iterate it freely while
 // the queue is being mutated concurrently.
+//
+// One drain at a time (flushMu): the queue marks the peeked batch
+// in-flight until the submit returns, and a submit can take a whole
+// turn — two drains at once would let one commit the other's batch.
+// The probe runs BEFORE the lock: a drain that cannot proceed must
+// not touch the queue's in-flight region, and must not wait for a
+// drain that is in flight.
 func (cs *ChatSession) TryFlush() error {
+	as, reason := cs.drainTarget()
+	if reason != "" {
+		cs.logFlushSkip(reason, as)
+		return nil
+	}
+
+	cs.flushMu.Lock()
+	defer cs.flushMu.Unlock()
+
+	// A panic between Peek and Commit leaves the batch in-flight, and
+	// Peek only ever returns the pending region — the batch would
+	// never be delivered again. Rewind it here, while the lock still
+	// holds the in-flight region, before the panic leaves TryFlush.
+	defer func() {
+		if rec := recover(); rec != nil {
+			cs.queue.Rewind()
+			panic(rec)
+		}
+	}()
+
+	// The AS can have taken a turn while this drain waited for the
+	// lock.
+	as, reason = cs.drainTarget()
+	if reason != "" {
+		cs.logFlushSkip(reason, as)
+		return nil
+	}
+
 	// Peek the next batch. This advances the queue's checkpoint
 	// past the returned items so subsequent Peek calls won't
 	// return them again.
@@ -1474,37 +1515,6 @@ func (cs *ChatSession) TryFlush() error {
 		// value.
 		slog.Debug("chatsession: TryFlush SKIP",
 			"chat_id", cs.ChatID, "reason", "queue_empty")
-		return nil
-	}
-
-	cs.mu.Lock()
-	as := cs.selectedAS
-	cs.mu.Unlock()
-	if as == nil {
-		slog.Info("chatsession: TryFlush SKIP",
-			"chat_id", cs.ChatID, "reason", "activeAS_nil",
-			"queue_len", cs.queue.Len())
-		cs.queue.Rewind()
-		return nil
-	}
-	if !as.IsReady() {
-		slog.Info("chatsession: TryFlush SKIP",
-			"chat_id", cs.ChatID, "reason", "as_not_ready",
-			"queue_len", cs.queue.Len(), "as_id", as.ID)
-		cs.queue.Rewind()
-		return nil
-	}
-	if as.Status() == StatusExited {
-		// The bridge process is gone (e.g. after /close) but the
-		// AS entry is still in the pool with sessionID preserved.
-		// Don't try to Submit — wait for the next
-		// LookupSelectedAgentSession call which detects
-		// StatusRunning && Handle() != nil mismatch and respawns
-		// a fresh bridge with --resume.
-		slog.Info("chatsession: TryFlush SKIP",
-			"chat_id", cs.ChatID, "reason", "as_status_exited",
-			"queue_len", cs.queue.Len(), "as_id", as.ID)
-		cs.queue.Rewind()
 		return nil
 	}
 	slog.Info("chatsession: TryFlush submit",
@@ -1559,6 +1569,18 @@ func (cs *ChatSession) TryFlush() error {
 		return nil
 	}
 
+	// A turn started here outlives the shutdown: the daemon is
+	// terminating the agents, and Submit's Keepalive backstop can
+	// respawn a bridge the shutdown is tearing down. The messages
+	// stay queued.
+	if cs.IsShuttingDown() {
+		slog.Info("chatsession: TryFlush SKIP",
+			"chat_id", cs.ChatID, "reason", "shutting_down",
+			"queue_len", cs.queue.Len(), "as_id", as.ID)
+		cs.queue.Rewind()
+		return nil
+	}
+
 	// Submit runs OUTSIDE cs.mu and outside the queue's mutex —
 	// SendBlocks can block on a hung prompt RPC. Errors mean
 	// "queue stays put" — we Rewind so the items are retryable.
@@ -1589,7 +1611,71 @@ func (cs *ChatSession) TryFlush() error {
 	return nil
 }
 
-// writebackMessageState (CS-AS 边界重构 Phase 1) fires the
+// drainTarget reports the AgentSession the queue should be drained
+// into, and the reason the drain must not proceed ("" when it may).
+//
+// The probe runs before the queue is touched: the queue marks the
+// peeked batch in-flight until the submit returns, so a skip that
+// rewound would re-pend a batch another drain owns.
+func (cs *ChatSession) drainTarget() (*AgentSession, string) {
+	cs.mu.Lock()
+	as := cs.selectedAS
+	cs.mu.Unlock()
+	switch {
+	case as == nil:
+		return nil, "activeAS_nil"
+	case !as.IsReady():
+		return as, "as_not_ready"
+	case as.Status() == StatusExited:
+		// The bridge process is gone (e.g. after /close) but the
+		// AS entry is still in the pool with sessionID preserved.
+		// Don't try to Submit — wait for the next
+		// LookupSelectedAgentSession call which detects
+		// StatusRunning && Handle() != nil mismatch and respawns
+		// a fresh bridge with --resume.
+		return as, "as_status_exited"
+	}
+	return as, ""
+}
+
+// logFlushSkip records why a drain did not run.
+func (cs *ChatSession) logFlushSkip(reason string, as *AgentSession) {
+	asID := ""
+	if as != nil {
+		asID = as.ID
+	}
+	slog.Info("chatsession: TryFlush SKIP",
+		"chat_id", cs.ChatID, "reason", reason,
+		"queue_len", cs.queue.Len(), "as_id", asID)
+}
+
+// flushAsync drains the input queue on a background goroutine.
+//
+// TryFlush hands the batch to the bridge, and the bridge does not
+// necessarily answer right away: ACP's session/prompt resolves only
+// when the turn settles, so SendBlocks holds its caller for the whole
+// turn (pi waits for the prompt ack, bounded at 90s). A caller that
+// drains the queue inline is parked for that time — and on the
+// AgentSession's event dispatcher that parks the whole per-AS event
+// pipeline: every later event of that AgentSession waits behind the
+// dispatcher, so the agent looks silent until the turn ends.
+//
+// The goroutine carries its own panic guard: it runs outside the
+// EventBus fan-out, which is where a panicking handler is recovered.
+func (cs *ChatSession) flushAsync() {
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("chatsession: TryFlush panicked",
+					"chat_id", cs.ChatID, "panic", rec)
+			}
+		}()
+		if err := cs.TryFlush(); err != nil {
+			slog.Warn("chatsession: TryFlush failed",
+				"chat_id", cs.ChatID, "err", err)
+		}
+	}()
+}
 
 // writebackMessageState (CS-AS 边界重构 Phase 1) fires the
 // PromptEndBus event for a just-ended Prompt. Post-refactor the

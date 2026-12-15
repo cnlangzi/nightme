@@ -122,7 +122,8 @@ func (cs *ChatSession) detachAgentSubscriptionLocked(as *AgentSession) {
 // must NOT block on slow channel.Send operations — it publishes
 // onto ChatSession's business buses (AgentEventBus /
 // PromptEndBus / MessageStateBus), which the runtime subscribes to
-// and handles asynchronously.
+// and handles asynchronously. The queue drain it triggers must not
+// block here either: see ChatSession.flushAsync.
 func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 	if as == nil {
 		return
@@ -141,9 +142,10 @@ func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 		})
 	case KindPromptEnded:
 		cs.writebackMessageState(as, ev.Prompt)
-		// After a PromptEnds, the AS is ready again. TryFlush
-		// will pick up the queued messages if any.
-		_ = cs.TryFlush()
+		// After a PromptEnds, the AS is ready again. The drain
+		// picks up the queued messages if any — off this
+		// goroutine, see ChatSession.flushAsync.
+		cs.flushAsync()
 	case KindLifecycle:
 		if ev.Lifecycle != nil && ev.Lifecycle.Status == StatusExited {
 			// F-61 readpump fires KindLifecycle{StatusExited}
@@ -210,8 +212,8 @@ func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 					// respawned AS. Any further queued user
 					// messages (submitted after this death
 					// was detected but before respawn
-					// finished) need TryFlush to land.
-					_ = cs.TryFlush()
+					// finished) need the drain to land.
+					cs.flushAsync()
 				}
 			} else {
 				slog.Warn("chatsession: cannot respawn after bridge death — no spawner on chat session",

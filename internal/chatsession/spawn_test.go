@@ -24,6 +24,16 @@ type fakeAgentSession struct {
 	// closeErr is what Close reports: a bridge that refuses to
 	// die. Nil means the fake closes cleanly.
 	closeErr error
+	// sendGate, when non-nil, holds SendBlocks until the channel is
+	// closed — the shape of a bridge that answers the prompt only
+	// when the turn it started is over (ACP's session/prompt, pi's
+	// prompt ack).
+	sendGate chan struct{}
+	// sent records the text of every SendBlocks call, in order.
+	sent []string
+	// panicOnSend makes the next SendBlocks panic — a bridge bug
+	// that must not take the daemon down.
+	panicOnSend bool
 }
 
 func newFakeAgentSession(pid int) *fakeAgentSession {
@@ -82,11 +92,69 @@ func (d *fakeDriver) Ping(context.Context) error { return nil }
 
 func (f *fakeAgentSession) SendBlocks(ctx context.Context, b []agent.ContentBlock) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.closed {
+		f.mu.Unlock()
 		return errors.New("fake: closed")
 	}
-	return nil
+	gate := f.sendGate
+	f.sent = append(f.sent, blockText(b))
+	shouldPanic := f.panicOnSend
+	f.panicOnSend = false
+	f.mu.Unlock()
+	if shouldPanic {
+		panic("fake: bridge bug")
+	}
+	if gate == nil {
+		return nil
+	}
+	select {
+	case <-gate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// blockText joins the text blocks of a prompt — what the agent was
+// asked, as the fake records it.
+func blockText(blocks []agent.ContentBlock) string {
+	var out strings.Builder
+	for _, b := range blocks {
+		if b.Type != agent.ContentText {
+			continue
+		}
+		out.WriteString(b.Text)
+		out.WriteString("|")
+	}
+	return out.String()
+}
+
+// BlockSend makes every later SendBlocks wait until gate is closed.
+func (f *fakeAgentSession) BlockSend(gate chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sendGate = gate
+}
+
+// PanicOnSend makes the next SendBlocks panic.
+func (f *fakeAgentSession) PanicOnSend() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.panicOnSend = true
+}
+
+// SentCount reports how many times SendBlocks reached the bridge.
+func (f *fakeAgentSession) SentCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sent)
+}
+
+// SentTexts returns the text of every SendBlocks call, in order.
+func (f *fakeAgentSession) SentTexts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.sent...)
 }
 
 func (f *fakeAgentSession) SendPermission(resp string) error {

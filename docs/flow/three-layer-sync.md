@@ -185,9 +185,12 @@ drain 因此走独立 goroutine (`ChatSession.flushAsync`),不占 dispatcher —
 否则这个 AS 后续所有事件都排在 dispatcher 后面,用户看到的就是
 "agent 不说话",直到这一轮结束。
 
-drain 之间用 `cs.flushMu` 串行:队列的"取批次 → 提交 → commit/rewind"
-协议把批次标成 in-flight 直到提交返回,而提交可能跨一整轮 —— 两个 drain
-同时跑,先回来的那个会把后一个的批次一起 commit 掉。
+drain 之间用 `cs.flushMu` 串行(`ChatSession.TryFlush` 内部持锁):队列的
+"取批次 → 提交 → commit/rewind"协议把批次标成 in-flight 直到提交返回,
+而提交可能跨一整轮 —— 两个 drain 同时跑,先回来的那个会把后一个的批次
+一起 commit 掉。`TryFlush` 在取批次**之前**先探一次 AS 状态:跳过的那次
+drain 不碰队列的 in-flight 区,也不等正在跑的 drain,因此"这一轮还在忙"
+的入站消息不会把别人手里的批次退回 pending。
 
 dispatcher 上剩下的 inline 调用都带自己的时限:`writebackMessageState`
 发一次 PromptEndBus(飞书适配器的一次 HTTP 往返,客户端超时 30s),

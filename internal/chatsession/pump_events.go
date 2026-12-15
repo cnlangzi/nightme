@@ -122,10 +122,8 @@ func (cs *ChatSession) detachAgentSubscriptionLocked(as *AgentSession) {
 // must NOT block on slow channel.Send operations — it publishes
 // onto ChatSession's business buses (AgentEventBus /
 // PromptEndBus / MessageStateBus), which the runtime subscribes to
-// and handles asynchronously. The queue drain it triggers runs on
-// its own goroutine: the bridge may hold the prompt until the turn
-// it starts is over, and blocking here would hold every later event
-// of this AgentSession behind the dispatcher.
+// and handles asynchronously. The queue drain it triggers must not
+// block here either: see ChatSession.flushAsync.
 func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 	if as == nil {
 		return
@@ -144,13 +142,9 @@ func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 		})
 	case KindPromptEnded:
 		cs.writebackMessageState(as, ev.Prompt)
-		// After a PromptEnds, the AS is ready again. TryFlush
-		// will pick up the queued messages if any.
-		//
-		// The drain runs on its own goroutine: the bridge may not
-		// answer the prompt until the turn it starts is over, and
-		// this dispatcher is the one goroutine that carries every
-		// later event of this AgentSession to the chat.
+		// After a PromptEnds, the AS is ready again. The drain
+		// picks up the queued messages if any — off this
+		// goroutine, see ChatSession.flushAsync.
 		cs.flushAsync()
 	case KindLifecycle:
 		if ev.Lifecycle != nil && ev.Lifecycle.Status == StatusExited {
@@ -218,7 +212,7 @@ func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 					// respawned AS. Any further queued user
 					// messages (submitted after this death
 					// was detected but before respawn
-					// finished) need TryFlush to land.
+					// finished) need the drain to land.
 					cs.flushAsync()
 				}
 			} else {

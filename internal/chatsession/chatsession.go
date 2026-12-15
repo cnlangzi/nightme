@@ -340,6 +340,14 @@ type ChatSession struct {
 	workMu sync.Mutex
 	works  map[string]*Work
 
+	// flushMu serializes the background queue drains (flushAsync).
+	// The queue's Peek → Submit → Commit/Rewind protocol marks a
+	// batch in-flight until the submit returns, and a submit can
+	// take a whole turn — two drains running at once would let one
+	// commit the other's batch. The drain that waits here is the one
+	// that follows a turn, so the wait ends with the turn.
+	flushMu sync.Mutex
+
 	// ctx is the per-ChatSession context. Lives for the chat's
 	// lifetime (until daemon shutdown). It is the PARENT context
 	// every AgentSession active on this chat derives its own
@@ -1587,6 +1595,41 @@ func (cs *ChatSession) TryFlush() error {
 		cs.EmitMessageState(batch[i].ID, agent.MessageSubmitted)
 	}
 	return nil
+}
+
+// flushAsync drains the input queue on a background goroutine.
+//
+// TryFlush hands the batch to the bridge, and the bridge does not
+// necessarily answer right away: ACP's session/prompt resolves only
+// when the turn settles, so SendBlocks holds its caller for the whole
+// turn (pi waits for the prompt ack, bounded at 90s). A caller
+// that drains the queue inline is parked for that time — and on the
+// AgentSession's event dispatcher that parks the whole per-AS event
+// pipeline: every later event of that AgentSession waits behind the
+// dispatcher, so the agent looks silent until the turn ends.
+//
+// The panic guard keeps a bridge bug from taking the daemon down:
+// the drain runs outside the EventBus fan-out, whose per-handler
+// recover no longer covers it.
+//
+// The drains are serialized: the queue marks a batch in-flight until
+// the submit returns, and a submit can take a whole turn, so two
+// drains running at once would let one commit the other's batch.
+func (cs *ChatSession) flushAsync() {
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("chatsession: TryFlush panicked",
+					"chat_id", cs.ChatID, "panic", rec)
+			}
+		}()
+		cs.flushMu.Lock()
+		defer cs.flushMu.Unlock()
+		if err := cs.TryFlush(); err != nil {
+			slog.Warn("chatsession: TryFlush failed",
+				"chat_id", cs.ChatID, "err", err)
+		}
+	}()
 }
 
 // writebackMessageState (CS-AS 边界重构 Phase 1) fires the

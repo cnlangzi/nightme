@@ -161,6 +161,42 @@ spawn 在 `cs.mu` 之外做(外部回调不重入 manager 锁)。
 
 事件缓冲在 AS 侧自治,ChatSession 的 readpump 不再是唯一的消费者。
 
+### 4.1 事件管线:readPump → dispatcher → chat
+
+readPump 把事件 enrich 好(挂上本轮的 userMsgID 锚点)推进 `as.eventQueue`;
+**dispatcher**(`internal/agentsession/dispatch.go`)是这条管线上的第二个 goroutine,
+它把队列里的事件发到 `as.EventBus`,ChatSession 订阅后走 `cs.routeEvent`:
+
+```
+bridge events → readPump → as.eventQueue → dispatcher → as.EventBus
+              → cs.routeEvent → cs.AgentEventBus → runtime handler → 出站
+```
+
+**dispatcher 是这个 AS 的全部事件的唯一搬运工**:runtime handler 是 inline 跑的
+(翻译 + 出站发送)。出站发送有时限(`runtime.newGuardedEmitter`,45s),
+所以最坏情况下它拖住 dispatcher 45s —— 不会拖到"整轮对话"的长度。
+
+**dispatcher 上不允许出现没有时限的阻塞调用**。队列投递
+(`ChatSession.TryFlush` → `AgentSession.Submit` → bridge `SendBlocks`)
+正是这样一个调用:ACP 的 `session/prompt` 要等这一轮结束才回,
+`SendBlocks` 会占住调用方整轮时间。触发条件是"一轮进行中又来了消息"
+(消息进队列,轮末的 drain 去提交它)加上"这轮的 bridge 轮末才回 prompt"。
+drain 因此走独立 goroutine (`ChatSession.flushAsync`),不占 dispatcher ——
+否则这个 AS 后续所有事件都排在 dispatcher 后面,用户看到的就是
+"agent 不说话",直到这一轮结束。
+
+drain 之间用 `cs.flushMu` 串行:队列的"取批次 → 提交 → commit/rewind"
+协议把批次标成 in-flight 直到提交返回,而提交可能跨一整轮 —— 两个 drain
+同时跑,先回来的那个会把后一个的批次一起 commit 掉。
+
+dispatcher 上剩下的 inline 调用都带自己的时限:`writebackMessageState`
+发一次 PromptEndBus(飞书适配器的一次 HTTP 往返,客户端超时 30s),
+`KindLifecycle` 的 `as.RestartFromDeath` 重拉一次 bridge(handshake 的
+initialize 60s / session-new 45s 预算)。它们拖得住 dispatcher,但拖不满
+一整轮对话。
+
+同一条规矩适用于任何加进 `cs.routeEvent` 的调用:会等整轮的,就别 inline 跑。
+
 ---
 
 ## 5. ctx 传递链
@@ -228,6 +264,7 @@ spawn 在 `cs.mu` 之外做(外部回调不重入 manager 锁)。
 | AgentSession 的 `as.mu` 与 `cs.mu` | AgentSession 的锁在 cs.mu 之外获取,不反向 |
 | bridge 阻塞 | bridge 调用走 AS 的 call ctx,AS 关闭时会 cancel |
 | 事件背压 | `as.events` 有缓冲;producer 侧由 readPump 消费 |
+| AS 事件 dispatcher 上的阻塞调用 | 出站发送有时限(45s);队列投递走独立 goroutine(`ChatSession.flushAsync`),不等 bridge 回话 |
 
 ---
 

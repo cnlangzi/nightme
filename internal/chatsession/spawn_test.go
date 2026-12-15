@@ -24,6 +24,13 @@ type fakeAgentSession struct {
 	// closeErr is what Close reports: a bridge that refuses to
 	// die. Nil means the fake closes cleanly.
 	closeErr error
+	// sendGate, when non-nil, holds SendBlocks until the channel is
+	// closed — the shape of a bridge that answers the prompt only
+	// when the turn it started is over (ACP's session/prompt, pi's
+	// prompt ack).
+	sendGate chan struct{}
+	// sent counts the SendBlocks calls that reached the bridge.
+	sent int
 }
 
 func newFakeAgentSession(pid int) *fakeAgentSession {
@@ -82,11 +89,36 @@ func (d *fakeDriver) Ping(context.Context) error { return nil }
 
 func (f *fakeAgentSession) SendBlocks(ctx context.Context, b []agent.ContentBlock) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if f.closed {
+		f.mu.Unlock()
 		return errors.New("fake: closed")
 	}
-	return nil
+	gate := f.sendGate
+	f.sent++
+	f.mu.Unlock()
+	if gate == nil {
+		return nil
+	}
+	select {
+	case <-gate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// BlockSend makes every later SendBlocks wait until gate is closed.
+func (f *fakeAgentSession) BlockSend(gate chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sendGate = gate
+}
+
+// SentCount reports how many times SendBlocks reached the bridge.
+func (f *fakeAgentSession) SentCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sent
 }
 
 func (f *fakeAgentSession) SendPermission(resp string) error {

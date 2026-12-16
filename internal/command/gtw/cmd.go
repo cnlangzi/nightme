@@ -127,6 +127,13 @@ func (f *Factory) SetHandlerDeps(deps HandlerDeps) {
 	if deps.records == nil {
 		deps.records = f.mgr.records
 	}
+	// The clock is defaulted here, once: every command that stamps
+	// a message with it may assume it is there. The runtime does
+	// not set it, and a command that forgot to default it took the
+	// daemon down with a nil dereference.
+	if deps.Now == nil {
+		deps.Now = timeNow
+	}
 	f.deps = deps
 }
 

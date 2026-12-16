@@ -211,6 +211,9 @@ func draftIssueSet(
 	statusText string,
 	data map[string]string,
 ) error {
+	if deps.Now == nil {
+		deps.Now = timeNow
+	}
 	draftDir, err := issueDraftDir(chatID)
 	if err != nil {
 		return fmt.Errorf("prepare issue drafts: %w", err)

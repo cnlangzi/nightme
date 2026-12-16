@@ -112,6 +112,32 @@ func TestFactory_PlanIssueMakesTheIssueTheTopic(t *testing.T) {
 	}
 }
 
+// TestFactory_UpdateWorksWithoutAClock — the runtime hands the gtw
+// commands their dependencies without a clock, and every command
+// that stamps a message with one may assume it is there. A command
+// that forgot to default it took the daemon down with a nil
+// dereference.
+func TestFactory_UpdateWorksWithoutAClock(t *testing.T) {
+	rig := newMaterialRig(t, "update-no-clock")
+	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})
+	// The factory gets no clock, the way the runtime builds it.
+	deps := rig.f.deps
+	deps.Now = nil
+	f := NewFactoryWithDeps(rig.f.mgr, deps)
+	out, err := f.Handle(context.Background(), command.RuntimeServices{}, nil, rig.cs, command.SlashInput{
+		Text:      "/gtw update 42",
+		Args:      []string{"gtw", "update", "42"},
+		ChatID:    rig.cs.ChatID,
+		MessageID: "m1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Reply != "" {
+		t.Fatalf("the draft was refused: %q", out.Reply)
+	}
+}
+
 func TestFactory_PlanABareNumberNamesTheIssue(t *testing.T) {
 	rig := newMaterialRig(t, "plan-bare-number")
 	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})

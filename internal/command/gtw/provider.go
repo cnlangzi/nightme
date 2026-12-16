@@ -840,7 +840,12 @@ func writeIssueBodyFile(body string) (string, error) {
 }
 
 func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method, path, bodyKey, title, body string) error {
-	data, err := json.Marshal(map[string]string{"title": title, bodyKey: body})
+	// The body travels under the platform's own key — "body" on
+	// GitHub, "description" on GitLab — so the fields are built
+	// around it rather than written as one literal.
+	fields := map[string]string{bodyKey: body}
+	fields["title"] = title
+	data, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}

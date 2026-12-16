@@ -11,7 +11,7 @@ package gtw
 // The key is derived from the chat id, so every lookup finds the same
 // pair: there is no registry to keep in sync and no state in memory
 // that a daemon restart would lose. The marker names the issue
-// /gtw update -y writes to; it is written by /gtw plan -i and deleted
+// /gtw update -y writes to; it is written by /gtw plan <issue-id> and deleted
 // when the revision is published or when a new plan replaces it.
 
 import (
@@ -34,7 +34,7 @@ import (
 const issueEditMarkerName = "target.json"
 
 // ErrNoIssueSelected is returned when a chat has no revision target
-// — no /gtw plan -i has run for it.
+// — no /gtw plan <issue-id> has run for it.
 var ErrNoIssueSelected = errors.New("gtw: no issue selected")
 
 // issueStateKey is the per-chat key of the draft directory and of

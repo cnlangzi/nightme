@@ -24,7 +24,7 @@ const planClosingReminder = "Until plan mode ends, every reply is chat text only
 // the topic section, the command the agent ends with, and the line
 // that tells the user what the plan leads to.
 //
-// /gtw plan -i <issue-id> is sugar over /gtw plan [topic]: it reads
+// /gtw plan <issue-id> is sugar over /gtw plan [topic]: it reads
 // the issue and makes it the topic. The two forms differ only in
 // these three values — the prompt, the flow and the rules are the
 // same.
@@ -62,8 +62,8 @@ func planIssueForm(ref string, issue *Issue) planForm {
 	return planForm{
 		topic:       ref,
 		section:     section,
-		nextCommand: fmt.Sprintf("/gtw update %d", issue.ID),
-		publication: "Once the revisions are settled, the user reviews a draft before deciding whether to update that same issue.",
+		nextCommand: fmt.Sprintf("/gtw update %d or /gtw new", issue.ID),
+		publication: "Once the revisions are settled, the user reviews a draft before deciding whether to update that same issue or to open it as a new one.",
 	}
 }
 
@@ -169,33 +169,33 @@ The user reads replies in a chat app. Write in the language the user uses. Lead 
 
 {{CLOSING_REMINDER}}`
 
-// planIssueTarget reads the issue a plan is about. The explicit form
-// is "-i <issue-id>"; a topic that is nothing but a number names an
-// issue the same way, because a bare number is never a topic worth
-// planning. The second result says whether the plan names an issue
-// at all.
-func planIssueTarget(topic string, words []string) (int, bool, error) {
-	if len(words) > 0 && command.IsFlag(words[0], "-i") {
-		if len(words) != 2 || len(strings.Fields(topic)) != 2 {
-			return 0, true, errors.New("expected a positive issue number and nothing else: /gtw plan -i <issue-id>")
-		}
-		id, err := strconv.ParseUint(strings.TrimPrefix(words[1], "#"), 10, strconv.IntSize-1)
-		if err != nil || id == 0 {
-			return 0, true, errors.New("expected a positive issue number: /gtw plan -i <issue-id>")
-		}
-		return int(id), true, nil
+// planIssueTarget reads the issue a plan is about: a topic that is
+// nothing but a number names an issue, because a bare number is
+// never a topic worth planning. The second result says whether the
+// plan names an issue at all.
+func planIssueTarget(topic string) (int, bool, error) {
+	fields := strings.Fields(topic)
+	if len(fields) == 0 {
+		return 0, false, nil
 	}
-	if fields := strings.Fields(topic); len(fields) == 1 {
-		if id, err := strconv.ParseUint(strings.TrimPrefix(fields[0], "#"), 10, strconv.IntSize-1); err == nil && id > 0 {
-			return int(id), true, nil
-		}
+	if command.IsFlag(fields[0], "-i") {
+		return 0, true, errors.New("the -i form is gone: /gtw plan <issue-id>")
 	}
-	return 0, false, nil
+	if len(fields) != 1 {
+		return 0, false, nil
+	}
+	id, err := strconv.ParseUint(strings.TrimPrefix(fields[0], "#"), 10, strconv.IntSize-1)
+	if err != nil || id == 0 {
+		// A number that is not one — a topic that starts with
+		// digits and carries more is still a topic.
+		return 0, false, nil
+	}
+	return int(id), true, nil
 }
 
-// runIssuePlan is /gtw plan -i <issue-id>: the published issue
-// becomes the topic of the plan, and the chat's revision marker
-// names the issue a later /gtw update -y writes to.
+// runIssuePlan is the plan of an existing issue: the published
+// issue becomes the topic of the plan, and the chat's revision
+// marker names the issue a later /gtw update writes to.
 //
 // The marker replaces an earlier one: a new plan supersedes the
 // target the old one named.

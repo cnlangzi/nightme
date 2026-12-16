@@ -59,13 +59,13 @@ func issueEditRender(t *testing.T, rig *materialRig, id string) string {
 	}
 }
 
-// planIssueRevision runs /gtw plan -i for issue 42 and ends the turn
+// planIssueRevision plans the revision of issue 42 and ends the turn
 // the plan started.
 func planIssueRevision(t *testing.T, rig *materialRig) *Issue {
 	t.Helper()
 	original := &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n", State: "open"}
 	rig.prov.SetIssue(42, original)
-	if reply := issueEditCommand(t, rig, "plan", "/gtw plan -i #42"); reply != "" {
+	if reply := issueEditCommand(t, rig, "plan", "/gtw plan #42"); reply != "" {
 		t.Fatal(reply)
 	}
 	endIssueEditTurn(t, rig, "plan")
@@ -123,7 +123,7 @@ func TestFactory_PlanABareNumberNamesTheIssue(t *testing.T) {
 		t.Fatalf("agent turns after plan = %d", len(turns))
 	}
 	prompt := blocksText(turns[0])
-	for _, want := range []string{"o/r#42", "Original title", "/gtw update 42"} {
+	for _, want := range []string{"o/r#42", "Original title", "/gtw update 42 or /gtw new"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the plan of a bare number is missing %q: %s", want, prompt)
 		}
@@ -148,7 +148,7 @@ func TestFactory_UpdateNamesTheIssue(t *testing.T) {
 func TestFactory_TheRevisionTargetLivesWithTheDrafts(t *testing.T) {
 	rig := newMaterialRig(t, "marker-in-drafts")
 	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})
-	if reply := issueEditCommand(t, rig, "plan", "/gtw plan -i #42"); reply != "" {
+	if reply := issueEditCommand(t, rig, "plan", "/gtw plan #42"); reply != "" {
 		t.Fatal(reply)
 	}
 	path := filepath.Join(rig.draftDir(t), issueEditMarkerName)
@@ -439,7 +439,7 @@ func TestFactory_TheMarkerLivesUntilItIsReplaced(t *testing.T) {
 	}
 	// A new plan with an issue names the new target.
 	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "T", Body: "B\n"})
-	issueEditCommand(t, rig, "plan-again", "/gtw plan -i #42")
+	issueEditCommand(t, rig, "plan-again", "/gtw plan #42")
 	marker, err := readIssueEditMarker(rig.cs.ChatID)
 	if err != nil {
 		t.Fatalf("the marker is missing after the second plan: %v", err)
@@ -451,12 +451,12 @@ func TestFactory_TheMarkerLivesUntilItIsReplaced(t *testing.T) {
 
 func TestFactory_PlanIssueParsingAndUnboundUpdate(t *testing.T) {
 	rig := newMaterialRig(t, "issue-plan-parse")
-	for _, text := range []string{"/gtw plan -i", "/gtw plan -i 0", "/gtw plan -i nope", "/gtw plan -i 18446744073709551658", "/gtw plan -i 42 extra", "/gtw plan -i\n42"} {
-		if reply := issueEditCommand(t, rig, "invalid", text); !strings.Contains(reply, "expected a positive issue number") {
+	for _, text := range []string{"/gtw plan -i", "/gtw plan -i 42"} {
+		if reply := issueEditCommand(t, rig, "invalid", text); !strings.Contains(reply, "the -i form is gone") {
 			t.Errorf("%s = %q", text, reply)
 		}
 	}
-	if reply := issueEditCommand(t, rig, "missing", "/gtw plan -i 42"); !strings.Contains(reply, "issue not found") {
+	if reply := issueEditCommand(t, rig, "missing", "/gtw plan 42"); !strings.Contains(reply, "issue not found") {
 		t.Fatalf("missing issue = %q", reply)
 	}
 	// A plain topic is not read as the issue form.

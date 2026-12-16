@@ -11,7 +11,7 @@ package gtw
 // the plan selected.
 //
 // Which issue that is comes from the chat's revision marker, written
-// by /gtw plan -i and read here. The marker names the issue and the
+// by /gtw plan <issue-id> and read here. The marker names the issue and the
 // repository; the revision is written over whatever the issue holds
 // when the user confirms it.
 
@@ -108,7 +108,7 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 	// so the drafts the user reviews come from the conversation that
 	// produced them.
 	if marker.ASID != "" && as.ID != marker.ASID {
-		return issueEditFailure(ctx, http.StatusConflict, "return to the agent session that discussed this issue, or run /gtw plan -i again")
+		return issueEditFailure(ctx, http.StatusConflict, "return to the agent session that discussed this issue, or run /gtw plan <issue-id> again")
 	}
 	// The drafts of this round revise the issue the marker names.
 	marker.Drafts = DraftsRevision

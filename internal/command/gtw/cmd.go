@@ -348,7 +348,7 @@ func (f *Factory) Spec() command.Spec {
 		Aliases: []string{"team"},
 		Summary: "GTW: Git-driven team workflow (claim, label, worktree).",
 		Usage: "/gtw plan [topic]                   put the agent in plan mode: settle the design before any change\n" +
-			"/gtw plan -i <issue-id>             discuss changes to an existing issue in the current repository\n" +
+			"/gtw plan <issue-id>               discuss changes to an existing issue in the current repository\n" +
 			"/gtw new [<material>]                have the agent draft issues from this chat's discussion, with the material in the same message\n" +
 			"/gtw new -y                         create the issues from the reviewed drafts\n" +
 			"/gtw update                         draft and review changes to the selected issue's title and body\n" +
@@ -376,7 +376,7 @@ func (f *Factory) Spec() command.Spec {
 			{
 				Name:    "plan",
 				Summary: "plan a new change, or discuss edits to an existing issue with -i",
-				Usage:   "/gtw plan [topic] | /gtw plan -i <issue-id>",
+				Usage:   "/gtw plan [topic] | /gtw plan <issue-id>",
 			},
 			{
 				Name:    "new",
@@ -576,16 +576,14 @@ func (f *Factory) runPlan(ctx context.Context, cs *chatsession.ChatSession, inpu
 	if _, failOut := requireCwd(ctx, cs); failOut != nil {
 		return failOut, nil
 	}
-	topic, line := gtwTail(input)
-	words := strings.Fields(line)
-	id, isIssue, err := planIssueTarget(topic, words)
+	topic, _ := gtwTail(input)
+	id, isIssue, err := planIssueTarget(topic)
 	if err != nil {
 		return issueEditFailure(ctx, http.StatusBadRequest, err.Error()), nil
 	}
 	if isIssue {
-		// /gtw plan -i <issue-id> is sugar over /gtw plan [topic]:
-		// the published issue becomes the topic. A topic that is
-		// nothing but a number names an issue the same way.
+		// /gtw plan <issue-id> is sugar over /gtw plan [topic]:
+		// the published issue becomes the topic.
 		return f.runIssuePlan(ctx, cs, input, id), nil
 	}
 	// A new plan supersedes the revision the chat had selected.

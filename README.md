@@ -376,7 +376,7 @@ Issue titles follow Conventional Commits, so `/gtw fix` can derive a readable br
 2. **`/gtw update [<issue-id>]`** asks the current agent to draft the revision as issue drafts — the same `01.md`, `02.md`, … files `/gtw new` writes, in the chat's draft directory. The chat renders them the way it renders the drafts of `/gtw new`, so what you review is what gets published. The issue to revise comes from the command line; without one it comes from the draft set, and when neither knows it the command says so. For GitLab, write literal slash commands as inline code so the description cannot trigger quick actions.
 3. **`/gtw update -y`** writes the drafts back, with no new agent turn. One draft overwrites the title and body of the issue the drafts revise; several drafts mean the discussion split the work into several issues — those are opened as new issues, related to the old one, and the old one is closed. The same drafts can be published as new issues instead, with `/gtw new -y`.
 
-The issue a revision targets is remembered in the chat's draft directory (`~/.nightme/issue-drafts/issue-<hash>/target.json`), beside the drafts themselves, so it survives a daemon restart. A new plan replaces it, and publishing clears it.
+The issue a revision targets is remembered beside the chat's drafts (`~/.nightme/issue-drafts/issue-<hash>.json`), so it survives a daemon restart. The draft directory itself holds draft files and nothing else. A new plan replaces the target, and publishing clears it.
 
 ### 2. Implement: `/gtw fix`
 

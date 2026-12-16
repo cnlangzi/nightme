@@ -28,11 +28,6 @@ import (
 	"github.com/cnlangzi/nightme/internal/pathutil"
 )
 
-// issueEditMarkerName is the file the revision target lives in. It
-// sits inside the chat's draft directory: the drafts and the issue
-// they revise are one thing, and they are cleaned up together.
-const issueEditMarkerName = "target.json"
-
 // ErrNoIssueSelected is returned when a chat has no revision target
 // — no /gtw plan <issue-id> has run for it.
 var ErrNoIssueSelected = errors.New("gtw: no issue selected")
@@ -46,13 +41,14 @@ func issueStateKey(chatID string) string {
 }
 
 // issueEditMarkerPath is where the revision marker of a chat lives:
-// inside the chat's draft directory, next to the drafts.
+// beside the chat's draft directory, under the same key.
 func issueEditMarkerPath(chatID string) (string, error) {
 	dir, err := issueDraftDir(chatID)
 	if err != nil {
 		return "", err
 	}
-	return pathutil.Join(dir, issueEditMarkerName), nil
+	name := "issue-" + issueStateKey(chatID) + ".json"
+	return pathutil.Join(pathutil.Dir(dir), name), nil
 }
 
 // issueRepo names the repository an issue lives in.

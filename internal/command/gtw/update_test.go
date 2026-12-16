@@ -145,23 +145,37 @@ func TestFactory_UpdateNamesTheIssue(t *testing.T) {
 	}
 }
 
-func TestFactory_TheRevisionTargetLivesWithTheDrafts(t *testing.T) {
-	rig := newMaterialRig(t, "marker-in-drafts")
+func TestFactory_TheRevisionTargetLivesBesideTheDrafts(t *testing.T) {
+	rig := newMaterialRig(t, "marker-beside-drafts")
 	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})
 	if reply := issueEditCommand(t, rig, "plan", "/gtw plan #42"); reply != "" {
 		t.Fatal(reply)
 	}
-	path := filepath.Join(rig.draftDir(t), issueEditMarkerName)
+	// The target sits beside the draft directory, under the same key.
+	path, err := issueEditMarkerPath(rig.cs.ChatID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("the revision target does not live with the drafts: %v", err)
+		t.Fatalf("the revision target does not live beside the drafts: %v", err)
 	}
 	if !strings.Contains(string(data), `"id":42`) {
 		t.Errorf("the revision target names no issue: %s", data)
 	}
+	// The draft directory holds draft files and nothing else.
+	writeDrafts(t, rig.draftDir(t), "01.md", "# Revised title\n\nRevised body\n")
+	entries, err := os.ReadDir(rig.draftDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !issueDraftFileRe.MatchString(e.Name()) {
+			t.Errorf("the draft directory holds %q, which is not a draft", e.Name())
+		}
+	}
 	// A new round of drafts keeps the target: the drafts of a round
 	// revise the issue the chat selected.
-	writeDrafts(t, rig.draftDir(t), "01.md", "# Revised title\n\nRevised body\n")
 	if err := resetIssueDrafts(rig.draftDir(t)); err != nil {
 		t.Fatal(err)
 	}

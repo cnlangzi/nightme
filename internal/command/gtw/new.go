@@ -537,11 +537,6 @@ func loadIssueDrafts(dir string) (issueDraftSet, error) {
 		return set, err
 	}
 	for _, e := range entries {
-		if e.Name() == issueEditMarkerName {
-			// Nightme's own bookkeeping: the issue the drafts
-			// revise. It is not a draft and never becomes one.
-			continue
-		}
 		m := issueDraftFileRe.FindStringSubmatch(e.Name())
 		if m == nil || !e.Type().IsRegular() {
 			return set, fmt.Errorf("unexpected entry %q: drafts are files named 01.md, 02.md, ...", e.Name())
@@ -723,21 +718,12 @@ func issueDraftDir(chatID string) (string, error) {
 	return pathutil.Join(home, nightmedir.DirName, issueDraftDirName, name), nil
 }
 
-// resetIssueDrafts leaves dir as an empty directory. The revision
-// target the chat selected survives: a new round of drafts does not
-// void the issue they revise.
+// resetIssueDrafts leaves dir as an empty directory.
 func resetIssueDrafts(dir string) error {
-	marker, _ := os.ReadFile(pathutil.Join(dir, issueEditMarkerName))
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if len(marker) == 0 {
-		return nil
-	}
-	return os.WriteFile(pathutil.Join(dir, issueEditMarkerName), marker, 0o600)
+	return os.MkdirAll(dir, 0o700)
 }
 
 // renderNewIssuePrompt fills the prompt's placeholders: the

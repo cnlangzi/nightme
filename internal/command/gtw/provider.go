@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,6 +344,9 @@ type GitProvider interface {
 
 	// UpdateIssue changes only the title and body of the existing issue.
 	UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error
+
+	// CloseIssue closes the existing issue.
+	CloseIssue(ctx context.Context, owner, repo string, id int) error
 
 	// ListIssues returns the repository's open issues, oldest
 	// first.
@@ -2676,6 +2680,59 @@ func (c *GitLabProvider) UpdateIssue(ctx context.Context, owner, repo string, id
 	}
 	path := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
 	return updateIssueFields(ctx, c.runner(), "glab", c.host, "PUT", path, "description", title, body)
+}
+
+// gitLabQuickActionLine matches a line that GitLab would read as a
+// quick action — a slash command at the start of a line.
+var gitLabQuickActionLine = regexp.MustCompile(`(?m)^/[A-Za-z][A-Za-z0-9_-]*(?:[ \t]|$)`)
+
+// validateIssueEditBody refuses a body the platform would act on
+// instead of display. GitLab runs the slash commands in a
+// description, so a body that starts a line with one would trigger
+// it.
+func validateIssueEditBody(kind ProviderKind, body string) error {
+	if kind == ProviderGitLab && gitLabQuickActionLine.MatchString(strings.ReplaceAll(body, "\r", "")) {
+		return errors.New("GitLab description contains a possible quick action; put literal slash commands in inline code")
+	}
+	return nil
+}
+
+// CloseIssue closes the issue.
+//
+// GitHub records the close without a reason: what the issue was
+// replaced by is recorded by the relation between the issues and by
+// the body of the issue that replaces it.
+func (c *GitHubProvider) CloseIssue(ctx context.Context, owner, repo string, id int) error {
+	path := fmt.Sprintf("repos/%s/%s/issues/%d", owner, repo, id)
+	args := []string{"api", "--method", "PATCH", path, "-f", "state=closed"}
+	if c.host != "" {
+		args = append(args, "--hostname", c.host)
+	}
+	_, stderr, err := c.runner().Run(ctx, "gh", args...)
+	if err != nil {
+		if hasHTTPStatus(stderr, http.StatusNotFound) {
+			return fmt.Errorf("%w: gh api %s: %s", ErrIssueNotFound, path, strings.TrimSpace(stderr))
+		}
+		return fmt.Errorf("gh api close issue: %v: %s", err, stderr)
+	}
+	return nil
+}
+
+// CloseIssue closes the issue.
+func (c *GitLabProvider) CloseIssue(ctx context.Context, owner, repo string, id int) error {
+	path := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
+	args := []string{"api", "--method", "PUT", path, "-f", "state_event=close"}
+	if c.host != "" {
+		args = append(args, "--hostname", c.host)
+	}
+	_, stderr, err := c.runner().Run(ctx, "glab", args...)
+	if err != nil {
+		if hasHTTPStatus(stderr, http.StatusNotFound) {
+			return fmt.Errorf("%w: glab api %s: %s", ErrIssueNotFound, path, strings.TrimSpace(stderr))
+		}
+		return fmt.Errorf("glab api close issue: %v: %s", err, stderr)
+	}
+	return nil
 }
 
 // ListIssues runs `glab api "projects/<owner%2Frepo>/issues?state=opened&per_page=100&order_by=created_at&sort=asc"`

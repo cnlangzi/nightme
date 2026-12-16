@@ -37,6 +37,7 @@ type fakeGitProvider struct {
 	issueByID      map[int]*Issue
 	issueErr       map[int]error
 	updateIssueErr error
+	closeIssueErr  error
 
 	// ListIssues response. listIssues is returned as-is;
 	// listIssuesErr wins when non-nil. A nil listIssues means
@@ -695,6 +696,26 @@ func (f *fakeGitProvider) UpdateIssue(_ context.Context, owner, repo string, id 
 	}
 	updated := *issue
 	updated.Title, updated.Body = title, body
+	f.issueByID[id] = &updated
+	return nil
+}
+
+// CloseIssue records the call and closes the stored issue.
+func (f *fakeGitProvider) CloseIssue(_ context.Context, owner, repo string, id int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeProviderCall{
+		Method: "CloseIssue", Owner: owner, Repo: repo, ID: id,
+	})
+	if f.closeIssueErr != nil {
+		return f.closeIssueErr
+	}
+	issue, ok := f.issueByID[id]
+	if !ok {
+		return ErrIssueNotFound
+	}
+	updated := *issue
+	updated.State = "closed"
 	f.issueByID[id] = &updated
 	return nil
 }

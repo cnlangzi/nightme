@@ -129,7 +129,7 @@ func (w *draftWatcher) render(anchorMsgID string) {
 		ChatID:  w.chatID,
 		Kind:    messages.OutReply,
 		ReplyTo: anchorMsgID,
-		Text:    renderPendingDrafts(drafts),
+		Text:    renderPendingDrafts(drafts, w.publishHint()),
 	}
 	if _, err := w.em.Send(w.ctx, out); err != nil {
 		slog.Default().Warn("gtw: could not send the rendered issue drafts",
@@ -189,6 +189,20 @@ func draftDigest(drafts []issueDraft) string {
 // setext heading in markdown, not a rule.
 const draftRenderRule = "---"
 
+// publishHint is the closing sentence of the render: the commands
+// that publish the drafts. /gtw new -y always applies; /gtw update
+// -y applies when the chat has a revision target — the drafts of a
+// revision can be written back into the issue they revise, or opened
+// as new issues instead.
+func (w *draftWatcher) publishHint() string {
+	m, err := readIssueEditMarker(w.chatID)
+	if err != nil {
+		return newIssueHint
+	}
+	return "Reply with changes, or run /gtw new -y to create the issues or /gtw update -y to update " +
+		m.Repo.issueRef(m.ID) + "."
+}
+
 // renderPendingDrafts builds the render body: a sequence of blocks,
 // each introduced by a horizontal rule. A draft block is the file
 // name and then the file content verbatim; a draft /gtw new -y
@@ -199,7 +213,7 @@ const draftRenderRule = "---"
 //
 // The files on disk are untouched: the render is a view of what the
 // agent wrote and of what /gtw new -y will submit.
-func renderPendingDrafts(drafts []issueDraft) string {
+func renderPendingDrafts(drafts []issueDraft, hint string) string {
 	var sb strings.Builder
 	for _, d := range drafts {
 		fmt.Fprintln(&sb, draftRenderRule)
@@ -214,6 +228,6 @@ func renderPendingDrafts(drafts []issueDraft) string {
 		sb.WriteByte('\n')
 	}
 	fmt.Fprintln(&sb, draftRenderRule)
-	fmt.Fprintln(&sb, newIssueHint)
+	fmt.Fprintln(&sb, hint)
 	return sb.String()
 }

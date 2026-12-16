@@ -565,22 +565,20 @@ func gtwTail(input command.SlashInput) (tail, line string) {
 
 // Only a leading -i on the command line reserves the issue form; other text is prose.
 func (f *Factory) runPlan(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
-	edit := f.mgr.issueEditFor(cs.ID)
-	edit.mu.Lock()
-	defer edit.mu.Unlock()
-	edit.reset()
 	if _, failOut := requireCwd(ctx, cs); failOut != nil {
 		return failOut, nil
 	}
 	topic, line := gtwTail(input)
 	if words := strings.Fields(line); len(words) != 0 && command.IsFlag(words[0], "-i") {
-		id, err := planIssueID(topic, words)
-		if err != nil {
-			return issueEditFailure(ctx, http.StatusBadRequest, err.Error()), nil
-		}
-		return f.runIssuePlan(ctx, cs, input, edit, id), nil
+		// /gtw plan -i <issue-id> is sugar over /gtw plan [topic]:
+		// the published issue becomes the topic.
+		return f.runIssuePlan(ctx, cs, input, topic, words), nil
 	}
-	_, _ = RunPlan(ctx, cs, f.deps, input.ChatID, input.MessageID, topic)
+	// A new plan supersedes the revision the chat had selected.
+	if err := deleteIssueEditMarker(input.ChatID); err != nil {
+		slog.Default().Warn("gtw: remove the issue marker", "err", err)
+	}
+	_, _ = RunPlan(ctx, cs, f.deps, input.ChatID, input.MessageID, planTopicForm(topic))
 	return &command.SlashOutput{Consumed: true}, nil
 }
 

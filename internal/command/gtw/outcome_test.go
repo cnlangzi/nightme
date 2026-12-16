@@ -436,7 +436,7 @@ func TestGtwOutcome_NewCreatePartial(t *testing.T) {
 		return &Issue{ID: 42, Title: title, URL: "https://github.com/o/r/issues/42"}, nil
 	})
 
-	card, outcome := createIssuesFromDrafts(context.Background(), dir, resolveTo(prov))
+	card, outcome := createIssuesFromDrafts(context.Background(), dir, resolveTo(prov), "")
 	if !strings.HasPrefix(card, "⚠️") {
 		t.Fatalf("card = %q, want a partial-success card", card)
 	}

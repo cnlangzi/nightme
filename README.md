@@ -359,7 +359,7 @@ Parallel work is the default: three issues means three worktrees, three branches
 
 ### 1. Requirement → issue: `/gtw plan` · `/gtw new`
 
-**`/gtw plan [topic]`** puts the chat's current agent into plan mode before a requirement is discussed. The agent works as a design partner: it reads only the code a decision depends on, compares options and recommends one, asks only what the repository cannot answer, and marks every settled point with a `Decision:` line. It does not edit files, run builds or tests, write implementation code, or break the design into tasks, and it reads imperative requirements ("change X in file Y") as design input to check, not as instructions to carry out. Also, agreeing with a proposal does not make it start implementing — when the design is complete it tells you to run `/gtw new`. Plan mode ends when `/gtw new` drafts the issues; running `/gtw plan` again restates the rules without restarting the discussion. The topic is everything after the command, so a multi-line topic keeps its line structure.
+**`/gtw plan [topic]`** puts the chat's current agent into plan mode before a requirement is discussed. The agent works as a design partner: it reads only the code a decision depends on, compares options and recommends one, asks only what the repository cannot answer, and marks every settled point with a `Decision:` line. It does not edit files, run builds or tests, write implementation code, or break the design into tasks, and it reads imperative requirements ("change X in file Y") as design input to check, not as instructions to carry out. Also, agreeing with a proposal does not make it start implementing — when the design is complete it tells you to run `/gtw new` (or `/gtw update`, when the plan was about an issue that is already published). Plan mode ends when `/gtw new` drafts the issues; running `/gtw plan` again restates the rules without restarting the discussion. The topic is everything after the command, so a multi-line topic keeps its line structure.
 
 After a back-and-forth with the agent about a requirement, **`/gtw new`** archives that discussion into GitHub / GitLab issues that a developer or coding agent can implement without having seen the chat. It runs in the chat's **current** agent session, because the discussion only exists there.
 
@@ -372,11 +372,11 @@ Issue titles follow Conventional Commits, so `/gtw fix` can derive a readable br
 
 #### Edit a published issue
 
-1. **`/gtw plan -i <issue-id>`** reads the issue from the current repository's `origin` and starts a read-only discussion in the current agent session. Only a leading `-i` on the command line selects an issue; `/gtw plan [topic]` does not bind one.
-2. **`/gtw update`** drafts the new title and body. Review the summary and diff in chat, or reply with corrections in the same agent session to get a revised preview. For GitLab, write literal slash commands as inline code so the description cannot trigger quick actions.
-3. **`/gtw update -y`** submits the last preview in the same chat and repository, with no new agent turn. It updates the original GitHub or GitLab issue's title and body only; it does not create an issue or change comments, labels, assignees, or state. If the remote title or body has changed since planning, run `/gtw plan -i <issue-id>` again to review against the latest version. The re-read detects changes before confirmation; it does not make the read and write atomic.
+1. **`/gtw plan -i <issue-id>`** reads the issue from the current repository's `origin` and makes it the topic of the plan, so the discussion starts from what the issue says today. Only a leading `-i` on the command line selects an issue; `/gtw plan [topic]` does not bind one.
+2. **`/gtw update`** asks the current agent to draft the revision as issue drafts — the same `01.md`, `02.md`, … files `/gtw new` writes, in the chat's draft directory. The chat renders them the way it renders the drafts of `/gtw new`, so what you review is what gets published. For GitLab, write literal slash commands as inline code so the description cannot trigger quick actions.
+3. **`/gtw update -y`** writes the drafts back, with no new agent turn. One draft overwrites the title and body of the issue the plan selected; several drafts mean the discussion split the work into several issues — those are opened as new issues, related to the old one, and the old one is closed. The same drafts can be published as new issues instead, with `/gtw new -y`.
 
-Creation drafts (`/gtw new`) and edit drafts are separate. A daemon restart requires starting the edit plan again.
+The issue a revision targets is remembered next to the drafts (`~/.nightme/issue-edits/`), so it survives a daemon restart. A new plan replaces it, and publishing clears it.
 
 ### 2. Implement: `/gtw fix`
 

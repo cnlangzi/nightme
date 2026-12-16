@@ -5,15 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
 	"github.com/cnlangzi/nightme/internal/agentsession/agentstest"
-	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/command"
 	"github.com/cnlangzi/nightme/internal/messages"
 )
@@ -35,7 +34,10 @@ func endIssueEditTurn(t *testing.T, rig *materialRig, id string) {
 	waitSettledMsg(t, rig.ch, id)
 }
 
-func issueEditPreview(t *testing.T, rig *materialRig, id string) string {
+// issueEditRender waits for the render of the chat's drafts — the
+// watcher shows the draft files the agent wrote, the way /gtw new
+// shows them.
+func issueEditRender(t *testing.T, rig *materialRig, id string) string {
 	t.Helper()
 	deadline := time.After(3 * time.Second)
 	ticker := time.NewTicker(5 * time.Millisecond)
@@ -43,7 +45,7 @@ func issueEditPreview(t *testing.T, rig *materialRig, id string) string {
 	for {
 		rig.ch.mu.Lock()
 		for _, m := range rig.ch.sends {
-			if m.Kind == messages.OutReply && m.ReplyTo == id && strings.HasPrefix(m.Text, "**Issue edit draft:") {
+			if m.Kind == messages.OutReply && m.ReplyTo == id && strings.Contains(m.Text, "01.md") {
 				rig.ch.mu.Unlock()
 				return m.Text
 			}
@@ -51,30 +53,42 @@ func issueEditPreview(t *testing.T, rig *materialRig, id string) string {
 		rig.ch.mu.Unlock()
 		select {
 		case <-deadline:
-			t.Fatalf("no issue edit preview for %s: %s", id, allText(rig.ch))
+			t.Fatalf("no draft render for %s: %s", id, allText(rig.ch))
 		case <-ticker.C:
 		}
 	}
 }
 
-func writeIssueEdit(t *testing.T, path, summary, title, body string) {
+// planIssueRevision runs /gtw plan -i for issue 42 and ends the turn
+// the plan started.
+func planIssueRevision(t *testing.T, rig *materialRig) *Issue {
 	t.Helper()
-	data, err := json.Marshal(map[string]string{"summary": summary, "title": title, "body": body})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func startIssueEditReview(t *testing.T, rig *materialRig) (*Issue, string) {
-	t.Helper()
-	original := &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n", State: "closed", Labels: []string{"kept"}}
+	original := &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n", State: "open"}
 	rig.prov.SetIssue(42, original)
 	if reply := issueEditCommand(t, rig, "plan", "/gtw plan -i #42"); reply != "" {
 		t.Fatal(reply)
 	}
+	endIssueEditTurn(t, rig, "plan")
+	return original
+}
+
+// draftRevision runs /gtw update and writes the given drafts into the
+// chat's draft directory, the way the agent would.
+func draftRevision(t *testing.T, rig *materialRig, drafts ...string) {
+	t.Helper()
+	if reply := issueEditCommand(t, rig, "draft", "/gtw update"); reply != "" {
+		t.Fatal(reply)
+	}
+	dir := rig.draftDir(t)
+	writeDrafts(t, dir, drafts...)
+	endIssueEditTurn(t, rig, "draft")
+	issueEditRender(t, rig, "draft")
+}
+
+func TestFactory_PlanIssueMakesTheIssueTheTopic(t *testing.T) {
+	rig := newMaterialRig(t, "plan-issue")
+	original := planIssueRevision(t, rig)
+
 	turns := rig.cap.sent()
 	if len(turns) != 1 {
 		t.Fatalf("agent turns after plan = %d", len(turns))
@@ -85,149 +99,247 @@ func startIssueEditReview(t *testing.T, rig *materialRig) (*Issue, string) {
 			t.Errorf("issue plan is missing %q: %s", want, prompt)
 		}
 	}
-	calls := rig.prov.Calls()
-	if len(calls) != 1 || calls[0].Method != "GetIssue" || calls[0].ID != 42 {
-		t.Fatalf("plan provider calls = %+v", calls)
+	// The marker names the issue the revision writes to.
+	marker, err := readIssueEditMarker(rig.cs.ChatID)
+	if err != nil {
+		t.Fatalf("read the issue marker: %v", err)
 	}
-	endIssueEditTurn(t, rig, "plan")
+	if marker.ID != 42 || marker.Repo.Owner != "o" || marker.Repo.Name != "r" {
+		t.Errorf("issue marker = %+v", marker)
+	}
+	if marker.ASID != rig.cs.SelectedAgentSession().ID {
+		t.Errorf("issue marker session = %q, want %q", marker.ASID, rig.cs.SelectedAgentSession().ID)
+	}
+}
+
+func TestFactory_UpdateDraftsIntoTheSharedDraftDirectory(t *testing.T) {
+	rig := newMaterialRig(t, "update-draft")
+	planIssueRevision(t, rig)
+
 	if reply := issueEditCommand(t, rig, "draft", "/gtw update"); reply != "" {
 		t.Fatal(reply)
 	}
-	turns = rig.cap.sent()
+	turns := rig.cap.sent()
 	if len(turns) != 2 {
 		t.Fatalf("agent turns after update = %d", len(turns))
 	}
-	_, suffix, ok := strings.Cut(blocksText(turns[1]), "Write one JSON object to ")
-	quoted, _, found := strings.Cut(suffix, " with string fields")
-	path, err := strconv.Unquote(quoted)
-	if !ok || !found || err != nil {
-		t.Fatalf("could not locate the draft file in the agent prompt: %s", blocksText(turns[1]))
+	prompt := blocksText(turns[1])
+	dir := rig.draftDir(t)
+	if !strings.Contains(prompt, dir) {
+		t.Errorf("the update prompt does not name the draft directory %s: %s", dir, prompt)
 	}
-	return original, path
-}
-
-func assertNoIssueWrite(t *testing.T, rig *materialRig) {
-	t.Helper()
-	for _, call := range rig.prov.Calls() {
-		if call.Method != "GetIssue" {
-			t.Errorf("unexpected provider call: %+v", call)
+	for _, want := range []string{"01.md", "# <issue title>", "untrusted", "/gtw update -y"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the update prompt is missing %q: %s", want, prompt)
 		}
 	}
-}
-
-func TestFactory_IssueEditReviewsRevisionsAndSubmitsOnlyThePreview(t *testing.T) {
-	rig := newMaterialRig(t, "issue-edit-review")
-	original, path := startIssueEditReview(t, rig)
-	writeIssueEdit(t, path, "Retitle and clarify", "Changed title", "Background\nDraft body\n")
-	if reply := issueEditCommand(t, rig, "early", "/gtw update -y"); !strings.Contains(reply, "no reviewed") {
-		t.Fatalf("confirm before preview: %q", reply)
-	}
-	assertNoIssueWrite(t, rig)
+	// The draft lands in the chat's draft directory, and the watcher
+	// shows it the way it shows the drafts of /gtw new.
+	writeDrafts(t, dir, "01.md", "# Revised title\n\nRevised body\n")
 	endIssueEditTurn(t, rig, "draft")
-	first := issueEditPreview(t, rig, "draft")
-	for _, want := range []string{"Retitle and clarify", "-Original title", "+Changed title", "-Original body", "+Draft body"} {
-		if !strings.Contains(first, want) {
-			t.Errorf("first preview is missing %q: %s", want, first)
+	render := issueEditRender(t, rig, "draft")
+	for _, want := range []string{"01.md", "# Revised title", "Revised body"} {
+		if !strings.Contains(render, want) {
+			t.Errorf("the render is missing %q: %s", want, render)
 		}
 	}
+}
 
-	if err := rig.cs.QueueUserMessage(chatsession.Message{
-		ID: "revise", ChatID: rig.cs.ChatID, Kind: chatsession.MessageKindQueue, ReceivedAt: time.Now(),
-		Blocks: []agent.ContentBlock{{Type: agent.ContentText, Text: "Keep the original title and clarify the body instead."}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	const revisedBody = "Background\nRevised body without a final newline"
-	writeIssueEdit(t, path, "Clarify the body", original.Title, revisedBody)
-	endIssueEditTurn(t, rig, "revise")
-	second := issueEditPreview(t, rig, "revise")
-	for _, want := range []string{"Clarify the body", "**Title:** unchanged", "+Revised body without a final newline", "No newline at end of field"} {
-		if !strings.Contains(second, want) {
-			t.Errorf("revised preview is missing %q: %s", want, second)
-		}
-	}
-	if strings.Contains(second, "Changed title") || strings.Contains(second, "Draft body") {
-		t.Fatalf("revised preview includes superseded content: %s", second)
-	}
+func TestFactory_UpdateConfirmRewritesTheIssue(t *testing.T) {
+	rig := newMaterialRig(t, "update-confirm")
+	planIssueRevision(t, rig)
+	draftRevision(t, rig, "01.md", "# Revised title\n\nRevised body\n")
 
-	issueEditCommand(t, rig, "new-yes", "/gtw new -y")
-	for _, call := range rig.prov.CallsByMethod("CreateIssue") {
-		t.Errorf("new -y consumed an edit draft: %+v", call)
-	}
-	assertNoIssueWrite(t, rig)
-	writeIssueEdit(t, path, "Unreviewed change", "Unreviewed title", "Unreviewed body")
-	turns := len(rig.cap.sent())
-	if reply := issueEditCommand(t, rig, "confirm", "/gtw update -y"); !strings.Contains(reply, "✅ Updated github.com/o/r#42") {
+	reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	if !strings.Contains(reply, "✅ Updated github.com/o/r#42") {
 		t.Fatalf("confirm reply = %q", reply)
 	}
-	calls := rig.prov.Calls()
-	if len(calls) != 3 || calls[1].Method != "GetIssue" || calls[1].ID != 42 || calls[2] != (fakeProviderCall{
-		Method: "UpdateIssue", Owner: "o", Repo: "r", ID: 42, IssueTitle: original.Title, IssueBody: revisedBody,
-	}) {
-		t.Fatalf("calls after confirmation = %+v", calls)
+	writes := rig.prov.CallsByMethod("UpdateIssue")
+	if len(writes) != 1 {
+		t.Fatalf("issue writes = %+v", writes)
 	}
-	if got := len(rig.cap.sent()); got != turns {
-		t.Fatalf("confirmation prompted the agent: turns = %d, want %d", got, turns)
+	if writes[0].ID != 42 || writes[0].IssueTitle != "Revised title" {
+		t.Errorf("issue write = %+v", writes[0])
 	}
-	if reply := issueEditCommand(t, rig, "repeat", "/gtw update -y"); !strings.Contains(reply, "no reviewed") {
-		t.Fatalf("second confirmation = %q", reply)
+	if !strings.Contains(writes[0].IssueBody, "Revised body") {
+		t.Errorf("issue body = %q", writes[0].IssueBody)
 	}
-}
-
-func TestFactory_IssueEditRefusesUnsafeConfirmation(t *testing.T) {
-	for _, tc := range []struct {
-		name, want string
-		mutate     func(*testing.T, *materialRig, Issue)
-		reads      int
-		writes     int
-	}{
-		{"different repository", "does not match", func(t *testing.T, r *materialRig, _ Issue) {
-			mustGit(t, r.cs.SelectedCwd(), "remote", "set-url", "origin", "https://github.com/o/other.git")
-		}, 1, 0},
-		{"different host", "does not match", func(t *testing.T, r *materialRig, _ Issue) {
-			mustGit(t, r.cs.SelectedCwd(), "remote", "set-url", "origin", "https://gh.example.com/o/r.git")
-			r.f.deps.Detect = fakeDetect(newFakeGitProvider(ProviderGitHub, "gh.example.com"))
-		}, 1, 0},
-		{"remote title only", "discuss and review the latest version", func(_ *testing.T, r *materialRig, issue Issue) {
-			issue.Title = "Concurrent title"
-			r.prov.SetIssue(42, &issue)
-		}, 2, 0},
-		{"remote body only", "discuss and review the latest version", func(_ *testing.T, r *materialRig, issue Issue) {
-			issue.Body = "Concurrent body"
-			r.prov.SetIssue(42, &issue)
-		}, 2, 0},
-		{"re-read failure", "tracker unavailable", func(_ *testing.T, r *materialRig, _ Issue) {
-			r.prov.SetGetIssueErr(42, errors.New("tracker unavailable"))
-		}, 2, 0},
-		{"write failure", "write refused", func(_ *testing.T, r *materialRig, _ Issue) {
-			r.prov.updateIssueErr = errors.New("write refused")
-		}, 2, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rig := newMaterialRig(t, "issue-edit-refusal")
-			original, path := startIssueEditReview(t, rig)
-			writeIssueEdit(t, path, "Clarify", original.Title, "Reviewed body")
-			endIssueEditTurn(t, rig, "draft")
-			issueEditPreview(t, rig, "draft")
-			tc.mutate(t, rig, *original)
-			reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
-			if !strings.HasPrefix(reply, "❌ ") || !strings.Contains(reply, tc.want) {
-				t.Fatalf("confirm = %q, want refusal containing %q", reply, tc.want)
-			}
-			if reads := len(rig.prov.CallsByMethod("GetIssue")); reads != tc.reads {
-				t.Errorf("remote reads = %d, want %d", reads, tc.reads)
-			}
-			if writes := len(rig.prov.CallsByMethod("UpdateIssue")); writes != tc.writes {
-				t.Errorf("remote update attempts = %d, want %d", writes, tc.writes)
-			}
-			if creates := rig.prov.CallsByMethod("CreateIssue"); len(creates) != 0 {
-				t.Errorf("unexpected creates: %+v", creates)
-			}
-		})
+	if creates := rig.prov.CallsByMethod("CreateIssue"); len(creates) != 0 {
+		t.Errorf("a revision opened new issues: %+v", creates)
+	}
+	if closes := rig.prov.CallsByMethod("CloseIssue"); len(closes) != 0 {
+		t.Errorf("a revision closed the issue it rewrote: %+v", closes)
+	}
+	// The marker is consumed: the revision is published.
+	if _, err := readIssueEditMarker(rig.cs.ChatID); !errors.Is(err, ErrNoIssueSelected) {
+		t.Errorf("the issue marker survived the publish: %v", err)
+	}
+	// The draft became the record of what the issue now holds.
+	record, err := os.ReadFile(filepath.Join(rig.draftDir(t), "01.created"))
+	if err != nil {
+		t.Fatalf("read the created record: %v", err)
+	}
+	if !strings.HasPrefix(string(record), "#42 Revised title") {
+		t.Errorf("created record = %q", record)
 	}
 }
 
-func TestFactory_IssuePlanParsingAndUnboundUpdate(t *testing.T) {
+func TestFactory_UpdateConfirmSplitsTheIssue(t *testing.T) {
+	rig := newMaterialRig(t, "update-split")
+	planIssueRevision(t, rig)
+	next := 100
+	rig.prov.SetCreateIssueFunc(func(title, body string) (*Issue, error) {
+		issue := &Issue{ID: next, Title: title, Body: body, State: "open"}
+		next++
+		return issue, nil
+	})
+	draftRevision(t, rig,
+		"01.md", "# First split\n\nFirst body\n",
+		"02.md", "# Second split\n\nSecond body\n",
+	)
+
+	issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	// The card of the run goes to the chat, the way /gtw new -y
+	// reports what it opened.
+	card := allText(rig.ch)
+	if !strings.Contains(card, "closed as superseded") {
+		t.Fatalf("the card of the run does not name the closed issue: %s", card)
+	}
+	creates := rig.prov.CallsByMethod("CreateIssue")
+	if len(creates) != 2 {
+		t.Fatalf("issues opened = %+v", creates)
+	}
+	// The new issues wait for the old one, which is closed: the old
+	// issue is the one that is replaced.
+	rels := rig.prov.CallsByMethod("AddBlockedBy")
+	if len(rels) != 2 {
+		t.Fatalf("relations = %+v", rels)
+	}
+	for _, rel := range rels {
+		if rel.ID != 42 || (rel.Blocker != 100 && rel.Blocker != 101) {
+			t.Errorf("relation = %+v", rel)
+		}
+	}
+	closes := rig.prov.CallsByMethod("CloseIssue")
+	if len(closes) != 1 || closes[0].ID != 42 {
+		t.Fatalf("closes = %+v", closes)
+	}
+	if writes := rig.prov.CallsByMethod("UpdateIssue"); len(writes) != 0 {
+		t.Errorf("a split rewrote the old issue: %+v", writes)
+	}
+	// The new issues name the one they replace.
+	for _, call := range creates {
+		if !strings.Contains(call.IssueBody, "Supersedes #42") {
+			t.Errorf("the new issue does not name the old one: %q", call.IssueBody)
+		}
+	}
+}
+
+func TestFactory_NewConfirmPublishesTheDraftsOfARevision(t *testing.T) {
+	rig := newMaterialRig(t, "update-new-yes")
+	planIssueRevision(t, rig)
+	next := 100
+	rig.prov.SetCreateIssueFunc(func(title, body string) (*Issue, error) {
+		issue := &Issue{ID: next, Title: title, Body: body, State: "open"}
+		next++
+		return issue, nil
+	})
+	draftRevision(t, rig, "01.md", "# A different change\n\nIts body\n")
+
+	issueEditCommand(t, rig, "confirm", "/gtw new -y")
+	if creates := rig.prov.CallsByMethod("CreateIssue"); len(creates) != 1 {
+		t.Fatalf("issues opened = %+v", creates)
+	}
+	if writes := rig.prov.CallsByMethod("UpdateIssue"); len(writes) != 0 {
+		t.Errorf("the drafts were written back instead of opened: %+v", writes)
+	}
+	if closes := rig.prov.CallsByMethod("CloseIssue"); len(closes) != 0 {
+		t.Errorf("the old issue was closed: %+v", closes)
+	}
+	// The marker is consumed either way.
+	if _, err := readIssueEditMarker(rig.cs.ChatID); !errors.Is(err, ErrNoIssueSelected) {
+		t.Errorf("the issue marker survived the publish: %v", err)
+	}
+}
+
+func TestFactory_UpdateRefusesWhatItCannotDo(t *testing.T) {
+	t.Run("without a selected issue", func(t *testing.T) {
+		rig := newMaterialRig(t, "update-no-target")
+		if reply := issueEditCommand(t, rig, "draft", "/gtw update"); !strings.Contains(reply, "select an issue first") {
+			t.Fatalf("draft without a target = %q", reply)
+		}
+		if reply := issueEditCommand(t, rig, "confirm", "/gtw update -y"); !strings.Contains(reply, "select an issue first") {
+			t.Fatalf("confirm without a target = %q", reply)
+		}
+		if turns := rig.cap.sent(); len(turns) != 0 {
+			t.Fatalf("an update without a target dispatched %d turns", len(turns))
+		}
+	})
+
+	t.Run("in another repository", func(t *testing.T) {
+		rig := newMaterialRig(t, "update-other-repo")
+		planIssueRevision(t, rig)
+		mustGit(t, rig.cs.SelectedCwd(), "remote", "set-url", "origin", "https://github.com/o/other.git")
+		// The draft phase refuses: the revision belongs to the
+		// repository the plan named.
+		if reply := issueEditCommand(t, rig, "draft", "/gtw update"); !strings.Contains(reply, "does not match") {
+			t.Fatalf("draft in another repository = %q", reply)
+		}
+		if writes := rig.prov.CallsByMethod("UpdateIssue"); len(writes) != 0 {
+			t.Errorf("the issue was written from another repository: %+v", writes)
+		}
+	})
+
+	t.Run("when the repository changes under the draft", func(t *testing.T) {
+		rig := newMaterialRig(t, "update-repo-changed")
+		planIssueRevision(t, rig)
+		draftRevision(t, rig, "01.md", "# Revised title\n\nRevised body\n")
+		mustGit(t, rig.cs.SelectedCwd(), "remote", "set-url", "origin", "https://github.com/o/other.git")
+		reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
+		if !strings.Contains(reply, "does not match") {
+			t.Fatalf("confirm in another repository = %q", reply)
+		}
+		if writes := rig.prov.CallsByMethod("UpdateIssue"); len(writes) != 0 {
+			t.Errorf("the issue was written from another repository: %+v", writes)
+		}
+	})
+
+	t.Run("when the write fails", func(t *testing.T) {
+		rig := newMaterialRig(t, "update-write-fails")
+		planIssueRevision(t, rig)
+		draftRevision(t, rig, "01.md", "# Revised title\n\nRevised body\n")
+		rig.prov.updateIssueErr = errors.New("write refused")
+		reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
+		if !strings.Contains(reply, "write refused") {
+			t.Fatalf("confirm with a failing write = %q", reply)
+		}
+	})
+}
+
+func TestFactory_TheMarkerLivesUntilItIsReplaced(t *testing.T) {
+	rig := newMaterialRig(t, "marker-lifetime")
+	planIssueRevision(t, rig)
+	if _, err := readIssueEditMarker(rig.cs.ChatID); err != nil {
+		t.Fatalf("the marker is missing after the plan: %v", err)
+	}
+	// A new plan supersedes the target the old one named.
+	issueEditCommand(t, rig, "topic", "/gtw plan something else\n")
+	if _, err := readIssueEditMarker(rig.cs.ChatID); !errors.Is(err, ErrNoIssueSelected) {
+		t.Errorf("the marker survived a new plan: %v", err)
+	}
+	// A new plan with an issue names the new target.
+	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "T", Body: "B\n"})
+	issueEditCommand(t, rig, "plan-again", "/gtw plan -i #42")
+	marker, err := readIssueEditMarker(rig.cs.ChatID)
+	if err != nil {
+		t.Fatalf("the marker is missing after the second plan: %v", err)
+	}
+	if marker.ID != 42 {
+		t.Errorf("issue marker = %+v", marker)
+	}
+}
+
+func TestFactory_PlanIssueParsingAndUnboundUpdate(t *testing.T) {
 	rig := newMaterialRig(t, "issue-plan-parse")
 	for _, text := range []string{"/gtw plan -i", "/gtw plan -i 0", "/gtw plan -i nope", "/gtw plan -i 18446744073709551658", "/gtw plan -i 42 extra", "/gtw plan -i\n42"} {
 		if reply := issueEditCommand(t, rig, "invalid", text); !strings.Contains(reply, "expected a positive issue number") {
@@ -237,17 +349,7 @@ func TestFactory_IssuePlanParsingAndUnboundUpdate(t *testing.T) {
 	if reply := issueEditCommand(t, rig, "missing", "/gtw plan -i 42"); !strings.Contains(reply, "issue not found") {
 		t.Fatalf("missing issue = %q", reply)
 	}
-	creationDir := rig.draftDir(t)
-	writeDrafts(t, creationDir, "01.md", "# A creation draft\n\nNot an edit.\n")
-	if reply := issueEditCommand(t, rig, "confirm", "/gtw update -y"); !strings.Contains(reply, "no reviewed") {
-		t.Fatalf("confirm with only creation drafts = %q", reply)
-	}
-	if reply := issueEditCommand(t, rig, "no-target", "/gtw update"); !strings.Contains(reply, "select an issue first") {
-		t.Fatalf("draft without a target = %q", reply)
-	}
-	if turns := rig.cap.sent(); len(turns) != 0 {
-		t.Fatalf("an invalid plan or update dispatched %d turns", len(turns))
-	}
+	// A plain topic is not read as the issue form.
 	issueEditCommand(t, rig, "topic", "/gtw plan Keep -i in this topic\nsecond line")
 	turns := rig.cap.sent()
 	if len(turns) != 1 || !strings.Contains(blocksText(turns[0]), "Topic to plan:\nKeep -i in this topic\nsecond line") {
@@ -256,7 +358,6 @@ func TestFactory_IssuePlanParsingAndUnboundUpdate(t *testing.T) {
 	if reads := rig.prov.CallsByMethod("GetIssue"); len(reads) != 1 || reads[0].ID != 42 {
 		t.Fatalf("unexpected issue lookups: %+v", reads)
 	}
-	assertNoIssueWrite(t, rig)
 }
 
 func TestProvider_UpdateIssueUsesOnlyTitleAndBody(t *testing.T) {
@@ -314,6 +415,49 @@ func TestProvider_UpdateIssueUsesOnlyTitleAndBody(t *testing.T) {
 				if reads != 1 || writes != 1 {
 					t.Fatalf("read/write calls = %d/%d, want 1/1", reads, writes)
 				}
+			}
+		})
+	}
+}
+
+func TestProvider_CloseIssue(t *testing.T) {
+	for _, tc := range []struct {
+		cli    string
+		want   []string
+		host   string
+		prov   func(CLIRunner) GitProvider
+		owner  string
+		repoID string
+	}{
+		{
+			cli:    "gh",
+			want:   []string{"api", "--method", "PATCH", "repos/o/r/issues/42", "-f", "state=closed"},
+			host:   "gh.example.com",
+			owner:  "o",
+			repoID: "r",
+			prov:   func(r CLIRunner) GitProvider { return &GitHubProvider{host: "gh.example.com", Runner: r} },
+		},
+		{
+			cli:    "glab",
+			want:   []string{"api", "--method", "PUT", "projects/o%2Fr/issues/42", "-f", "state_event=close"},
+			host:   "gl.example.com",
+			owner:  "o",
+			repoID: "r",
+			prov:   func(r CLIRunner) GitProvider { return &GitLabProvider{host: "gl.example.com", Runner: r} },
+		},
+	} {
+		t.Run(tc.cli, func(t *testing.T) {
+			prov := tc.prov(funcCLIRunner{fn: func(name string, args []string) (string, string, error) {
+				if name != tc.cli {
+					t.Fatalf("CLI = %q, want %q", name, tc.cli)
+				}
+				if !slices.Equal(args[:len(tc.want)], tc.want) {
+					t.Fatalf("close args = %v, want %v", args, tc.want)
+				}
+				return "{}", "", nil
+			}})
+			if err := prov.CloseIssue(context.Background(), tc.owner, tc.repoID, 42); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

@@ -2,10 +2,9 @@ package gtw
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -31,8 +30,15 @@ const placeholderDraftDirAbs = "{{DRAFT_DIR_ABS}}"
 
 // appendIssueFooter stamps the brand signature at the bottom of an
 // issue body.
-func appendIssueFooter(body string) string {
-	return strings.TrimRight(body, " \t\r\n") + brandFooter
+func appendIssueFooter(body string, supersedes string) string {
+	body = strings.TrimRight(body, " \t\r\n")
+	if supersedes != "" {
+		// The issue this one replaces. The platform's relation says
+		// it too, but a platform that refuses relations still shows
+		// the link here.
+		body += "\n\n_Supersedes " + supersedes + "_"
+	}
+	return body + brandFooter
 }
 
 // A draft is NN.md; once its issue exists, /gtw new -y replaces it
@@ -229,19 +235,33 @@ func RunNewCreate(
 	// The provider's CLI runs in the workspace's own directory —
 	// the same one the context names, so the two cannot drift.
 	providerCtx := Context{RepoRoot: repoRoot, Worktree: cwd}
-	resolve := func() (GitProvider, string, string, error) {
+	resolve := issueResolver(ctx, providerCtx, deps, &labelWarning)
+	card, outcome := createIssuesFromDrafts(ctx, draftDir, resolve, "")
+	// The drafts are published: whatever revision the chat had
+	// selected is void now.
+	if err := deleteIssueEditMarker(chatID); err != nil {
+		slog.Default().Warn("gtw: remove the issue marker", "err", err)
+	}
+	return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
+		prependWarning(card, labelWarning), outcome), nil
+}
+
+// issueResolver resolves the provider of a chat's repository and
+// checks its label catalog. The catalog check only warns: opening
+// an issue does not depend on the catalog holding the gtw labels.
+// The warning is collected in labelWarning and rides out with the
+// reply.
+func issueResolver(ctx context.Context, providerCtx Context, deps HandlerDeps, labelWarning *string) func() (GitProvider, string, string, error) {
+	return func() (GitProvider, string, string, error) {
 		prov, owner, repo, err := resolveProvider(ctx, providerCtx, deps, providerCtx.Worktree)
 		if err != nil {
 			return nil, "", "", err
 		}
 		if _, cerr := ensureRepoLabels(ctx, deps, prov, owner, repo); cerr != nil {
-			labelWarning = labelCheckWarning(owner, repo, cerr)
+			*labelWarning = labelCheckWarning(owner, repo, cerr)
 		}
 		return prov, owner, repo, nil
 	}
-	card, outcome := createIssuesFromDrafts(ctx, draftDir, resolve)
-	return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
-		prependWarning(card, labelWarning), outcome), nil
 }
 
 // issueDraft is one pending draft file of the chat's draft set.
@@ -271,7 +291,10 @@ type issueDraftSet struct {
 // Every draft that references another draft states a dependency, so
 // the run also writes the platform's own relations: the referenced
 // issue blocks the referencing one.
-func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (GitProvider, string, string, error)) (string, outcome.Outcome) {
+//
+// supersedes names the issue the new ones replace ("#12"). It is
+// empty for a plain archive run.
+func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (GitProvider, string, string, error), supersedes string) (string, outcome.Outcome) {
 	set, err := loadIssueDrafts(dir)
 	if err != nil {
 		return fmt.Sprintf("❌ read issue drafts %s: %v", dir, err),
@@ -307,7 +330,7 @@ func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (Git
 	for _, d := range set.pending {
 		kept := len(set.pending) - len(opened)
 		title, body, _ := parseIssueDraft(resolveIssueRefs(d.raw, numbers))
-		issue, err := provider.CreateIssue(ctx, owner, repo, title, appendIssueFooter(body))
+		issue, err := provider.CreateIssue(ctx, owner, repo, title, appendIssueFooter(body, supersedes))
 		if err != nil {
 			return deps.card(renderIssueCreateFailure(owner, repo, opened, "create issue from "+d.name(), err, dir, kept, deps)),
 				issueCreateOutcome(opened, owner, repo, kept, err, deps)
@@ -676,8 +699,7 @@ func issueDraftDir(chatID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve home: %w", err)
 	}
-	sum := sha256.Sum256([]byte(chatID))
-	name := "issue-" + hex.EncodeToString(sum[:8])
+	name := "issue-" + issueStateKey(chatID)
 	return pathutil.Join(home, nightmedir.DirName, issueDraftDirName, name), nil
 }
 

@@ -11,7 +11,7 @@ import (
 
 func TestRenderPlanPrompt(t *testing.T) {
 	for _, topic := range []string{"", "  \t "} {
-		p := renderPlanPrompt(topic)
+		p := renderPlanningPrompt(planTopicForm(topic).section, planTopicForm(topic).nextCommand, planTopicForm(topic).publication)
 		if strings.Contains(p, placeholderTopicSection) || strings.Contains(p, "{{CLOSING_REMINDER}}") {
 			t.Errorf("topic %q: unsubstituted topic placeholder", topic)
 		}
@@ -20,7 +20,8 @@ func TestRenderPlanPrompt(t *testing.T) {
 		}
 	}
 
-	p := renderPlanPrompt("  --retry policy for webhooks\n")
+	form := planTopicForm("  --retry policy for webhooks\n")
+	p := renderPlanningPrompt(form.section, form.nextCommand, form.publication)
 	if !strings.Contains(p, "Topic to plan:\n--retry policy for webhooks\n\n"+planClosingReminder) {
 		t.Error("prompt must carry the trimmed topic, then close with the reminder")
 	}

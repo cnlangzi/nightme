@@ -62,7 +62,7 @@ func planIssueForm(ref string, issue *Issue) planForm {
 	return planForm{
 		topic:       ref,
 		section:     section,
-		nextCommand: "/gtw update",
+		nextCommand: fmt.Sprintf("/gtw update %d", issue.ID),
 		publication: "Once the revisions are settled, the user reviews a draft before deciding whether to update that same issue.",
 	}
 }
@@ -169,18 +169,28 @@ The user reads replies in a chat app. Write in the language the user uses. Lead 
 
 {{CLOSING_REMINDER}}`
 
-// planIssueID reads the issue number out of a `-i <issue-id>`
-// command line. The topic of the plan is the issue, so nothing else
-// may follow the number.
-func planIssueID(topic string, words []string) (int, error) {
-	if len(words) != 2 || len(strings.Fields(topic)) != 2 {
-		return 0, errors.New("expected a positive issue number and nothing else: /gtw plan -i <issue-id>")
+// planIssueTarget reads the issue a plan is about. The explicit form
+// is "-i <issue-id>"; a topic that is nothing but a number names an
+// issue the same way, because a bare number is never a topic worth
+// planning. The second result says whether the plan names an issue
+// at all.
+func planIssueTarget(topic string, words []string) (int, bool, error) {
+	if len(words) > 0 && command.IsFlag(words[0], "-i") {
+		if len(words) != 2 || len(strings.Fields(topic)) != 2 {
+			return 0, true, errors.New("expected a positive issue number and nothing else: /gtw plan -i <issue-id>")
+		}
+		id, err := strconv.ParseUint(strings.TrimPrefix(words[1], "#"), 10, strconv.IntSize-1)
+		if err != nil || id == 0 {
+			return 0, true, errors.New("expected a positive issue number: /gtw plan -i <issue-id>")
+		}
+		return int(id), true, nil
 	}
-	id, err := strconv.ParseUint(strings.TrimPrefix(words[1], "#"), 10, strconv.IntSize-1)
-	if err != nil || id == 0 {
-		return 0, errors.New("expected a positive issue number: /gtw plan -i <issue-id>")
+	if fields := strings.Fields(topic); len(fields) == 1 {
+		if id, err := strconv.ParseUint(strings.TrimPrefix(fields[0], "#"), 10, strconv.IntSize-1); err == nil && id > 0 {
+			return int(id), true, nil
+		}
 	}
-	return int(id), nil
+	return 0, false, nil
 }
 
 // runIssuePlan is /gtw plan -i <issue-id>: the published issue
@@ -189,11 +199,7 @@ func planIssueID(topic string, words []string) (int, error) {
 //
 // The marker replaces an earlier one: a new plan supersedes the
 // target the old one named.
-func (f *Factory) runIssuePlan(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, topic string, words []string) *command.SlashOutput {
-	id, err := planIssueID(topic, words)
-	if err != nil {
-		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
-	}
+func (f *Factory) runIssuePlan(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, id int) *command.SlashOutput {
 	cwd := cs.SelectedCwd()
 	provider, repo, err := issueProvider(ctx, cwd, f.deps)
 	if err != nil {
@@ -210,8 +216,9 @@ func (f *Factory) runIssuePlan(ctx context.Context, cs *chatsession.ChatSession,
 	if input.MessageID == "" {
 		return issueEditFailure(ctx, http.StatusBadRequest, "missing message id; the issue plan was not queued")
 	}
-	// The marker is written before the plan is queued: a revision
-	// without a target would have nothing to write to.
+	// The plan selects the issue: the marker names it for the
+	// update that follows, and it names the session the discussion
+	// runs in.
 	if err := writeIssueEditMarker(input.ChatID, &issueEditMarker{Repo: repo, ID: id, ASID: as.ID}); err != nil {
 		return issueEditFailure(ctx, http.StatusInternalServerError, "record the issue to revise: "+err.Error())
 	}

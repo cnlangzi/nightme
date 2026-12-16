@@ -577,10 +577,16 @@ func (f *Factory) runPlan(ctx context.Context, cs *chatsession.ChatSession, inpu
 		return failOut, nil
 	}
 	topic, line := gtwTail(input)
-	if words := strings.Fields(line); len(words) != 0 && command.IsFlag(words[0], "-i") {
+	words := strings.Fields(line)
+	id, isIssue, err := planIssueTarget(topic, words)
+	if err != nil {
+		return issueEditFailure(ctx, http.StatusBadRequest, err.Error()), nil
+	}
+	if isIssue {
 		// /gtw plan -i <issue-id> is sugar over /gtw plan [topic]:
-		// the published issue becomes the topic.
-		return f.runIssuePlan(ctx, cs, input, topic, words), nil
+		// the published issue becomes the topic. A topic that is
+		// nothing but a number names an issue the same way.
+		return f.runIssuePlan(ctx, cs, input, id), nil
 	}
 	// A new plan supersedes the revision the chat had selected.
 	if err := deleteIssueEditMarker(input.ChatID); err != nil {

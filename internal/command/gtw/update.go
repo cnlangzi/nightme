@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/cnlangzi/nightme/internal/chatsession"
@@ -28,7 +29,7 @@ import (
 	"github.com/cnlangzi/nightme/pkg/outcome"
 )
 
-const updateIssueUsage = "/gtw update [-y|--yes]"
+const updateIssueUsage = "/gtw update [<issue-id>] [-y|--yes]"
 
 // runIssueUpdate is /gtw update: the draft phase without -y, the
 // publish phase with it.
@@ -39,29 +40,59 @@ func (f *Factory) runIssueUpdate(ctx context.Context, cs *chatsession.ChatSessio
 		mu.Lock()
 		defer mu.Unlock()
 	}
-	tail, line := gtwTail(input)
-	yes := isYesFlag(line) && strings.TrimSpace(tail) == line
-	if strings.TrimSpace(tail) != "" && !yes {
-		return issueEditFailure(ctx, http.StatusBadRequest, "usage: "+updateIssueUsage)
-	}
-	marker, err := readIssueEditMarker(input.ChatID)
-	if errors.Is(err, ErrNoIssueSelected) {
-		return issueEditFailure(ctx, http.StatusBadRequest, "select an issue first with /gtw plan -i <issue-id>")
-	}
+	tail, _ := gtwTail(input)
+	args, err := parseUpdateArgs(tail)
 	if err != nil {
-		return issueEditFailure(ctx, http.StatusInternalServerError, "read the issue marker: "+err.Error())
+		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
 	}
-	if yes {
-		return f.publishIssueUpdate(ctx, cs, input, marker)
+	if args.yes {
+		return f.publishIssueUpdate(ctx, cs, input, args.id)
 	}
-	return f.draftIssueUpdate(ctx, cs, input, marker)
+	return f.draftIssueUpdate(ctx, cs, input, args.id)
+}
+
+// updateArgs is the parsed command line of /gtw update.
+type updateArgs struct {
+	// yes is the publish mode: the reviewed draft is written back.
+	yes bool
+	// id is the issue to revise. Zero when the command names none:
+	// the target then comes from the draft set, which records the
+	// issue its drafts revise.
+	id int
+}
+
+// parseUpdateArgs splits the tail of /gtw update into the mode and
+// the issue it names. The issue is optional in both modes: without
+// it the target comes from the draft set.
+func parseUpdateArgs(tail string) (updateArgs, error) {
+	var out updateArgs
+	var rest []string
+	for _, f := range strings.Fields(tail) {
+		if isYesFlag(f) {
+			out.yes = true
+			continue
+		}
+		rest = append(rest, f)
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	if len(rest) != 1 {
+		return updateArgs{}, errors.New("expected one issue number: " + updateIssueUsage)
+	}
+	id, err := strconv.ParseUint(strings.TrimPrefix(rest[0], "#"), 10, strconv.IntSize-1)
+	if err != nil || id == 0 {
+		return updateArgs{}, errors.New("expected a positive issue number: " + updateIssueUsage)
+	}
+	out.id = int(id)
+	return out, nil
 }
 
 // draftIssueUpdate asks the agent to draft the revision into the
 // chat's draft directory. The drafts are the chat's: the watcher
 // renders them like any other draft, and the user can publish them
 // with /gtw new -y or /gtw update -y.
-func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, marker *issueEditMarker) *command.SlashOutput {
+func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, id int) *command.SlashOutput {
 	if input.MessageID == "" {
 		return issueEditFailure(ctx, http.StatusBadRequest, "missing message id; the update draft was not queued")
 	}
@@ -69,26 +100,20 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 	if err != nil {
 		return issueEditFailure(ctx, http.StatusServiceUnavailable, "dispatch issue edit draft: "+err.Error())
 	}
-	// The revision is drafted by the session the discussion ran in,
-	// so the drafts the user reviews come from the conversation that
-	// produced them.
-	if as.ID != marker.ASID {
-		return issueEditFailure(ctx, http.StatusConflict, "return to the agent session that discussed this issue, or run /gtw plan -i again")
-	}
-	cwd := cs.SelectedCwd()
-	provider, repo, err := issueProvider(ctx, cwd, f.deps)
+	marker, issue, err := f.updateTarget(ctx, cs, input, id)
 	if err != nil {
 		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
 	}
-	if !marker.Repo.matches(repo) {
-		return issueEditFailure(ctx, http.StatusConflict, "the current repository does not match "+marker.Repo.issueRef(marker.ID)+"; switch back to that repository")
-	}
-	issue, err := provider.GetIssue(ctx, repo.Owner, repo.Name, marker.ID)
-	if err != nil {
-		return issueEditFailure(ctx, issueLookupStatus(err), fmt.Sprintf("read %s: %v", marker.Repo.issueRef(marker.ID), err))
+	// The revision is drafted by the session the discussion ran in,
+	// so the drafts the user reviews come from the conversation that
+	// produced them.
+	if marker.ASID != "" && as.ID != marker.ASID {
+		return issueEditFailure(ctx, http.StatusConflict, "return to the agent session that discussed this issue, or run /gtw plan -i again")
 	}
 	// The drafts of this round revise the issue the marker names.
-	if err := markIssueDrafts(input.ChatID, DraftsRevision); err != nil {
+	marker.Drafts = DraftsRevision
+	marker.ASID = as.ID
+	if err := writeIssueEditMarker(input.ChatID, marker); err != nil {
 		return issueEditFailure(ctx, http.StatusInternalServerError, "record the issue to revise: "+err.Error())
 	}
 	ref := marker.Repo.issueRef(marker.ID)
@@ -100,11 +125,71 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 	return &command.SlashOutput{Consumed: true}
 }
 
+// updateTarget resolves the issue a revision is about: the one the
+// command names, or the one the draft set records. It returns the
+// marker that describes it and the issue as it is published now.
+//
+// The marker of the chat is read for the session the discussion ran
+// in; the command line wins over it for the issue itself.
+func (f *Factory) updateTarget(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, id int) (*issueEditMarker, *Issue, error) {
+	marker, err := readIssueEditMarker(input.ChatID)
+	if err != nil && !errors.Is(err, ErrNoIssueSelected) {
+		return nil, nil, fmt.Errorf("read the issue marker: %w", err)
+	}
+	if marker == nil {
+		marker = &issueEditMarker{}
+	}
+	if id == 0 {
+		if marker.ID == 0 {
+			return nil, nil, errors.New("no issue to revise: run /gtw update <issue-id> to name one")
+		}
+		id = marker.ID
+	}
+	cwd := cs.SelectedCwd()
+	provider, repo, err := issueProvider(ctx, cwd, f.deps)
+	if err != nil {
+		return nil, nil, err
+	}
+	if marker.ID != 0 && !marker.Repo.matches(repo) {
+		return nil, nil, fmt.Errorf("the current repository does not match %s; switch back to that repository", marker.Repo.issueRef(marker.ID))
+	}
+	issue, err := provider.GetIssue(ctx, repo.Owner, repo.Name, id)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read %s: %w", repo.issueRef(id), err)
+	}
+	return &issueEditMarker{Repo: repo, ID: id, ASID: marker.ASID}, issue, nil
+}
+
 // publishIssueUpdate writes the reviewed draft back. One draft
 // rewrites the issue; several drafts mean the discussion split it
 // into several issues — those are opened as new issues, related to
 // the old one, and the old one is closed.
-func (f *Factory) publishIssueUpdate(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, marker *issueEditMarker) *command.SlashOutput {
+func (f *Factory) publishIssueUpdate(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, id int) *command.SlashOutput {
+	marker, err := readIssueEditMarker(input.ChatID)
+	if err != nil && !errors.Is(err, ErrNoIssueSelected) {
+		return issueEditFailure(ctx, http.StatusInternalServerError, "read the issue marker: "+err.Error())
+	}
+	if marker == nil {
+		marker = &issueEditMarker{}
+	}
+	target := id
+	if target == 0 {
+		target = marker.ID
+	}
+	if target == 0 {
+		return issueEditFailure(ctx, http.StatusBadRequest, "no issue to revise: run /gtw update <issue-id> to name one")
+	}
+	if marker.Drafts != DraftsRevision {
+		// The drafts were written for new issues, not for a
+		// revision: publishing them over an issue would replace it
+		// with the wrong content.
+		return issueEditFailure(ctx, http.StatusConflict, "the drafts of this chat are not a revision of "+
+			marker.Repo.issueRef(marker.ID)+"; publish them with /gtw new -y")
+	}
+	if marker.ID != 0 && marker.ID != target {
+		return issueEditFailure(ctx, http.StatusConflict, "the drafts of this chat revise "+
+			marker.Repo.issueRef(marker.ID)+", not "+marker.Repo.issueRef(target))
+	}
 	cwd := cs.SelectedCwd()
 	provider, repo, err := issueProvider(ctx, cwd, f.deps)
 	if err != nil {
@@ -124,13 +209,7 @@ func (f *Factory) publishIssueUpdate(ctx context.Context, cs *chatsession.ChatSe
 	if len(set.pending) == 0 {
 		return issueEditFailure(ctx, http.StatusNotFound, "no issue draft to write; run /gtw update and review the draft first")
 	}
-	if marker.Drafts != DraftsRevision {
-		// The drafts were written for new issues, not for a
-		// revision: publishing them over the issue the marker
-		// names would replace it with the wrong content.
-		return issueEditFailure(ctx, http.StatusConflict, "the drafts of this chat are not a revision of "+
-			marker.Repo.issueRef(marker.ID)+"; publish them with /gtw new -y")
-	}
+	marker.ID = target
 	if len(set.pending) == 1 {
 		return f.rewriteIssue(ctx, cs, input, draftDir, set.pending[0], marker, repo, provider)
 	}

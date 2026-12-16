@@ -25,15 +25,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/cnlangzi/nightme/internal/nightmedir"
 	"github.com/cnlangzi/nightme/internal/pathutil"
 )
 
-// issueEditDirName is the per-user directory under $HOME/.nightme
-// where the revision marker of a chat lives. It sits beside the
-// draft directory, not inside it: the drafts are the agent's to
-// write, the marker is nightme's own bookkeeping.
-const issueEditDirName = "issue-edits"
+// issueEditMarkerName is the file the revision target lives in. It
+// sits inside the chat's draft directory: the drafts and the issue
+// they revise are one thing, and they are cleaned up together.
+const issueEditMarkerName = "target.json"
 
 // ErrNoIssueSelected is returned when a chat has no revision target
 // — no /gtw plan -i has run for it.
@@ -47,14 +45,14 @@ func issueStateKey(chatID string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// issueEditMarkerPath is where the revision marker of a chat lives.
+// issueEditMarkerPath is where the revision marker of a chat lives:
+// inside the chat's draft directory, next to the drafts.
 func issueEditMarkerPath(chatID string) (string, error) {
-	home, err := os.UserHomeDir()
+	dir, err := issueDraftDir(chatID)
 	if err != nil {
-		return "", fmt.Errorf("resolve home: %w", err)
+		return "", err
 	}
-	name := "issue-" + issueStateKey(chatID) + ".json"
-	return pathutil.Join(home, nightmedir.DirName, issueEditDirName, name), nil
+	return pathutil.Join(dir, issueEditMarkerName), nil
 }
 
 // issueRepo names the repository an issue lives in.

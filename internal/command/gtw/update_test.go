@@ -112,6 +112,64 @@ func TestFactory_PlanIssueMakesTheIssueTheTopic(t *testing.T) {
 	}
 }
 
+func TestFactory_PlanABareNumberNamesTheIssue(t *testing.T) {
+	rig := newMaterialRig(t, "plan-bare-number")
+	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})
+	if reply := issueEditCommand(t, rig, "plan", "/gtw plan 42"); reply != "" {
+		t.Fatal(reply)
+	}
+	turns := rig.cap.sent()
+	if len(turns) != 1 {
+		t.Fatalf("agent turns after plan = %d", len(turns))
+	}
+	prompt := blocksText(turns[0])
+	for _, want := range []string{"o/r#42", "Original title", "/gtw update 42"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the plan of a bare number is missing %q: %s", want, prompt)
+		}
+	}
+}
+
+func TestFactory_UpdateNamesTheIssue(t *testing.T) {
+	rig := newMaterialRig(t, "update-named")
+	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})
+	// The command names the issue: no plan needed.
+	if reply := issueEditCommand(t, rig, "draft", "/gtw update 42"); reply != "" {
+		t.Fatal(reply)
+	}
+	writeDrafts(t, rig.draftDir(t), "01.md", "# Revised title\n\nRevised body\n")
+	endIssueEditTurn(t, rig, "draft")
+	reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	if !strings.Contains(reply, "Updated github.com/o/r#42") {
+		t.Fatalf("confirm reply = %q", reply)
+	}
+}
+
+func TestFactory_TheRevisionTargetLivesWithTheDrafts(t *testing.T) {
+	rig := newMaterialRig(t, "marker-in-drafts")
+	rig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n"})
+	if reply := issueEditCommand(t, rig, "plan", "/gtw plan -i #42"); reply != "" {
+		t.Fatal(reply)
+	}
+	path := filepath.Join(rig.draftDir(t), issueEditMarkerName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the revision target does not live with the drafts: %v", err)
+	}
+	if !strings.Contains(string(data), `"id":42`) {
+		t.Errorf("the revision target names no issue: %s", data)
+	}
+	// A new round of drafts keeps the target: the drafts of a round
+	// revise the issue the chat selected.
+	writeDrafts(t, rig.draftDir(t), "01.md", "# Revised title\n\nRevised body\n")
+	if err := resetIssueDrafts(rig.draftDir(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the revision target did not survive a new round of drafts: %v", err)
+	}
+}
+
 func TestFactory_UpdateDraftsIntoTheSharedDraftDirectory(t *testing.T) {
 	rig := newMaterialRig(t, "update-draft")
 	planIssueRevision(t, rig)
@@ -317,10 +375,10 @@ func TestFactory_UpdateKeepsTheTargetWhenAPublishFails(t *testing.T) {
 func TestFactory_UpdateRefusesWhatItCannotDo(t *testing.T) {
 	t.Run("without a selected issue", func(t *testing.T) {
 		rig := newMaterialRig(t, "update-no-target")
-		if reply := issueEditCommand(t, rig, "draft", "/gtw update"); !strings.Contains(reply, "select an issue first") {
+		if reply := issueEditCommand(t, rig, "draft", "/gtw update"); !strings.Contains(reply, "run /gtw update <issue-id>") {
 			t.Fatalf("draft without a target = %q", reply)
 		}
-		if reply := issueEditCommand(t, rig, "confirm", "/gtw update -y"); !strings.Contains(reply, "select an issue first") {
+		if reply := issueEditCommand(t, rig, "confirm", "/gtw update -y"); !strings.Contains(reply, "run /gtw update <issue-id>") {
 			t.Fatalf("confirm without a target = %q", reply)
 		}
 		if turns := rig.cap.sent(); len(turns) != 0 {

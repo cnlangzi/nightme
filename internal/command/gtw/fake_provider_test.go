@@ -34,8 +34,9 @@ type fakeGitProvider struct {
 	// GetIssue is called; issueErr[id] is returned as error if
 	// set (overrides issueByID). "default" sentinel is used when
 	// id is not in the map.
-	issueByID map[int]*Issue
-	issueErr  map[int]error
+	issueByID      map[int]*Issue
+	issueErr       map[int]error
+	updateIssueErr error
 
 	// ListIssues response. listIssues is returned as-is;
 	// listIssuesErr wins when non-nil. A nil listIssues means
@@ -182,7 +183,7 @@ type fakeProviderCall struct {
 	PRBody  string
 	PRURL   string // returned URL when CreatePRResp is set
 
-	// CreateIssue-only fields.
+	// Issue creation and update fields.
 	IssueTitle string
 	IssueBody  string
 }
@@ -677,6 +678,25 @@ func (f *fakeGitProvider) CreateIssue(_ context.Context, owner, repo, title, bod
 	}
 	cp := *resp
 	return &cp, nil
+}
+
+func (f *fakeGitProvider) UpdateIssue(_ context.Context, owner, repo string, id int, title, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeProviderCall{
+		Method: "UpdateIssue", Owner: owner, Repo: repo, ID: id, IssueTitle: title, IssueBody: body,
+	})
+	if f.updateIssueErr != nil {
+		return f.updateIssueErr
+	}
+	issue, ok := f.issueByID[id]
+	if !ok {
+		return ErrIssueNotFound
+	}
+	updated := *issue
+	updated.Title, updated.Body = title, body
+	f.issueByID[id] = &updated
+	return nil
 }
 
 // AddIssueLabel records the call and updates the stored issue's

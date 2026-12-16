@@ -370,6 +370,14 @@ It is a two-step command — the agent drafts, you decide:
 
 Issue titles follow Conventional Commits, so `/gtw fix` can derive a readable branch name from them. Drafts live in `~/.nightme/issue-drafts/`, one directory per chat and one file per issue (`01.md`, `02.md`, …); `/gtw new` empties the directory, and `/gtw new -y` replaces each draft with an `NN.created` record once its issue exists, so the agent never rewrites an issue that is already open.
 
+#### Edit a published issue
+
+1. **`/gtw plan -i <issue-id>`** reads the issue from the current repository's `origin` and starts a read-only discussion in the current agent session. Only a leading `-i` on the command line selects an issue; `/gtw plan [topic]` does not bind one.
+2. **`/gtw update`** drafts the new title and body. Review the summary and diff in chat, or reply with corrections in the same agent session to get a revised preview. For GitLab, write literal slash commands as inline code so the description cannot trigger quick actions.
+3. **`/gtw update -y`** submits the last preview in the same chat and repository, with no new agent turn. It updates the original GitHub or GitLab issue's title and body only; it does not create an issue or change comments, labels, assignees, or state. If the remote title or body has changed since planning, run `/gtw plan -i <issue-id>` again to review against the latest version. The re-read detects changes before confirmation; it does not make the read and write atomic.
+
+Creation drafts (`/gtw new`) and edit drafts are separate. A daemon restart requires starting the edit plan again.
+
 ### 2. Implement: `/gtw fix`
 
 **`/gtw fix <issue-id>`** syncs the default branch, creates a worktree and branch named after the issue title, labels the issue `nightme/wip`, moves the chat's CWD into the worktree, runs the `fix` hooks, and dispatches the issue (body and attachments) to the chat's current agent. Naming the issue is the manual assignment: it does not need the `nightme/assigned` label. What it does refuse is an issue another agent holds — one carrying a `nightme/*` state label such as `nightme/wip`, `nightme/ready` or `nightme/revise`. The claim (`nightme/wip`) keeps its own refusal; every other state says the issue is not available and names the label that holds it, so you can drop that label on the issue page to take the issue over.

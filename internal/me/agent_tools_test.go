@@ -255,7 +255,7 @@ func TestCommandTools_GtwBackIsATool(t *testing.T) {
 	r := testRunWith(t, svc, "one", []CommandInfo{
 		{Name: "gtw", Summary: "the git workflow", Subcommands: []CommandInfo{
 			{Name: "fix"}, {Name: "back"}, {Name: "commit"},
-			{Name: "config"}, {Name: "plan"}, {Name: "new"},
+			{Name: "config"}, {Name: "plan"}, {Name: "new"}, {Name: "update"},
 			{Name: "close"}, {Name: "sync"}, {Name: "abort"},
 		}},
 	}, "")
@@ -276,7 +276,7 @@ func TestCommandTools_GtwBackIsATool(t *testing.T) {
 	if !slices.Contains(enum, "back") {
 		t.Errorf("the subcommand enum is %v, want it to carry back", enum)
 	}
-	for _, name := range []string{"config", "plan", "new", "close", "sync", "abort"} {
+	for _, name := range []string{"config", "plan", "new", "update", "close", "sync", "abort"} {
 		if slices.Contains(enum, name) {
 			t.Errorf("the subcommand enum carries the excluded %q: %v", name, enum)
 		}

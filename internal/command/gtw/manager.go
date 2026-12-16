@@ -29,9 +29,8 @@ type activeRun struct {
 
 // Manager owns the per-chat state of the /gtw command family:
 // the run lock that serialises subcommand execution, the registry
-// of the run holding each chat's chain, the draft watcher /gtw new
-// arms, and the record store the `--continue` flags pick their run
-// up from.
+// of the run holding each chat's chain, issue draft and edit state,
+// and the record store the `--continue` flags pick their run up from.
 //
 // v1.5 stripped the rest:
 //
@@ -96,6 +95,8 @@ type Manager struct {
 	// store-new sequence, so one chat never has two active
 	// watchers.
 	watcherMu sync.Mutex
+
+	issueEdits sync.Map // map[ChatSession.ID]*issueEdit
 
 	// records holds the last run's memory per chat + subcommand —
 	// the state `/gtw commit --continue` and `/gtw pr --continue`

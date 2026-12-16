@@ -348,8 +348,11 @@ func (f *Factory) Spec() command.Spec {
 		Aliases: []string{"team"},
 		Summary: "GTW: Git-driven team workflow (claim, label, worktree).",
 		Usage: "/gtw plan [topic]                   put the agent in plan mode: settle the design before any change\n" +
+			"/gtw plan -i <issue-id>             discuss changes to an existing issue in the current repository\n" +
 			"/gtw new [<material>]                have the agent draft issues from this chat's discussion, with the material in the same message\n" +
 			"/gtw new -y                         create the issues from the reviewed drafts\n" +
+			"/gtw update                         draft and review changes to the selected issue's title and body\n" +
+			"/gtw update -y                      write the reviewed changes if the remote title and body have not changed\n" +
 			"/gtw fix <issue-id> [-y|--yes]     claim, label, and create a worktree\n" +
 			"/gtw fix * [-y|--yes]              pick the next assigned issue and fix it\n" +
 			"/gtw fix --name <branch>            create a local worktree (no issue)\n" +
@@ -372,14 +375,15 @@ func (f *Factory) Spec() command.Spec {
 		Subcommands: []command.SubcommandSpec{
 			{
 				Name:    "plan",
-				Summary: "put the current agent in plan mode to settle a design before any change",
-				Usage:   "/gtw plan [topic]",
+				Summary: "plan a new change, or discuss edits to an existing issue with -i",
+				Usage:   "/gtw plan [topic] | /gtw plan -i <issue-id>",
 			},
 			{
 				Name:    "new",
 				Summary: "draft issues from this chat's discussion via the current agent; the material after the command rides along; `-y` creates them",
 				Usage:   newCmdSpec.Usage,
 			},
+			{Name: "update", Summary: "review edits to the selected issue's title and body; -y writes the reviewed draft if the issue is unchanged", Usage: updateIssueUsage},
 			{
 				Name:    "fix",
 				Summary: "claim an issue, create a worktree, dispatch to the agent",
@@ -459,10 +463,9 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices, mgr *c
 	// Cross-chat independence: chat A's long /gtw fix does not
 	// block chat B's /gtw commit; the lock is per chatID.
 	//
-	// /gtw plan and /gtw new take no lock: they touch neither the
-	// worktree nor the chat cwd — plan only queues a prompt, new
-	// only the chat's own issue draft. /gtw config likewise only
-	// reads and writes ~/.nightme/gtw.yml — that file is shared by
+	// Plan and update serialise their shared issue state separately from
+	// the worktree run lock. /gtw new does not touch working-tree state.
+	// /gtw config only reads and writes ~/.nightme/gtw.yml — that file is shared by
 	// every chat, so its read-modify-write is serialised by
 	// configWriteMu rather than by the per-chat lock. /gtw abort
 	// takes no lock either — it must not queue behind the very
@@ -472,6 +475,8 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices, mgr *c
 	switch input.Args[1] {
 	case "plan":
 		return f.runPlan(ctx, cs, input)
+	case "update":
+		return f.runIssueUpdate(ctx, cs, input), nil
 	case "new":
 		return f.runNew(ctx, rt, cs, input)
 	case "config":
@@ -558,15 +563,23 @@ func gtwTail(input command.SlashInput) (tail, line string) {
 	return command.CommandTail(input.Text, 2)
 }
 
-// runPlan handles `/gtw plan [topic]`. The topic is free-form
-// prose for the agent, so it bypasses command.ParseCmdArgs like
-// /steer does: a leading "-" is data, not a flag. It comes from the
-// raw text, so a multi-line topic keeps its line structure.
+// Only a leading -i on the command line reserves the issue form; other text is prose.
 func (f *Factory) runPlan(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
+	edit := f.mgr.issueEditFor(cs.ID)
+	edit.mu.Lock()
+	defer edit.mu.Unlock()
+	edit.reset()
 	if _, failOut := requireCwd(ctx, cs); failOut != nil {
 		return failOut, nil
 	}
-	topic, _ := gtwTail(input)
+	topic, line := gtwTail(input)
+	if words := strings.Fields(line); len(words) != 0 && command.IsFlag(words[0], "-i") {
+		id, err := planIssueID(topic, words)
+		if err != nil {
+			return issueEditFailure(ctx, http.StatusBadRequest, err.Error()), nil
+		}
+		return f.runIssuePlan(ctx, cs, input, edit, id), nil
+	}
 	_, _ = RunPlan(ctx, cs, f.deps, input.ChatID, input.MessageID, topic)
 	return &command.SlashOutput{Consumed: true}, nil
 }

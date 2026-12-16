@@ -80,14 +80,19 @@ func newDraftWatcher(ctx context.Context, cs *chatsession.ChatSession, chatID, d
 		ctx:      context.WithoutCancel(ctx),
 		em:       cs.Emitter(),
 	}
-	w.unsub = cs.PromptEndBus.Subscribe(func(e chatsession.PromptEndedEvent) bool {
-		if e.Reason != agent.PromptEndClean {
-			return false
-		}
-		go w.render(e.UserMsgID)
-		return false
+	w.unsub = watchCleanDraftTurns(cs, func(e chatsession.PromptEndedEvent) {
+		w.render(e.UserMsgID)
 	})
 	return w
+}
+
+func watchCleanDraftTurns(cs *chatsession.ChatSession, render func(chatsession.PromptEndedEvent)) func() {
+	return cs.PromptEndBus.Subscribe(func(e chatsession.PromptEndedEvent) bool {
+		if e.Reason == agent.PromptEndClean {
+			go render(e)
+		}
+		return false
+	})
 }
 
 // unsubscribe drops the bus subscription; the next /gtw new calls

@@ -939,7 +939,13 @@ func dispatchIssueToChatSession(
 	if _, err := cs.LookupSelectedAgentSession(); err != nil {
 		return err
 	}
+	return queueIssueToChatSession(cs, now, chatID, messageID, blocks)
+}
 
+func queueIssueToChatSession(cs *chatsession.ChatSession, now func() time.Time, chatID, messageID string, blocks []agent.ContentBlock) error {
+	if now == nil {
+		now = timeNow
+	}
 	// F-54 timing: emit MessageQueued AFTER the AS is resolved
 	// so the subscriber sees a non-nil selectedAS. Channels can
 	// render ⏳ (and AgentBar) immediately; QueueUserMessage

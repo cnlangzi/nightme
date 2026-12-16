@@ -81,12 +81,6 @@ func (r issueRepo) matches(other issueRepo) bool {
 	return r.Owner == other.Owner && r.Name == other.Name
 }
 
-// issueText is the title and body of a published issue.
-type issueText struct {
-	Title string `json:"title"`
-	Body  string `json:"body"`
-}
-
 // issueEditMarker is the revision target of a chat: the issue
 // /gtw update -y writes to, the repository it lives in, and the
 // agent session the discussion happened in.

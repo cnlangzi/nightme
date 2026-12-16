@@ -839,16 +839,20 @@ func writeIssueBodyFile(body string) (string, error) {
 	return f.Name(), nil
 }
 
-func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method, path, bodyKey, title, body string) error {
-	// The body travels under the platform's own key — "body" on
-	// GitHub, "description" on GitLab — so the fields are built
-	// around it rather than written as one literal.
-	fields := map[string]string{bodyKey: body}
-	fields["title"] = title
-	data, err := json.Marshal(fields)
-	if err != nil {
-		return err
-	}
+// githubIssueFields is the JSON body of a GitHub issue update.
+type githubIssueFields struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+// gitlabIssueFields is the JSON body of a GitLab issue update. The
+// body travels under the platform's own key.
+type gitlabIssueFields struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method, path string, data []byte) error {
 	// Keep the body off argv and pass literal strings, including an empty body.
 	payload, err := writeIssueBodyFile(string(data))
 	if err != nil {
@@ -1692,7 +1696,11 @@ func (c *GitHubProvider) GetIssue(ctx context.Context, owner, repo string, id in
 
 func (c *GitHubProvider) UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error {
 	path := fmt.Sprintf("repos/%s/%s/issues/%d", owner, repo, id)
-	return updateIssueFields(ctx, c.runner(), "gh", c.host, "PATCH", path, "body", title, body)
+	data, err := json.Marshal(githubIssueFields{Title: title, Body: body})
+	if err != nil {
+		return err
+	}
+	return updateIssueFields(ctx, c.runner(), "gh", c.host, "PATCH", path, data)
 }
 
 // ListIssues runs `gh api "repos/<owner>/<repo>/issues?state=open&per_page=100&sort=created&direction=asc"`
@@ -2687,7 +2695,11 @@ func (c *GitLabProvider) UpdateIssue(ctx context.Context, owner, repo string, id
 		return err
 	}
 	path := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
-	return updateIssueFields(ctx, c.runner(), "glab", c.host, "PUT", path, "description", title, body)
+	data, err := json.Marshal(gitlabIssueFields{Title: title, Description: body})
+	if err != nil {
+		return err
+	}
+	return updateIssueFields(ctx, c.runner(), "glab", c.host, "PUT", path, data)
 }
 
 // gitLabQuickActionLine matches a line that GitLab would read as a

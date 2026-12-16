@@ -103,7 +103,17 @@ type issueEditMarker struct {
 	// is drafted by that same session, so the drafts the user
 	// reviews come from the conversation that produced them.
 	ASID string `json:"as_id"`
+	// Drafts says what the chat's current draft set is. It is
+	// "revision" when /gtw update drafted them for this issue, and
+	// empty when they are drafts for new issues: the target
+	// survives a new draft, but drafts of new issues must not
+	// overwrite the issue the marker names.
+	Drafts string `json:"drafts,omitempty"`
 }
+
+// DraftsRevision is the value the marker carries when the chat's
+// drafts revise the issue it names.
+const DraftsRevision = "revision"
 
 // readIssueEditMarker reads the revision marker of a chat.
 // ErrNoIssueSelected when the chat has none.

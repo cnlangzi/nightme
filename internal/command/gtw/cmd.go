@@ -352,7 +352,7 @@ func (f *Factory) Spec() command.Spec {
 			"/gtw new [<material>]                have the agent draft issues from this chat's discussion, with the material in the same message\n" +
 			"/gtw new -y                         create the issues from the reviewed drafts\n" +
 			"/gtw update                         draft and review changes to the selected issue's title and body\n" +
-			"/gtw update -y                      write the reviewed changes if the remote title and body have not changed\n" +
+			"/gtw update -y                      write the reviewed draft back into the selected issue\n" +
 			"/gtw fix <issue-id> [-y|--yes]     claim, label, and create a worktree\n" +
 			"/gtw fix * [-y|--yes]              pick the next assigned issue and fix it\n" +
 			"/gtw fix --name <branch>            create a local worktree (no issue)\n" +
@@ -383,7 +383,7 @@ func (f *Factory) Spec() command.Spec {
 				Summary: "draft issues from this chat's discussion via the current agent; the material after the command rides along; `-y` creates them",
 				Usage:   newCmdSpec.Usage,
 			},
-			{Name: "update", Summary: "review edits to the selected issue's title and body; -y writes the reviewed draft if the issue is unchanged", Usage: updateIssueUsage},
+			{Name: "update", Summary: "review edits to the selected issue's title and body; -y writes the reviewed draft back into it", Usage: updateIssueUsage},
 			{
 				Name:    "fix",
 				Summary: "claim an issue, create a worktree, dispatch to the agent",
@@ -463,8 +463,10 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices, mgr *c
 	// Cross-chat independence: chat A's long /gtw fix does not
 	// block chat B's /gtw commit; the lock is per chatID.
 	//
-	// Plan and update serialise their shared issue state separately from
-	// the worktree run lock. /gtw new does not touch working-tree state.
+	// Plan, new and update serialise the chat's issue state — the
+	// draft directory and the revision marker — on their own
+	// per-chat lock, not on the worktree run lock: they touch no
+	// working-tree state.
 	// /gtw config only reads and writes ~/.nightme/gtw.yml — that file is shared by
 	// every chat, so its read-modify-write is serialised by
 	// configWriteMu rather than by the per-chat lock. /gtw abort
@@ -565,6 +567,12 @@ func gtwTail(input command.SlashInput) (tail, line string) {
 
 // Only a leading -i on the command line reserves the issue form; other text is prose.
 func (f *Factory) runPlan(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
+	// The plan names the issue a revision writes to, so it touches
+	// the chat's revision marker.
+	if mu := f.mgr.draftLockFor(input.ChatID); mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	if _, failOut := requireCwd(ctx, cs); failOut != nil {
 		return failOut, nil
 	}
@@ -611,6 +619,12 @@ func (f *Factory) runAssign(ctx context.Context, cs *chatsession.ChatSession, in
 // are being created", which drafting does not do. They run once per
 // `/gtw new -y`, however many drafts it creates.
 func (f *Factory) runNew(ctx context.Context, _ command.RuntimeServices, cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
+	// The drafts are the chat's: /gtw update empties the same
+	// directory and /gtw new -y reads it.
+	if mu := f.mgr.draftLockFor(input.ChatID); mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	tail, line := gtwTail(input)
 	args, err := parseNewIssueArgs(tail, line)
 	if err != nil {

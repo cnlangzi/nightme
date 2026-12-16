@@ -32,6 +32,11 @@ const placeholderDraftDirAbs = "{{DRAFT_DIR_ABS}}"
 // issue body.
 func appendIssueFooter(body string, supersedes string) string {
 	body = strings.TrimRight(body, " \t\r\n")
+	// A body that already carries the footer keeps exactly one: the
+	// draft of a revision is written from the published body, which
+	// ends with the footer.
+	body = strings.TrimSuffix(body, brandFooterBody)
+	body = strings.TrimRight(body, " \t\r\n")
 	if supersedes != "" {
 		// The issue this one replaces. The platform's relation says
 		// it too, but a platform that refuses relations still shows
@@ -40,6 +45,10 @@ func appendIssueFooter(body string, supersedes string) string {
 	}
 	return body + brandFooter
 }
+
+// brandFooterBody is the footer without its trailing newline: a body
+// that ends with it carries the footer already.
+var brandFooterBody = strings.TrimRight(brandFooter, "\n")
 
 // A draft is NN.md; once its issue exists, /gtw new -y replaces it
 // with NN.created holding "#<number> <title>". The number fixes the
@@ -176,6 +185,16 @@ func RunNewDraft(
 			command.FailedOutcome(http.StatusInternalServerError, "the draft directory could not be prepared")), nil
 	}
 
+	// The drafts of this round are drafts for new issues: the
+	// revision target of the chat survives, but these drafts must
+	// not overwrite it.
+	if marker, err := readIssueEditMarker(chatID); err == nil && marker.Drafts != "" {
+		marker.Drafts = ""
+		if err := writeIssueEditMarker(chatID, marker); err != nil {
+			slog.Default().Warn("gtw: record the issue marker", "err", err)
+		}
+	}
+
 	// Arm the draft watcher as the last step before the dispatch:
 	// the subscription must be in place before the turn that writes
 	// the drafts can end, and arming only after every precheck
@@ -235,7 +254,16 @@ func RunNewCreate(
 	// The provider's CLI runs in the workspace's own directory —
 	// the same one the context names, so the two cannot drift.
 	providerCtx := Context{RepoRoot: repoRoot, Worktree: cwd}
-	resolve := issueResolver(ctx, providerCtx, deps, &labelWarning)
+	resolve := func() (GitProvider, string, string, error) {
+		prov, owner, repo, err := resolveProvider(ctx, providerCtx, deps, providerCtx.Worktree)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if _, cerr := ensureRepoLabels(ctx, deps, prov, owner, repo); cerr != nil {
+			labelWarning = labelCheckWarning(owner, repo, cerr)
+		}
+		return prov, owner, repo, nil
+	}
 	card, outcome := createIssuesFromDrafts(ctx, draftDir, resolve, "")
 	// The drafts are published: whatever revision the chat had
 	// selected is void now.
@@ -244,24 +272,6 @@ func RunNewCreate(
 	}
 	return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
 		prependWarning(card, labelWarning), outcome), nil
-}
-
-// issueResolver resolves the provider of a chat's repository and
-// checks its label catalog. The catalog check only warns: opening
-// an issue does not depend on the catalog holding the gtw labels.
-// The warning is collected in labelWarning and rides out with the
-// reply.
-func issueResolver(ctx context.Context, providerCtx Context, deps HandlerDeps, labelWarning *string) func() (GitProvider, string, string, error) {
-	return func() (GitProvider, string, string, error) {
-		prov, owner, repo, err := resolveProvider(ctx, providerCtx, deps, providerCtx.Worktree)
-		if err != nil {
-			return nil, "", "", err
-		}
-		if _, cerr := ensureRepoLabels(ctx, deps, prov, owner, repo); cerr != nil {
-			*labelWarning = labelCheckWarning(owner, repo, cerr)
-		}
-		return prov, owner, repo, nil
-	}
 }
 
 // issueDraft is one pending draft file of the chat's draft set.

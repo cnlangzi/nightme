@@ -861,6 +861,9 @@ func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method,
 	if wrapped := wrapCLINotInstalled(err, cli); wrapped != nil {
 		return wrapped
 	}
+	if hasHTTPStatus(stderr, http.StatusNotFound) {
+		return fmt.Errorf("%w: %s api update issue: %s", ErrIssueNotFound, cli, strings.TrimSpace(stderr))
+	}
 	return fmt.Errorf("%s api update issue: %w: %s", cli, err, strings.TrimSpace(stderr))
 }
 
@@ -2675,7 +2678,7 @@ func (c *GitLabProvider) GetIssue(ctx context.Context, owner, repo string, id in
 }
 
 func (c *GitLabProvider) UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error {
-	if err := validateIssueEditBody(ProviderGitLab, body); err != nil {
+	if err := validateGitLabIssueBody(body); err != nil {
 		return err
 	}
 	path := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
@@ -2686,15 +2689,35 @@ func (c *GitLabProvider) UpdateIssue(ctx context.Context, owner, repo string, id
 // quick action — a slash command at the start of a line.
 var gitLabQuickActionLine = regexp.MustCompile(`(?m)^/[A-Za-z][A-Za-z0-9_-]*(?:[ \t]|$)`)
 
-// validateIssueEditBody refuses a body the platform would act on
+// validateGitLabIssueBody refuses a body the platform would act on
 // instead of display. GitLab runs the slash commands in a
 // description, so a body that starts a line with one would trigger
-// it.
-func validateIssueEditBody(kind ProviderKind, body string) error {
-	if kind == ProviderGitLab && gitLabQuickActionLine.MatchString(strings.ReplaceAll(body, "\r", "")) {
-		return errors.New("GitLab description contains a possible quick action; put literal slash commands in inline code")
+// it. Code blocks are exempt: a command shown in a block is not a
+// command.
+func validateGitLabIssueBody(body string) error {
+	if gitLabQuickActionLine.MatchString(stripFencedCode(body)) {
+		return errors.New("GitLab description contains a possible quick action; put literal slash commands in a code block")
 	}
 	return nil
+}
+
+// stripFencedCode removes the fenced code blocks of a Markdown
+// body, so a command shown in one is not read as a command.
+func stripFencedCode(body string) string {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	kept := make([]string, 0, len(lines))
+	inFence := false
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 // CloseIssue closes the issue.
@@ -2870,6 +2893,9 @@ func decodeGitLabBlockers(stdout string) ([]*Issue, error) {
 // no body-from-file flag, while `glab api` reads `@<path>` field
 // values from disk and returns the created issue as JSON.
 func (c *GitLabProvider) CreateIssue(ctx context.Context, owner, repo, title, body string) (*Issue, error) {
+	if err := validateGitLabIssueBody(body); err != nil {
+		return nil, err
+	}
 	bodyFile, err := writeIssueBodyFile(body)
 	if err != nil {
 		return nil, err

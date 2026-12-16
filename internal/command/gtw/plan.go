@@ -175,13 +175,14 @@ The user reads replies in a chat app. Write in the language the user uses. Lead 
 // command line. The topic of the plan is the issue, so nothing else
 // may follow the number.
 func planIssueID(topic string, words []string) (int, error) {
-	if len(words) == 2 && len(strings.Fields(topic)) == 2 {
-		id, err := strconv.ParseUint(strings.TrimPrefix(words[1], "#"), 10, 64)
-		if err == nil && id > 0 {
-			return int(id), nil
-		}
+	if len(words) != 2 || len(strings.Fields(topic)) != 2 {
+		return 0, errors.New("expected a positive issue number and nothing else: /gtw plan -i <issue-id>")
 	}
-	return 0, errors.New("expected a positive issue number: /gtw plan -i <issue-id>")
+	id, err := strconv.ParseUint(strings.TrimPrefix(words[1], "#"), 10, strconv.IntSize-1)
+	if err != nil || id == 0 {
+		return 0, errors.New("expected a positive issue number: /gtw plan -i <issue-id>")
+	}
+	return int(id), nil
 }
 
 // runIssuePlan is /gtw plan -i <issue-id>: the published issue

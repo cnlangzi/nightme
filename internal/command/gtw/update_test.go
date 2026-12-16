@@ -262,6 +262,58 @@ func TestFactory_NewConfirmPublishesTheDraftsOfARevision(t *testing.T) {
 	}
 }
 
+func TestFactory_UpdateRefusesDraftsThatAreNotARevision(t *testing.T) {
+	rig := newMaterialRig(t, "update-new-drafts")
+	planIssueRevision(t, rig)
+	// The drafts of /gtw new are drafts for new issues: they must
+	// not overwrite the issue the marker names.
+	if reply := issueEditCommand(t, rig, "new-draft", "/gtw new"); reply != "" {
+		t.Fatal(reply)
+	}
+	writeDrafts(t, rig.draftDir(t), "01.md", "# A new issue\n\nIts body\n")
+	reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	if !strings.Contains(reply, "not a revision") {
+		t.Fatalf("confirm of new-issue drafts = %q", reply)
+	}
+	if writes := rig.prov.CallsByMethod("UpdateIssue"); len(writes) != 0 {
+		t.Errorf("the issue was overwritten by new-issue drafts: %+v", writes)
+	}
+}
+
+func TestFactory_UpdateKeepsOneFooter(t *testing.T) {
+	rig := newMaterialRig(t, "update-footer")
+	planIssueRevision(t, rig)
+	// The draft was written from the published body, which ends
+	// with the footer.
+	draftRevision(t, rig, "01.md", "# Revised title\n\nBackground\n\n"+brandFooterBody+"\n")
+	issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	writes := rig.prov.CallsByMethod("UpdateIssue")
+	if len(writes) != 1 {
+		t.Fatalf("issue writes = %+v", writes)
+	}
+	if n := strings.Count(writes[0].IssueBody, brandFooterBody); n != 1 {
+		t.Errorf("the rewritten body carries the footer %d times: %q", n, writes[0].IssueBody)
+	}
+}
+
+func TestFactory_UpdateKeepsTheTargetWhenAPublishFails(t *testing.T) {
+	rig := newMaterialRig(t, "update-partial")
+	planIssueRevision(t, rig)
+	// The second draft cannot be read, so the run stops before it
+	// opens anything.
+	draftRevision(t, rig,
+		"01.md", "# First\n\nFirst body\n",
+		"02.md", "not an issue draft\n",
+	)
+	issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	if card := allText(rig.ch); !strings.Contains(card, "invalid issue draft") {
+		t.Fatalf("the card of the failed run = %q", card)
+	}
+	if _, err := readIssueEditMarker(rig.cs.ChatID); err != nil {
+		t.Errorf("the issue marker did not survive a failed publish: %v", err)
+	}
+}
+
 func TestFactory_UpdateRefusesWhatItCannotDo(t *testing.T) {
 	t.Run("without a selected issue", func(t *testing.T) {
 		rig := newMaterialRig(t, "update-no-target")
@@ -472,5 +524,25 @@ func TestGitLabProvider_UpdateIssueRefusesDescriptionQuickActions(t *testing.T) 
 		if err := prov.UpdateIssue(context.Background(), "o", "r", 42, "Title", body); err == nil || !strings.Contains(err.Error(), "quick action") {
 			t.Fatalf("update of %q = %v, want quick action refusal", body, err)
 		}
+	}
+}
+
+func TestGitLabProvider_CreateIssueRefusesDescriptionQuickActions(t *testing.T) {
+	prov := &GitLabProvider{Runner: funcCLIRunner{fn: func(string, []string) (string, string, error) {
+		t.Fatal("GitLab must not receive a description that can execute quick actions")
+		return "", "", nil
+	}}}
+	if _, err := prov.CreateIssue(context.Background(), "o", "r", "Title", "/assign @user\n"); err == nil || !strings.Contains(err.Error(), "quick action") {
+		t.Fatalf("create = %v, want quick action refusal", err)
+	}
+}
+
+func TestGitLabProvider_AcceptsACommandInACodeBlock(t *testing.T) {
+	prov := &GitLabProvider{Runner: funcCLIRunner{fn: func(string, []string) (string, string, error) {
+		return "{\"iid\":42,\"title\":\"T\"}", "", nil
+	}}}
+	body := "Run this:\n\n```\n/gtw fix 42\n```\n"
+	if _, err := prov.CreateIssue(context.Background(), "o", "r", "Title", body); err != nil {
+		t.Fatalf("a command in a code block = %v, want no refusal", err)
 	}
 }

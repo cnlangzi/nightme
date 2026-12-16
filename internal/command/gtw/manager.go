@@ -96,6 +96,14 @@ type Manager struct {
 	// watchers.
 	watcherMu sync.Mutex
 
+	// drafts is the per-chat registry of the lock that serialises
+	// the commands touching the chat's issue drafts: /gtw plan,
+	// /gtw new and /gtw update. They do not touch the working
+	// tree, so they take this lock instead of the run lock — a
+	// slow /gtw commit in chat A must not hold the drafts of chat
+	// B. Entries are never freed, like the run locks.
+	drafts sync.Map // map[chatID]*sync.Mutex
+
 	// records holds the last run's memory per chat + subcommand —
 	// the state `/gtw commit --continue` and `/gtw pr --continue`
 	// pick up.
@@ -143,6 +151,24 @@ func (m *Manager) runLockFor(chatID string) *sync.Mutex {
 	// separate Load needed.
 	mu := &sync.Mutex{}
 	actual, _ := m.runs.LoadOrStore(chatID, mu)
+	return actual.(*sync.Mutex)
+}
+
+// --- draft lock (per-chat serialisation) ---
+
+// draftLockFor returns the per-chat mutex that serialises the
+// commands touching the chat's issue drafts and its revision
+// marker. The drafts are shared state: /gtw update empties the
+// directory /gtw new -y reads, and two publishes would open the
+// same issues twice.
+//
+// chatID == "" returns nil, so a caller can no-op safely.
+func (m *Manager) draftLockFor(chatID string) *sync.Mutex {
+	if chatID == "" {
+		return nil
+	}
+	mu := &sync.Mutex{}
+	actual, _ := m.drafts.LoadOrStore(chatID, mu)
 	return actual.(*sync.Mutex)
 }
 

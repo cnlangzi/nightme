@@ -55,6 +55,12 @@ func issueEditRepository(ctx context.Context, cwd string, deps HandlerDeps) (Git
 // runIssueUpdate is /gtw update: the draft phase without -y, the
 // publish phase with it.
 func (f *Factory) runIssueUpdate(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput) *command.SlashOutput {
+	// The drafts and the marker are the chat's: /gtw new touches
+	// the same directory.
+	if mu := f.mgr.draftLockFor(input.ChatID); mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	tail, line := gtwTail(input)
 	yes := isYesFlag(line) && strings.TrimSpace(tail) == line
 	if strings.TrimSpace(tail) != "" && !yes {
@@ -110,6 +116,11 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 	if err := resetIssueDrafts(draftDir); err != nil {
 		return issueEditFailure(ctx, http.StatusInternalServerError, "prepare the issue draft directory: "+err.Error())
 	}
+	// The drafts of this round revise the issue the marker names.
+	marker.Drafts = DraftsRevision
+	if err := writeIssueEditMarker(input.ChatID, marker); err != nil {
+		return issueEditFailure(ctx, http.StatusInternalServerError, "record the issue to revise: "+err.Error())
+	}
 	// The watcher is the chat's: it renders whatever the agent wrote,
 	// whoever asked for it.
 	f.mgr.armDrafts(ctx, cs, input.ChatID, draftDir)
@@ -148,6 +159,13 @@ func (f *Factory) publishIssueUpdate(ctx context.Context, cs *chatsession.ChatSe
 	}
 	if len(set.pending) == 0 {
 		return issueEditFailure(ctx, http.StatusNotFound, "no issue draft to write; run /gtw update and review the draft first")
+	}
+	if marker.Drafts != DraftsRevision {
+		// The drafts were written for new issues, not for a
+		// revision: publishing them over the issue the marker
+		// names would replace it with the wrong content.
+		return issueEditFailure(ctx, http.StatusConflict, "the drafts of this chat are not a revision of "+
+			marker.Repo.issueRef(marker.ID)+"; publish them with /gtw new -y")
 	}
 	if len(set.pending) == 1 {
 		return f.rewriteIssue(ctx, cs, input, draftDir, set.pending[0], marker, repo, provider)
@@ -242,8 +260,13 @@ func (f *Factory) splitIssue(
 		}
 		rel.created = append(rel.created, r)
 	}
-	if err := deleteIssueEditMarker(input.ChatID); err != nil {
-		slog.Default().Warn("gtw: remove the issue marker", "err", err)
+	// The marker survives a run that stopped early: the drafts that
+	// are still on disk are published by a later /gtw update -y,
+	// which needs the target they revise.
+	if oc.Success {
+		if err := deleteIssueEditMarker(input.ChatID); err != nil {
+			slog.Default().Warn("gtw: remove the issue marker", "err", err)
+		}
 	}
 	card = rel.card(card)
 	card = strings.TrimRight(card, "\n") + "\n"

@@ -123,6 +123,10 @@ type issueEditMarker struct {
 	// is drafted by that same session, so the drafts the user
 	// reviews come from the conversation that produced them.
 	ASID string `json:"as_id"`
+	// URL is where the issue lives, read when the draft was made.
+	// The reply names it, the way /gtw new -y names the issues it
+	// opened.
+	URL string `json:"url,omitempty"`
 	// Drafts says what the chat's current draft set is. It is
 	// "revision" when /gtw update drafted them for this issue, and
 	// empty when they are drafts for new issues: the target

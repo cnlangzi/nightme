@@ -113,6 +113,7 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 	// The drafts of this round revise the issue the marker names.
 	marker.Drafts = DraftsRevision
 	marker.ASID = as.ID
+	marker.URL = issue.URL
 	if err := writeIssueEditMarker(input.ChatID, marker); err != nil {
 		return issueEditFailure(ctx, http.StatusInternalServerError, "record the issue to revise: "+err.Error())
 	}
@@ -243,24 +244,29 @@ func (f *Factory) rewriteIssue(
 	if err := deleteIssueEditMarker(input.ChatID); err != nil {
 		slog.Default().Warn("gtw: remove the issue marker", "err", err)
 	}
+	card := renderIssueCard("updated", repo.Owner, repo.Name, &Issue{
+		ID:    marker.ID,
+		Title: title,
+		URL:   marker.URL,
+	}, issueDeps{})
 	reportOutcome(ctx, outcome.Outcome{
 		Success:    true,
 		Status:     http.StatusOK,
 		StatusText: "the issue was updated",
 		Data:       map[string]string{KeyRepo: repo.Owner + "/" + repo.Name},
 	})
-	return &command.SlashOutput{Consumed: true, Reply: "✅ Updated " + marker.Repo.issueRef(marker.ID)}
+	reply(ctx, cs.Emitter(), input.ChatID, input.MessageID, card)
+	return &command.SlashOutput{Consumed: true}
 }
 
 // splitIssue opens the drafts as new issues and retires the old one:
 // the new issues take over the work, the platform's relation records
 // what the old one waited for, and the old one is closed.
 //
-// The old issue is closed before the relation is written: GitLab
-// refuses to close an issue that an open issue blocks, so the
-// relation would make the close fail. The new issues' bodies name
-// the old one, so the link survives even where the platform refuses
-// the relation.
+// The close comes before the relations: GitLab refuses to close an
+// issue that an open issue blocks, so the relation would make the
+// close fail. The new issues' bodies name the old one, so the link
+// survives even where the platform refuses the relation.
 func (f *Factory) splitIssue(
 	ctx context.Context,
 	cs *chatsession.ChatSession,
@@ -279,27 +285,17 @@ func (f *Factory) splitIssue(
 		labelWarning = labelCheckWarning(repo.Owner, repo.Name, cerr)
 	}
 	cached := func() (GitProvider, string, string, error) { return provider, repo.Owner, repo.Name, nil }
-	card, oc, opened := createIssuesFromDrafts(ctx, draftDir, cached, fmt.Sprintf("#%d", marker.ID))
+	// The run opens the new issues and closes the old one: the card it
+	// renders is the one of /gtw new -y, with the row of the closed
+	// issue among the others.
+	card, oc, opened := createIssuesFromDrafts(ctx, draftDir, cached, marker.ID)
 
-	// The old issue is closed once the new ones exist. A run that
-	// stopped halfway leaves it open: the work is not all published
-	// yet, and closing it would drop what is still missing.
-	closed := false
-	if oc.Success {
-		if err := provider.CloseIssue(ctx, repo.Owner, repo.Name, marker.ID); err != nil {
-			slog.Default().Warn("gtw: close the superseded issue", "err", err)
-		} else {
-			closed = true
-		}
-	}
 	var rel issueDeps
 	for _, issue := range opened {
 		r := issueRelation{dependent: marker.ID, blocker: issue.ID}
 		if err := provider.AddBlockedBy(ctx, repo.Owner, repo.Name, marker.ID, issue.ID); err != nil {
 			rel.failures = append(rel.failures, issueRelationFailure{relation: r, reason: err.Error()})
-			continue
 		}
-		rel.created = append(rel.created, r)
 	}
 	// The marker survives a run that stopped early: the drafts that
 	// are still on disk are published by a later /gtw update -y,
@@ -309,15 +305,7 @@ func (f *Factory) splitIssue(
 			slog.Default().Warn("gtw: remove the issue marker", "err", err)
 		}
 	}
-	card = rel.card(card)
-	card = strings.TrimRight(card, "\n") + "\n"
-	if closed {
-		card += fmt.Sprintf("→ #%d closed as superseded\n", marker.ID)
-	}
-	if v := rel.relationsLine(); v != "" {
-		card += "→ supersedes: " + v + "\n"
-	}
-	text := prependWarning(card, labelWarning)
+	text := prependWarning(rel.card(card), labelWarning)
 	reportOutcome(ctx, oc)
 	reply(ctx, cs.Emitter(), input.ChatID, input.MessageID, text)
 	return &command.SlashOutput{Consumed: true}

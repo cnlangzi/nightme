@@ -165,9 +165,12 @@ func TestFactory_UpdateNamesTheIssue(t *testing.T) {
 	}
 	writeDrafts(t, rig.draftDir(t), "01.md", "# Revised title\n\nRevised body\n")
 	endIssueEditTurn(t, rig, "draft")
-	reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
-	if !strings.Contains(reply, "Updated github.com/o/r#42") {
-		t.Fatalf("confirm reply = %q", reply)
+	issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	// The card goes to the chat, the way /gtw new -y reports what it
+	// opened.
+	card := rig.ch.lastText()
+	if !strings.Contains(card, "Issue #42 updated") {
+		t.Fatalf("the card of the run = %q", card)
 	}
 }
 
@@ -248,9 +251,22 @@ func TestFactory_UpdateConfirmRewritesTheIssue(t *testing.T) {
 	planIssueRevision(t, rig)
 	draftRevision(t, rig, "01.md", "# Revised title\n\nRevised body\n")
 
-	reply := issueEditCommand(t, rig, "confirm", "/gtw update -y")
-	if !strings.Contains(reply, "✅ Updated github.com/o/r#42") {
-		t.Fatalf("confirm reply = %q", reply)
+	issueEditCommand(t, rig, "confirm", "/gtw update -y")
+	// The card is the one of /gtw new -y: the same rows, the same
+	// closing hint.
+	card := rig.ch.lastText()
+	for _, want := range []string{
+		"✅ Issue #42 updated",
+		"→ title: Revised title",
+		"→ repo:  o/r",
+		"↳ `/gtw fix 42` to assess it · or `/gtw fix 42 -y` to implement directly",
+	} {
+		if !strings.Contains(card, want) {
+			t.Errorf("the card of the run is missing %q: %s", want, card)
+		}
+	}
+	if !strings.HasSuffix(card, "↳ `/gtw fix 42` to assess it · or `/gtw fix 42 -y` to implement directly") {
+		t.Errorf("the card of the run does not end with its hint: %s", card)
 	}
 	writes := rig.prov.CallsByMethod("UpdateIssue")
 	if len(writes) != 1 {
@@ -282,6 +298,55 @@ func TestFactory_UpdateConfirmRewritesTheIssue(t *testing.T) {
 	}
 }
 
+// TestFactory_UpdateCardHasTheShapeOfTheNewCard — the card of
+// /gtw update -y is the card of /gtw new -y: the same parts in the
+// same order.
+func TestFactory_UpdateCardHasTheShapeOfTheNewCard(t *testing.T) {
+	newRig := newMaterialRig(t, "card-shape-new")
+	newRig.prov.SetCreateIssueFunc(func(title, body string) (*Issue, error) {
+		return &Issue{ID: 100, Title: title, Body: body, State: "open", URL: "https://github.com/o/r/issues/100"}, nil
+	})
+	if reply := issueEditCommand(t, newRig, "draft", "/gtw new"); reply != "" {
+		t.Fatal(reply)
+	}
+	writeDrafts(t, newRig.draftDir(t), "01.md", "# One\n\nBody\n")
+	endIssueEditTurn(t, newRig, "draft")
+	issueEditCommand(t, newRig, "confirm", "/gtw new -y")
+
+	updateRig := newMaterialRig(t, "card-shape-update")
+	planIssueRevision(t, updateRig)
+	updateRig.prov.SetIssue(42, &Issue{ID: 42, Title: "Original title", Body: "Background\nOriginal body\n", State: "open", URL: "https://github.com/o/r/issues/42"})
+	draftRevision(t, updateRig, "01.md", "# One\n\nBody\n")
+	issueEditCommand(t, updateRig, "confirm", "/gtw update -y")
+
+	got := cardShape(updateRig.ch.lastText())
+	want := cardShape(newRig.ch.lastText())
+	if !slices.Equal(got, want) {
+		t.Errorf("the card of update -y is %v, the card of new -y is %v", got, want)
+	}
+}
+
+// cardShape names the parts of a card in order: the header, the rows
+// it carries and its closing hint. Two cards of the same shape read
+// the same way, whatever they carry.
+func cardShape(card string) []string {
+	var shape []string
+	for _, line := range strings.Split(strings.TrimRight(card, "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "✅ Issue #"):
+			shape = append(shape, "issue")
+		case strings.HasPrefix(line, "→ "):
+			name, _, _ := strings.Cut(strings.TrimPrefix(line, "→ "), ":")
+			shape = append(shape, name)
+		case strings.HasPrefix(line, "↳ "):
+			shape = append(shape, "hint")
+		default:
+			shape = append(shape, line)
+		}
+	}
+	return shape
+}
+
 func TestFactory_UpdateConfirmSplitsTheIssue(t *testing.T) {
 	rig := newMaterialRig(t, "update-split")
 	planIssueRevision(t, rig)
@@ -297,11 +362,20 @@ func TestFactory_UpdateConfirmSplitsTheIssue(t *testing.T) {
 	)
 
 	issueEditCommand(t, rig, "confirm", "/gtw update -y")
-	// The card of the run goes to the chat, the way /gtw new -y
-	// reports what it opened.
-	card := allText(rig.ch)
-	if !strings.Contains(card, "closed as superseded") {
-		t.Fatalf("the card of the run does not name the closed issue: %s", card)
+	// The card of the run is the one of /gtw new -y, with the row of
+	// the closed issue among the others.
+	card := rig.ch.lastText()
+	for _, want := range []string{
+		"✅ 2 issues opened",
+		"→ closed: #42 (superseded by #100, #101)",
+		"↳ `/gtw fix <id>` to assess one · or `/gtw fix <id> -y` to implement it directly",
+	} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("the card of the run is missing %q: %s", want, card)
+		}
+	}
+	if !strings.Contains(card, "→ closed: #42 (superseded by #100, #101)\n↳ ") {
+		t.Errorf("the closed issue does not sit among the rows of the card: %s", card)
 	}
 	creates := rig.prov.CallsByMethod("CreateIssue")
 	if len(creates) != 2 {
@@ -321,6 +395,20 @@ func TestFactory_UpdateConfirmSplitsTheIssue(t *testing.T) {
 	closes := rig.prov.CallsByMethod("CloseIssue")
 	if len(closes) != 1 || closes[0].ID != 42 {
 		t.Fatalf("closes = %+v", closes)
+	}
+	// The close comes before the relations: GitLab refuses to close an
+	// issue that an open issue blocks.
+	closedAt, relationAt := -1, -1
+	for i, call := range rig.prov.Calls() {
+		if call.Method == "CloseIssue" && closedAt < 0 {
+			closedAt = i
+		}
+		if call.Method == "AddBlockedBy" && relationAt < 0 {
+			relationAt = i
+		}
+	}
+	if closedAt < 0 || relationAt < 0 || closedAt > relationAt {
+		t.Errorf("the close came at %d, the first relation at %d", closedAt, relationAt)
 	}
 	if writes := rig.prov.CallsByMethod("UpdateIssue"); len(writes) != 0 {
 		t.Errorf("a split rewrote the old issue: %+v", writes)

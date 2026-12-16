@@ -272,7 +272,7 @@ func RunNewCreate(
 		}
 		return prov, repo.Owner, repo.Name, nil
 	}
-	card, outcome, _ := createIssuesFromDrafts(ctx, draftDir, resolve, "")
+	card, outcome, _ := createIssuesFromDrafts(ctx, draftDir, resolve, 0)
 	// The drafts are published: whatever revision the chat had
 	// selected is void now.
 	if err := deleteIssueEditMarker(chatID); err != nil {
@@ -310,9 +310,12 @@ type issueDraftSet struct {
 // the run also writes the platform's own relations: the referenced
 // issue blocks the referencing one.
 //
-// supersedes names the issue the new ones replace ("#12"). It is
-// empty for a plain archive run.
-func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (GitProvider, string, string, error), supersedes string) (string, outcome.Outcome, []*Issue) {
+// supersedes names the issue the new ones replace. It is zero for a
+// plain archive run. When the run replaces an issue, that issue is
+// retired once the new ones exist: it is closed, and the card names
+// it. A run that stopped halfway leaves it open — the work it
+// carried is not dropped while the new ones are missing.
+func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (GitProvider, string, string, error), supersedes int) (string, outcome.Outcome, []*Issue) {
 	set, err := loadIssueDrafts(dir)
 	if err != nil {
 		return fmt.Sprintf("❌ read issue drafts %s: %v", dir, err),
@@ -345,10 +348,14 @@ func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (Git
 	numbers := maps.Clone(set.created)
 	opened := make([]*Issue, 0, len(set.pending))
 	var deps issueDeps
+	supersedesRef := ""
+	if supersedes != 0 {
+		supersedesRef = fmt.Sprintf("#%d", supersedes)
+	}
 	for _, d := range set.pending {
 		kept := len(set.pending) - len(opened)
 		title, body, _ := parseIssueDraft(resolveIssueRefs(d.raw, numbers))
-		issue, err := provider.CreateIssue(ctx, owner, repo, title, appendIssueFooter(body, supersedes))
+		issue, err := provider.CreateIssue(ctx, owner, repo, title, appendIssueFooter(body, supersedesRef))
 		if err != nil {
 			return deps.card(renderIssueCreateFailure(owner, repo, opened, "create issue from "+d.name(), err, dir, kept, deps)),
 				issueCreateOutcome(opened, owner, repo, kept, err, deps), opened
@@ -366,11 +373,22 @@ func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (Git
 				issueCreateOutcome(opened, owner, repo, kept-1, recordErr, deps), opened
 		}
 	}
+	// The issue the new ones replace is retired once they exist: the
+	// close comes before the relations the caller writes, because
+	// GitLab refuses to close an issue that an open issue blocks.
+	closed := 0
+	if supersedes != 0 {
+		if err := provider.CloseIssue(ctx, owner, repo, supersedes); err != nil {
+			slog.Default().Warn("gtw: close the superseded issue", "err", err)
+		} else {
+			closed = supersedes
+		}
+	}
 	if len(opened) == 1 {
-		return deps.card(renderIssueOpenedCard(owner, repo, opened[0], deps)),
+		return deps.card(renderIssueCard("opened", owner, repo, opened[0], deps)),
 			issueCreateOutcome(opened, owner, repo, 0, nil, deps), opened
 	}
-	return deps.card(renderIssuesOpenedCard(owner, repo, opened, deps)),
+	return deps.card(renderIssuesOpenedCard(owner, repo, opened, deps, closed)),
 		issueCreateOutcome(opened, owner, repo, 0, nil, deps), opened
 }
 
@@ -606,6 +624,16 @@ func joinIssueNumbers(created map[string]int) string {
 	return strings.Join(parts, ", ")
 }
 
+// issueRefs names the issues in the order they were opened:
+// "#100, #101".
+func issueRefs(issues []*Issue) string {
+	parts := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		parts = append(parts, fmt.Sprintf("#%d", issue.ID))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // parseIssueDraft splits a draft into title and body. The first
 // non-blank line must be a level-1 heading (`# <title>`); the rest
 // of the file is the issue body.
@@ -628,9 +656,13 @@ func parseIssueDraft(raw string) (title, body string, err error) {
 	return title, body + "\n", nil
 }
 
-func renderIssueOpenedCard(owner, repo string, issue *Issue, deps issueDeps) string {
+// renderIssueCard reports one issue in the shape the issue cards
+// use: the header naming what happened to it, the title, repository
+// and url rows, and the closing hint. The verb is what the run did to
+// the issue — "opened", "updated".
+func renderIssueCard(verb, owner, repo string, issue *Issue, deps issueDeps) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "✅ Issue #%d opened\n", issue.ID)
+	fmt.Fprintf(&sb, "✅ Issue #%d %s\n", issue.ID, verb)
 	fmt.Fprintf(&sb, "→ title: %s\n", issue.Title)
 	fmt.Fprintf(&sb, "→ repo:  %s/%s\n", owner, repo)
 	if issue.URL != "" {
@@ -643,10 +675,16 @@ func renderIssueOpenedCard(owner, repo string, issue *Issue, deps issueDeps) str
 	return sb.String()
 }
 
-func renderIssuesOpenedCard(owner, repo string, issues []*Issue, deps issueDeps) string {
+// renderIssuesOpenedCard reports the issues a run opened: one row
+// each, the relations among them, the issue the run retired, and the
+// closing hint.
+func renderIssuesOpenedCard(owner, repo string, issues []*Issue, deps issueDeps, closed int) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "✅ %d issues opened\n", len(issues))
 	rows := issueRows(owner, repo, issues)
+	if closed != 0 {
+		rows = append(rows, [2]string{"closed", fmt.Sprintf("#%d (superseded by %s)", closed, issueRefs(issues))})
+	}
 	if v := deps.relationsLine(); v != "" {
 		rows = append(rows, [2]string{"deps", v})
 	}

@@ -195,7 +195,7 @@ func (f *Factory) runIssuePlan(ctx context.Context, cs *chatsession.ChatSession,
 		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
 	}
 	cwd := cs.SelectedCwd()
-	provider, repo, err := issueEditRepository(ctx, cwd, f.deps)
+	provider, repo, err := issueProvider(ctx, cwd, f.deps)
 	if err != nil {
 		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
 	}

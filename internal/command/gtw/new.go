@@ -165,59 +165,73 @@ func RunNewDraft(
 			"❌ Not in a git repository. Run /cwd <inside a repo> first.",
 			command.FailedOutcome(http.StatusBadRequest, "the workspace is not inside a git repository")), nil
 	}
-	// The provider's CLI runs in the workspace's own directory —
-	// the same one the context names, so the two cannot drift.
-	providerCtx := Context{RepoRoot: repoRoot, Worktree: cwd}
-	if _, _, _, err := resolveProvider(ctx, providerCtx, deps, providerCtx.Worktree); err != nil {
+	if _, _, err := issueProvider(ctx, cwd, deps); err != nil {
 		return replyOutcome(ctx, cs.Emitter(), chatID, messageID, "❌ "+err.Error(),
 			command.FailedOutcome(http.StatusServiceUnavailable, "the git host could not be resolved")), nil
-	}
-
-	draftDir, err := issueDraftDir(chatID)
-	if err != nil {
-		return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
-			fmt.Sprintf("❌ prepare issue drafts: %v", err),
-			command.FailedOutcome(http.StatusInternalServerError, "the draft directory could not be prepared")), nil
-	}
-	if err := resetIssueDrafts(draftDir); err != nil {
-		return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
-			fmt.Sprintf("❌ prepare issue drafts: %v", err),
-			command.FailedOutcome(http.StatusInternalServerError, "the draft directory could not be prepared")), nil
 	}
 
 	// The drafts of this round are drafts for new issues: the
 	// revision target of the chat survives, but these drafts must
 	// not overwrite it.
-	if marker, err := readIssueEditMarker(chatID); err == nil && marker.Drafts != "" {
-		marker.Drafts = ""
-		if err := writeIssueEditMarker(chatID, marker); err != nil {
-			slog.Default().Warn("gtw: record the issue marker", "err", err)
-		}
+	if err := markIssueDrafts(chatID, ""); err != nil && !errors.Is(err, ErrNoIssueSelected) {
+		slog.Default().Warn("gtw: record the issue marker", "err", err)
 	}
 
-	// Arm the draft watcher as the last step before the dispatch:
-	// the subscription must be in place before the turn that writes
-	// the drafts can end, and arming only after every precheck
-	// passed keeps a failed run from replacing the previous
-	// watcher.
-	mgr.armDrafts(ctx, cs, chatID, draftDir)
-
 	lang := resolveLanguage(ctx, cfg, cwd, deps.Git)
-	blocks := []agent.ContentBlock{{Type: agent.ContentText, Text: renderNewIssuePrompt(draftDir, lang, material)}}
-	if err := dispatchIssueToChatSession(ctx, cs, deps.Now, chatID, messageID, blocks); err != nil {
+	if err := draftIssueSet(ctx, cs, deps, mgr, chatID, messageID,
+		func(draftDir string) string { return renderNewIssuePrompt(draftDir, lang, material) },
+		"the agent was asked to draft the issues",
+		map[string]string{KeyRepoRoot: repoRoot}); err != nil {
 		return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
-			fmt.Sprintf("❌ dispatch to agent: %v\nhint: /gtw new archives the discussion held with the current agent", err),
+			fmt.Sprintf("❌ %v\nhint: /gtw new archives the discussion held with the current agent", err),
 			command.FailedOutcome(http.StatusInternalServerError, "the draft request did not reach the agent")), nil
+	}
+	return &Result{Consumed: true}, nil
+}
+
+// draftIssueSet is the work both draft flows share: the chat's
+// draft directory is emptied, the watcher that renders what the
+// agent writes is armed, and the prompt is dispatched into the
+// current agent session.
+//
+// prompt builds the task from the draft directory — the agent has
+// to write into it, so the path travels with the task.
+//
+// The watcher is armed as the last step before the dispatch: the
+// subscription must be in place before the turn that writes the
+// drafts can end, and arming only after every precheck passed
+// keeps a failed run from replacing the previous watcher.
+func draftIssueSet(
+	ctx context.Context,
+	cs *chatsession.ChatSession,
+	deps HandlerDeps,
+	mgr *Manager,
+	chatID, messageID string,
+	prompt func(draftDir string) string,
+	statusText string,
+	data map[string]string,
+) error {
+	draftDir, err := issueDraftDir(chatID)
+	if err != nil {
+		return fmt.Errorf("prepare issue drafts: %w", err)
+	}
+	if err := resetIssueDrafts(draftDir); err != nil {
+		return fmt.Errorf("prepare issue drafts: %w", err)
+	}
+	mgr.armDrafts(ctx, cs, chatID, draftDir)
+	blocks := []agent.ContentBlock{{Type: agent.ContentText, Text: prompt(draftDir)}}
+	if err := dispatchIssueToChatSession(ctx, cs, deps.Now, chatID, messageID, blocks); err != nil {
+		return fmt.Errorf("dispatch to agent: %w", err)
 	}
 	// The prompt is queued — the agent's own turn verdict merges
 	// into this outcome when the turn ends.
 	reportOutcome(ctx, outcome.Outcome{
 		Success:    true,
 		Status:     http.StatusOK,
-		StatusText: "the agent was asked to draft the issues",
-		Data:       map[string]string{KeyRepoRoot: repoRoot},
+		StatusText: statusText,
+		Data:       data,
 	})
-	return &Result{Consumed: true}, nil
+	return nil
 }
 
 // RunNewCreate is the second half of /gtw new: after the user has
@@ -238,12 +252,6 @@ func RunNewCreate(
 			command.FailedOutcome(http.StatusInternalServerError, "the draft directory could not be located")), nil
 	}
 	cwd := cs.SelectedCwd()
-	repoRoot, err := RepoRoot(ctx, cwd, deps.Git)
-	if err != nil {
-		return replyOutcome(ctx, cs.Emitter(), chatID, messageID,
-			"❌ Not in a git repository. Run /cwd <inside a repo> first.",
-			command.FailedOutcome(http.StatusBadRequest, "the workspace is not inside a git repository")), nil
-	}
 	// The label catalog is verified before the issues are created,
 	// so the repository keeps the gtw labels /gtw fix needs. A
 	// failed check only warns: opening an issue does not depend on
@@ -251,20 +259,17 @@ func RunNewCreate(
 	// resolve closure, so it only runs when there is an issue to
 	// create.
 	labelWarning := ""
-	// The provider's CLI runs in the workspace's own directory —
-	// the same one the context names, so the two cannot drift.
-	providerCtx := Context{RepoRoot: repoRoot, Worktree: cwd}
 	resolve := func() (GitProvider, string, string, error) {
-		prov, owner, repo, err := resolveProvider(ctx, providerCtx, deps, providerCtx.Worktree)
+		prov, repo, err := issueProvider(ctx, cwd, deps)
 		if err != nil {
 			return nil, "", "", err
 		}
-		if _, cerr := ensureRepoLabels(ctx, deps, prov, owner, repo); cerr != nil {
-			labelWarning = labelCheckWarning(owner, repo, cerr)
+		if _, cerr := ensureRepoLabels(ctx, deps, prov, repo.Owner, repo.Name); cerr != nil {
+			labelWarning = labelCheckWarning(repo.Owner, repo.Name, cerr)
 		}
-		return prov, owner, repo, nil
+		return prov, repo.Owner, repo.Name, nil
 	}
-	card, outcome := createIssuesFromDrafts(ctx, draftDir, resolve, "")
+	card, outcome, _ := createIssuesFromDrafts(ctx, draftDir, resolve, "")
 	// The drafts are published: whatever revision the chat had
 	// selected is void now.
 	if err := deleteIssueEditMarker(chatID); err != nil {
@@ -304,11 +309,11 @@ type issueDraftSet struct {
 //
 // supersedes names the issue the new ones replace ("#12"). It is
 // empty for a plain archive run.
-func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (GitProvider, string, string, error), supersedes string) (string, outcome.Outcome) {
+func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (GitProvider, string, string, error), supersedes string) (string, outcome.Outcome, []*Issue) {
 	set, err := loadIssueDrafts(dir)
 	if err != nil {
 		return fmt.Sprintf("❌ read issue drafts %s: %v", dir, err),
-			command.FailedOutcome(http.StatusInternalServerError, "the issue drafts could not be read")
+			command.FailedOutcome(http.StatusInternalServerError, "the issue drafts could not be read"), nil
 	}
 	if len(set.pending) == 0 {
 		if len(set.created) > 0 {
@@ -316,22 +321,22 @@ func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (Git
 					"→ issues: " + joinIssueNumbers(set.created) + "\n" +
 					"↳ `/gtw new` to draft from a new discussion",
 				command.SuccessOutcome("every issue draft is already an issue",
-					map[string]string{KeyIssues: joinIssueNumbers(set.created)})
+					map[string]string{KeyIssues: joinIssueNumbers(set.created)}), nil
 		}
 		return "❌ no issue draft for this chat\n" +
 				"→ drafts: " + dir + "\n" +
 				"↳ if the agent showed drafts in chat, ask it to write them into that directory · otherwise run `/gtw new`",
-			command.FailedOutcome(http.StatusNotFound, "the chat has no issue draft")
+			command.FailedOutcome(http.StatusNotFound, "the chat has no issue draft"), nil
 	}
 	if err := validateIssueDrafts(set); err != nil {
 		return fmt.Sprintf("❌ invalid issue draft %v\n→ drafts: %s\n↳ ask the agent to fix the draft, then `/gtw new -y` again", err, dir),
-			command.FailedOutcome(http.StatusBadRequest, "an issue draft is not usable")
+			command.FailedOutcome(http.StatusBadRequest, "an issue draft is not usable"), nil
 	}
 
 	provider, owner, repo, err := resolve()
 	if err != nil {
 		return "❌ " + err.Error(),
-			command.FailedOutcome(http.StatusServiceUnavailable, "the git host could not be resolved")
+			command.FailedOutcome(http.StatusServiceUnavailable, "the git host could not be resolved"), nil
 	}
 
 	numbers := maps.Clone(set.created)
@@ -343,7 +348,7 @@ func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (Git
 		issue, err := provider.CreateIssue(ctx, owner, repo, title, appendIssueFooter(body, supersedes))
 		if err != nil {
 			return deps.card(renderIssueCreateFailure(owner, repo, opened, "create issue from "+d.name(), err, dir, kept, deps)),
-				issueCreateOutcome(opened, owner, repo, kept, err, deps)
+				issueCreateOutcome(opened, owner, repo, kept, err, deps), opened
 		}
 		opened = append(opened, issue)
 		numbers[d.key] = issue.ID
@@ -355,15 +360,15 @@ func createIssuesFromDrafts(ctx context.Context, dir string, resolve func() (Git
 		deps.addRelations(ctx, provider, owner, repo, issue.ID, d.raw, numbers)
 		if recordErr != nil {
 			return deps.card(renderIssueCreateFailure(owner, repo, opened, fmt.Sprintf("record #%d for %s", issue.ID, d.name()), recordErr, dir, kept-1, deps)),
-				issueCreateOutcome(opened, owner, repo, kept-1, recordErr, deps)
+				issueCreateOutcome(opened, owner, repo, kept-1, recordErr, deps), opened
 		}
 	}
 	if len(opened) == 1 {
 		return deps.card(renderIssueOpenedCard(owner, repo, opened[0], deps)),
-			issueCreateOutcome(opened, owner, repo, 0, nil, deps)
+			issueCreateOutcome(opened, owner, repo, 0, nil, deps), opened
 	}
 	return deps.card(renderIssuesOpenedCard(owner, repo, opened, deps)),
-		issueCreateOutcome(opened, owner, repo, 0, nil, deps)
+		issueCreateOutcome(opened, owner, repo, 0, nil, deps), opened
 }
 
 // issueCreateOutcome is the outcome of one /gtw new -y run: the

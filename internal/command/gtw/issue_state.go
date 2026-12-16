@@ -15,6 +15,7 @@ package gtw
 // when the revision is published or when a new plan replaces it.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -79,6 +80,37 @@ func (r issueRepo) matches(other issueRepo) bool {
 		return strings.EqualFold(r.Owner, other.Owner) && strings.EqualFold(r.Name, other.Name)
 	}
 	return r.Owner == other.Owner && r.Name == other.Name
+}
+
+// issueProvider resolves the git host of the chat's workspace: the
+// provider and the repository it speaks for.
+func issueProvider(ctx context.Context, cwd string, deps HandlerDeps) (GitProvider, issueRepo, error) {
+	root, err := RepoRoot(ctx, cwd, deps.Git)
+	if err != nil {
+		return nil, issueRepo{}, errors.New("not in a git repository; run /cwd <inside a repo> first")
+	}
+	provider, owner, repo, err := resolveProvider(ctx, Context{RepoRoot: root, Worktree: cwd}, deps, cwd)
+	if err != nil {
+		return nil, issueRepo{}, err
+	}
+	return provider, issueRepo{
+		Kind:  provider.Kind(),
+		Host:  provider.Host(),
+		Owner: owner,
+		Name:  repo,
+	}, nil
+}
+
+// markIssueDrafts records what the chat's current draft set is: a
+// revision of the marked issue, or drafts for new issues. The target
+// itself survives either way.
+func markIssueDrafts(chatID string, drafts string) error {
+	marker, err := readIssueEditMarker(chatID)
+	if err != nil {
+		return err
+	}
+	marker.Drafts = drafts
+	return writeIssueEditMarker(chatID, marker)
 }
 
 // issueEditMarker is the revision target of a chat: the issue

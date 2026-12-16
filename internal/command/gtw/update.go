@@ -20,36 +20,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net/http"
-	"slices"
 	"strings"
 
-	"github.com/cnlangzi/nightme/internal/agent"
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/command"
 	"github.com/cnlangzi/nightme/pkg/outcome"
 )
 
 const updateIssueUsage = "/gtw update [-y|--yes]"
-
-// issueEditRepository resolves the provider of the chat's repository.
-func issueEditRepository(ctx context.Context, cwd string, deps HandlerDeps) (GitProvider, issueRepo, error) {
-	root, err := RepoRoot(ctx, cwd, deps.Git)
-	if err != nil {
-		return nil, issueRepo{}, errors.New("not in a git repository; run /cwd <inside a repo> first")
-	}
-	provider, owner, repo, err := resolveProvider(ctx, Context{RepoRoot: root, Worktree: cwd}, deps, cwd)
-	if err != nil {
-		return nil, issueRepo{}, err
-	}
-	return provider, issueRepo{
-		Kind:  provider.Kind(),
-		Host:  provider.Host(),
-		Owner: owner,
-		Name:  repo,
-	}, nil
-}
 
 // runIssueUpdate is /gtw update: the draft phase without -y, the
 // publish phase with it.
@@ -97,7 +76,7 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 		return issueEditFailure(ctx, http.StatusConflict, "return to the agent session that discussed this issue, or run /gtw plan -i again")
 	}
 	cwd := cs.SelectedCwd()
-	provider, repo, err := issueEditRepository(ctx, cwd, f.deps)
+	provider, repo, err := issueProvider(ctx, cwd, f.deps)
 	if err != nil {
 		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
 	}
@@ -108,30 +87,16 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 	if err != nil {
 		return issueEditFailure(ctx, issueLookupStatus(err), fmt.Sprintf("read %s: %v", marker.Repo.issueRef(marker.ID), err))
 	}
-	draftDir, err := issueDraftDir(input.ChatID)
-	if err != nil {
-		return issueEditFailure(ctx, http.StatusInternalServerError, "prepare the issue draft directory: "+err.Error())
-	}
-	if err := resetIssueDrafts(draftDir); err != nil {
-		return issueEditFailure(ctx, http.StatusInternalServerError, "prepare the issue draft directory: "+err.Error())
-	}
 	// The drafts of this round revise the issue the marker names.
-	marker.Drafts = DraftsRevision
-	if err := writeIssueEditMarker(input.ChatID, marker); err != nil {
+	if err := markIssueDrafts(input.ChatID, DraftsRevision); err != nil {
 		return issueEditFailure(ctx, http.StatusInternalServerError, "record the issue to revise: "+err.Error())
 	}
-	// The watcher is the chat's: it renders whatever the agent wrote,
-	// whoever asked for it.
-	f.mgr.armDrafts(ctx, cs, input.ChatID, draftDir)
-	blocks := []agent.ContentBlock{{Type: agent.ContentText, Text: renderIssueEditPrompt(marker.Repo.issueRef(marker.ID), draftDir, issue)}}
-	if err := dispatchIssueToChatSession(ctx, cs, f.deps.Now, input.ChatID, input.MessageID, blocks); err != nil {
-		return issueEditFailure(ctx, http.StatusInternalServerError, "dispatch to agent: "+err.Error())
+	ref := marker.Repo.issueRef(marker.ID)
+	if err := draftIssueSet(ctx, cs, f.deps, f.mgr, input.ChatID, input.MessageID,
+		func(draftDir string) string { return renderIssueEditPrompt(ref, draftDir, issue) },
+		"the agent was asked to draft the issue revision", nil); err != nil {
+		return issueEditFailure(ctx, http.StatusInternalServerError, err.Error())
 	}
-	reportOutcome(ctx, outcome.Outcome{
-		Success:    true,
-		Status:     http.StatusOK,
-		StatusText: "the agent was asked to draft the issue revision",
-	})
 	return &command.SlashOutput{Consumed: true}
 }
 
@@ -141,7 +106,7 @@ func (f *Factory) draftIssueUpdate(ctx context.Context, cs *chatsession.ChatSess
 // the old one, and the old one is closed.
 func (f *Factory) publishIssueUpdate(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput, marker *issueEditMarker) *command.SlashOutput {
 	cwd := cs.SelectedCwd()
-	provider, repo, err := issueEditRepository(ctx, cwd, f.deps)
+	provider, repo, err := issueProvider(ctx, cwd, f.deps)
 	if err != nil {
 		return issueEditFailure(ctx, http.StatusBadRequest, err.Error())
 	}
@@ -235,9 +200,7 @@ func (f *Factory) splitIssue(
 		labelWarning = labelCheckWarning(repo.Owner, repo.Name, cerr)
 	}
 	cached := func() (GitProvider, string, string, error) { return provider, repo.Owner, repo.Name, nil }
-	card, oc := createIssuesFromDrafts(ctx, draftDir, cached, fmt.Sprintf("#%d", marker.ID))
-	// The created records name the issues this run opened.
-	opened := createdIssueNumbers(draftDir)
+	card, oc, opened := createIssuesFromDrafts(ctx, draftDir, cached, fmt.Sprintf("#%d", marker.ID))
 
 	// The old issue is closed once the new ones exist. A run that
 	// stopped halfway leaves it open: the work is not all published
@@ -251,9 +214,9 @@ func (f *Factory) splitIssue(
 		}
 	}
 	var rel issueDeps
-	for _, id := range opened {
-		r := issueRelation{dependent: marker.ID, blocker: id}
-		if err := provider.AddBlockedBy(ctx, repo.Owner, repo.Name, marker.ID, id); err != nil {
+	for _, issue := range opened {
+		r := issueRelation{dependent: marker.ID, blocker: issue.ID}
+		if err := provider.AddBlockedBy(ctx, repo.Owner, repo.Name, marker.ID, issue.ID); err != nil {
 			rel.failures = append(rel.failures, issueRelationFailure{relation: r, reason: err.Error()})
 			continue
 		}
@@ -279,23 +242,6 @@ func (f *Factory) splitIssue(
 	reportOutcome(ctx, oc)
 	reply(ctx, cs.Emitter(), input.ChatID, input.MessageID, text)
 	return &command.SlashOutput{Consumed: true}
-}
-
-// createdIssueNumbers reads the issue numbers a publish run opened,
-// in the order the drafts were published. The created records are the
-// only trace of them: a draft that was published is gone from the
-// directory.
-func createdIssueNumbers(dir string) []int {
-	set, err := loadIssueDrafts(dir)
-	if err != nil {
-		return nil
-	}
-	keys := slices.Sorted(maps.Keys(set.created))
-	ids := make([]int, 0, len(keys))
-	for _, key := range keys {
-		ids = append(ids, set.created[key])
-	}
-	return ids
 }
 
 // renderIssueEditPrompt fills the prompt the agent drafts the

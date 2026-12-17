@@ -753,7 +753,7 @@ const maxPathComponentBytes = 255
 //
 //  1. The branch name fits a single path component
 //     (maxPathComponentBytes). Two tiers, on purpose: the
-//     derivation caps what it produces at maxBranchBytes (128),
+//     derivation caps what it produces at maxBranchBytes (100),
 //     and this check allows up to the 255 bytes a filesystem
 //     component holds. It fires for a branch this package did not
 //     derive — the name becomes a path component right here, and

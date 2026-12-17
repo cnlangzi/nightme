@@ -494,8 +494,8 @@ func TestIntegration_ShortFlagNForLocalFix(t *testing.T) {
 // worktree's admin data in <repo>/.git/worktrees/<branch> and
 // refuses to start when that path is longer than PATH_MAX - 40
 // characters (220 on Windows, where PATH_MAX is 260): "fatal:
-// '$GIT_DIR' too big". A 128-byte branch spends 128 of them plus
-// the 15 characters of ".git\worktrees\", leaving 77 for the
+// '$GIT_DIR' too big". A 100-byte branch spends 100 of them plus
+// the 15 characters of ".git\worktrees\", leaving 105 for the
 // repository path — plenty for a real checkout, not enough for a
 // temp directory named after a long test.
 func TestIntegration_LongLocalBranchNameIsCapped(t *testing.T) {

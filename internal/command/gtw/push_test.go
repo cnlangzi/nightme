@@ -1016,14 +1016,113 @@ func TestCountUnpushed_RealErrorPropagates(t *testing.T) {
 	}
 }
 
+// TestCountUnpushed_SplitsRangeIntoTwoArgvElements pins the argv
+// shape of the unpushed count. The range must not paste the branch
+// name into ONE element twice: a 128-byte name then needs 262
+// bytes, which overruns NAME_MAX — git fails to parse the element,
+// falls back to lstat'ing it as a path, and dies with "failed to
+// stat '…': File name too long".
+func TestCountUnpushed_SplitsRangeIntoTwoArgvElements(t *testing.T) {
+	git := newPushGit()
+	git.on("rev-list", "0", "", nil)
+
+	withCwd(t, t.TempDir())
+	branch := strings.Repeat("b", 128)
+	if _, err := countUnpushed(context.Background(), mustPwd(t), branch, HandlerDeps{Git: git}); err != nil {
+		t.Fatalf("countUnpushed: %v", err)
+	}
+
+	if len(git.calls) != 1 {
+		t.Fatalf("git calls = %d, want 1: %+v", len(git.calls), git.calls)
+	}
+	want := []string{"rev-list", "--count", branch, "--not", branch + "@{u}"}
+	if strings.Join(git.calls[0].args, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("argv = %q, want %q", git.calls[0].args, want)
+	}
+}
+
+// TestListUnpushedCommits_SplitsRangeIntoTwoArgvElements pins the
+// same argv shape for the oneline listing.
+func TestListUnpushedCommits_SplitsRangeIntoTwoArgvElements(t *testing.T) {
+	git := newPushGit()
+	git.on("rev-list", "abc1234 a commit\n", "", nil)
+
+	withCwd(t, t.TempDir())
+	branch := strings.Repeat("b", 128)
+	if _, err := listUnpushedCommits(context.Background(), mustPwd(t), branch, HandlerDeps{Git: git}); err != nil {
+		t.Fatalf("listUnpushedCommits: %v", err)
+	}
+
+	if len(git.calls) != 1 {
+		t.Fatalf("git calls = %d, want 1: %+v", len(git.calls), git.calls)
+	}
+	want := []string{"rev-list", "--oneline", branch, "--not", branch + "@{u}"}
+	if strings.Join(git.calls[0].args, "\x00") != strings.Join(want, "\x00") {
+		t.Errorf("argv = %q, want %q", git.calls[0].args, want)
+	}
+}
+
+// TestRunPush_LongBranchNameKeepsArgvElementsShort covers the
+// whole push flow on a branch at the old 128-byte cap: every argv
+// element gtw builds must stay inside NAME_MAX (255 bytes), or git
+// cannot parse it. The longest shapes are
+// `origin/<default>..origin/<branch>` and
+// `<40-byte SHA>..origin/<branch>`.
+func TestRunPush_LongBranchNameKeepsArgvElementsShort(t *testing.T) {
+	branch := "21-fix-tunnel-yamux-fallback-drops-unclaimed-inbound-streams-" +
+		"relay-bidirectional-stalls-on-full-duplex-tunnel-over-websocket-now"
+	if len(branch) != 128 {
+		t.Fatalf("test branch is %d bytes, want 128", len(branch))
+	}
+	sha := strings.Repeat("a", 40)
+
+	git := newPushGit()
+	git.onArgs(statusCmd, "## "+branch+"...origin/"+branch+" [ahead 1]\n", "", nil)
+	git.onArgs([]string{"rev-parse", "--verify", "origin/" + branch}, sha+"\n", "", nil)
+	git.onSeq("rev-list",
+		pushGitResp{"1", "", nil},
+		pushGitResp{"0", "", nil},
+	)
+	git.on("push", "To origin", "", nil)
+	git.onArgs([]string{"log", "--oneline", sha + "..origin/" + branch},
+		"abc1234 commit 1\n", "", nil)
+
+	withAgent(t)
+	withCwd(t, t.TempDir())
+	writeYml(t, mustPwd(t), Context{
+		Worktree: mustPwd(t),
+		Branch:   branch,
+		RepoRoot: mustPwd(t),
+	})
+
+	cs := newPushChatSession(t)
+	s := captureCh(t, cs)
+	if _, err := dispatchPush(context.Background(), cs,
+		HandlerDeps{Git: git}, "chat", "msg", pushArgs{}); err != nil {
+		t.Fatalf("RunPush: %v", err)
+	}
+
+	if r := s.lastText(); !strings.Contains(r, "✅ pushed 1 commit(s)") {
+		t.Errorf("expected success card, got:\n%s", r)
+	}
+	for _, c := range git.calls {
+		for _, a := range c.args {
+			if len(a) > maxPathComponentBytes {
+				t.Errorf("argv element %q is %d bytes, want <= %d",
+					a, len(a), maxPathComponentBytes)
+			}
+		}
+	}
+}
+
 // TestCountUnpushed_UpstreamConfigured_NotStoredAsRemote —
 // DEFENSIVE hardening for the ghost-upstream stderr shape (issue
 // #235). branch.<name>.merge is configured but
 // refs/remotes/origin/<name> is missing, so older git's
-// `git rev-list branch@{u}..branch` fails with "fatal: upstream
-// branch 'refs/heads/<name>' not stored as a remote-tracking
-// branch". isBenignNoUpstream treats that as a benign "0 unpushed"
-// answer rather than a hard failure.
+// `git rev-list <branch> --not <branch>@{u}` fails with "fatal:
+// upstream branch 'refs/heads/<name>' not stored as a
+// remote-tracking branch". isBenignNoUpstream treats that as a
+// benign "0 unpushed" answer rather than a hard failure.
 //
 // NOTE: this exercises the countUnpushed belt-and-suspenders only.
 // The PRIMARY fix for #235 is at the readiness gate (parseBranchHeader

@@ -81,25 +81,62 @@ func slugify(title string) string {
 //
 // 255 bytes is the hard per-component limit (NAME_MAX on ext4 /
 // APFS); the same limit applies to the loose ref file under
-// .git/refs/heads/ and to .git/worktrees/<branch>/. 128 is half of
-// that, and it still fits every realistic conventional-commit
-// title.
+// .git/refs/heads/ and to .git/worktrees/<branch>/. A derived name
+// is pasted into argv elements git has to parse as well, so it
+// stays well clear of that limit — and a name nobody can read is a
+// name nobody can use. 100 bytes fits every realistic
+// conventional-commit title.
 //
 // On Windows the binding limit is git's own: a worktree's admin
 // directory (<repo>\.git\worktrees\<branch>) must fit in
 // PATH_MAX - 40 characters — 220, with PATH_MAX at 260 — or git
-// dies with "fatal: '$GIT_DIR' too big". A 128-byte branch spends
-// 128 of them plus the 15 characters of ".git\worktrees\", so the
-// repository path has to stay under 77 characters, which covers a
+// dies with "fatal: '$GIT_DIR' too big". A 100-byte branch spends
+// 100 of them plus the 15 characters of ".git\worktrees\", so the
+// repository path has to stay under 105 characters, which covers a
 // normal checkout ("C:\Users\me\dev\repo").
-const maxBranchBytes = 128
+const maxBranchBytes = 100
+
+// maxUsableBranchBytes is the longest branch name gtw can still
+// work with — the technical ceiling, not a product limit.
+//
+// gtw builds argv elements around the branch name; the longest ones
+// are `origin/<default>..origin/<branch>` (16 + len(default) +
+// len(branch)) and `git log <40-byte SHA>..origin/<branch>` (49 +
+// len(branch)). A 200-byte branch keeps the first inside NAME_MAX
+// for a default branch of up to 39 bytes, and the second at 249.
+//
+// Names gtw derives are capped at maxBranchBytes. The extra room
+// is for branches somebody made by hand: gtw cannot rename those,
+// so all it can do is refuse the ones git could not handle.
+const maxUsableBranchBytes = 200
 
 // isASCIIAlnum reports whether b is an ASCII letter or digit.
 func isASCIIAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-// capBranchBytes truncates a derived branch name to maxBranchBytes.
+// truncateSlug cuts a slug down to budget bytes, landing the cut
+// on a word boundary: the LAST dash in the cut wins, so the result
+// ends on a complete word and never with a trailing dash.
+//
+// A slug with no dash at all (one very long word) is cut byte-wise.
+// Its last byte is then an ASCII letter or digit — the slug charset
+// is [a-z0-9-] — so the result still ends on a readable character.
+func truncateSlug(slug string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	if len(slug) <= budget {
+		return slug
+	}
+	cut := slug[:budget]
+	if i := strings.LastIndexByte(cut, '-'); i > 0 {
+		return cut[:i]
+	}
+	return cut
+}
+
+// capBranchBytes truncates a whole branch name to maxBranchBytes.
 //
 // The cut drops trailing content only — the head of the name (the
 // issue id in ID mode) is what identifies the branch. The cut lands
@@ -149,13 +186,14 @@ func capBranchBytes(name string) string {
 // title degrades, and lets `git branch | grep '^<id>-'` list
 // every branch belonging to one issue.
 //
-// The result is capped at maxBranchBytes (128 bytes, measured in
+// The result is capped at maxBranchBytes (100 bytes, measured in
 // bytes — the conventional-commit scope is carried unslugified and
-// can hold multi-byte characters). A branch name is the last path
-// component of the fix's worktree directory, of
-// .git/worktrees/<branch>/ and of the loose ref file, and the
-// filesystem allows 255 bytes per component. An over-long title
-// loses its tail; the issue id survives.
+// can hold multi-byte characters). The budget is spent on the slug
+// segment only: the head (issue id + conventional-commit prefix)
+// survives whole, and the slug loses its tail at a word boundary.
+// A branch name is the last path component of the fix's worktree
+// directory, of .git/worktrees/<branch>/ and of the loose ref
+// file, and the filesystem allows 255 bytes per component.
 func DeriveBranchFromTitle(title string, issueID int) string {
 	prefix := ""
 	rest := title
@@ -191,7 +229,13 @@ func DeriveBranchFromTitle(title string, issueID int) string {
 		// The id is already in the name, so the branch stays unique.
 		return capBranchBytes(fmt.Sprintf("fix-%d", issueID))
 	}
-	return capBranchBytes(fmt.Sprintf("%d-%s", issueID, prefix+slug))
+	head := fmt.Sprintf("%d-%s", issueID, prefix)
+	if len(head) >= maxBranchBytes {
+		// A scope long enough to fill the budget on its own — cut
+		// the whole name and let the issue id lead it.
+		return capBranchBytes(head + slug)
+	}
+	return head + truncateSlug(slug, maxBranchBytes-len(head))
 }
 
 // DeriveBranchFromName produces the branch name for the local-mode
@@ -209,8 +253,8 @@ func DeriveBranchFromTitle(title string, issueID int) string {
 // names slugify alike therefore land on one branch; the
 // branch-exists check rejects the second one.
 //
-// The result is capped at maxBranchBytes (128 bytes, measured in
-// bytes); an over-long name loses its tail.
+// The result is capped at maxBranchBytes (100 bytes, measured in
+// bytes); an over-long name loses its tail at a word boundary.
 func DeriveBranchFromName(name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("branch name is empty")
@@ -222,7 +266,7 @@ func DeriveBranchFromName(name string) (string, error) {
 			name,
 		)
 	}
-	return capBranchBytes(slug), nil
+	return truncateSlug(slug, maxBranchBytes), nil
 }
 
 // WorktreePath builds the absolute path of the per-fix worktree

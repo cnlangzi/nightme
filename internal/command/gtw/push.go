@@ -306,12 +306,20 @@ func isBenignNoUpstream(stderr string) bool {
 // countUnpushed returns the count of commits on the named branch
 // that have no upstream counterpart.
 //
-// Uses `branch@{u}..branch` (NOT `HEAD@{u}..HEAD`) so the count
-// reflects the BRANCH we're pushing, not whatever HEAD happens
-// to be on. If HEAD is on a different branch (e.g. user did
-// `git checkout main` inside the worktree), @{u}..HEAD would
-// silently inspect the wrong branch and report a misleading
-// "nothing to push" / wrong unpushed count for c.Branch.
+// Uses the branch's own name (NOT HEAD) so the count reflects the
+// BRANCH we're pushing, not whatever HEAD happens to be on. If HEAD
+// is on a different branch (e.g. user did `git checkout main`
+// inside the worktree), counting from HEAD would silently inspect
+// the wrong branch and report a misleading "nothing to push" /
+// wrong unpushed count for c.Branch.
+//
+// The range is spelled `branch --not branch@{u}` rather than
+// `branch@{u}..branch`: the two are equivalent, but the range form
+// puts the branch name into ONE argv element twice, and a long
+// branch name then overruns NAME_MAX — git parses the element,
+// fails, and falls back to lstat'ing it as a path ("failed to stat
+// '…': File name too long"). Two argv elements keep every element
+// at len(branch) + 4.
 //
 // When @{u} is unset (first push of a fresh branch) returns 0 —
 // dispatchPush's Branch 1 (clean + 0 unpushed) treats that as
@@ -325,7 +333,7 @@ func isBenignNoUpstream(stderr string) bool {
 // real failures as "nothing to push" would hide unpushed commits
 // from the user.
 func countUnpushed(ctx context.Context, worktree, branch string, deps HandlerDeps) (int, error) {
-	out, stderr, err := deps.Git.Run(ctx, worktree, "rev-list", "--count", branch+"@{u}.."+branch)
+	out, stderr, err := deps.Git.Run(ctx, worktree, "rev-list", "--count", branch, "--not", branch+"@{u}")
 	if err == nil {
 		n, perr := atoi(strings.TrimSpace(out))
 		if perr != nil {
@@ -370,7 +378,7 @@ func countUnpushed(ctx context.Context, worktree, branch string, deps HandlerDep
 // user needs to push, so the message can name them instead of
 // just saying "1 unpushed commit".
 func listUnpushedCommits(ctx context.Context, worktree, branch string, deps HandlerDeps) ([]string, error) {
-	out, stderr, err := deps.Git.Run(ctx, worktree, "rev-list", "--oneline", branch+"@{u}.."+branch)
+	out, stderr, err := deps.Git.Run(ctx, worktree, "rev-list", "--oneline", branch, "--not", branch+"@{u}")
 	if err != nil {
 		// Same benign "no upstream" → empty-list semantics as
 		// countUnpushed (see isBenignNoUpstream).

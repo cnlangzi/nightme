@@ -32,6 +32,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 
 	"github.com/cnlangzi/nightme/internal/chatsession"
 	"github.com/cnlangzi/nightme/internal/command"
@@ -99,20 +100,28 @@ func (r *Router) runCommand(ctx context.Context, mgr *chatsession.Manager, comma
 	var work *chatsession.Work
 	defer func() {
 		if rec := recover(); rec != nil {
+			// The stack is the only thing that says where the
+			// command died: the panic value alone names a nil
+			// dereference, not the line that dereferenced it.
 			slog.Default().Error("inbound: runCommand panicked",
-				"chat_id", msg.ChatID, "panic", rec)
+				"chat_id", msg.ChatID, "panic", rec,
+				"stack", string(debug.Stack()))
 			// The command crashed — say so in the machine-readable
 			// channel too. A driver that only reads the settled
 			// message must not see "unknown" for a command that
 			// visibly blew up.
-			work.Report(outcome.Outcome{
-				Success:    false,
-				Status:     http.StatusInternalServerError,
-				StatusText: "the command panicked",
-			})
+			if work != nil {
+				work.Report(outcome.Outcome{
+					Success:    false,
+					Status:     http.StatusInternalServerError,
+					StatusText: "the command panicked",
+				})
+			}
 			r.emitCommandReply(ctx, nil, msg, "❌ internal error (see daemon log)")
 		}
-		work.Release()
+		if work != nil {
+			work.Release()
+		}
 	}()
 
 	// v1.3+ multi-channel: resolve the ChatSession through the

@@ -127,6 +127,13 @@ func (f *Factory) SetHandlerDeps(deps HandlerDeps) {
 	if deps.records == nil {
 		deps.records = f.mgr.records
 	}
+	// The clock is defaulted here, once: every command that stamps
+	// a message with it may assume it is there. The runtime does
+	// not set it, and a command that forgot to default it took the
+	// daemon down with a nil dereference.
+	if deps.Now == nil {
+		deps.Now = timeNow
+	}
 	f.deps = deps
 }
 
@@ -348,8 +355,11 @@ func (f *Factory) Spec() command.Spec {
 		Aliases: []string{"team"},
 		Summary: "GTW: Git-driven team workflow (claim, label, worktree).",
 		Usage: "/gtw plan [topic]                   put the agent in plan mode: settle the design before any change\n" +
+			"/gtw plan <issue-id>               discuss changes to an existing issue in the current repository\n" +
 			"/gtw new [<material>]                have the agent draft issues from this chat's discussion, with the material in the same message\n" +
 			"/gtw new -y                         create the issues from the reviewed drafts\n" +
+			"/gtw update                         draft and review changes to the selected issue's title and body\n" +
+			"/gtw update -y                      write the reviewed draft back into the selected issue\n" +
 			"/gtw fix <issue-id> [-y|--yes]     claim, label, and create a worktree\n" +
 			"/gtw fix * [-y|--yes]              pick the next assigned issue and fix it\n" +
 			"/gtw fix --name <branch>            create a local worktree (no issue)\n" +
@@ -372,14 +382,15 @@ func (f *Factory) Spec() command.Spec {
 		Subcommands: []command.SubcommandSpec{
 			{
 				Name:    "plan",
-				Summary: "put the current agent in plan mode to settle a design before any change",
-				Usage:   "/gtw plan [topic]",
+				Summary: "plan a new change, or discuss edits to an existing issue with -i",
+				Usage:   "/gtw plan [topic] | /gtw plan <issue-id>",
 			},
 			{
 				Name:    "new",
 				Summary: "draft issues from this chat's discussion via the current agent; the material after the command rides along; `-y` creates them",
 				Usage:   newCmdSpec.Usage,
 			},
+			{Name: "update", Summary: "review edits to the selected issue's title and body; -y writes the reviewed draft back into it", Usage: updateIssueUsage},
 			{
 				Name:    "fix",
 				Summary: "claim an issue, create a worktree, dispatch to the agent",
@@ -459,10 +470,11 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices, mgr *c
 	// Cross-chat independence: chat A's long /gtw fix does not
 	// block chat B's /gtw commit; the lock is per chatID.
 	//
-	// /gtw plan and /gtw new take no lock: they touch neither the
-	// worktree nor the chat cwd — plan only queues a prompt, new
-	// only the chat's own issue draft. /gtw config likewise only
-	// reads and writes ~/.nightme/gtw.yml — that file is shared by
+	// Plan, new and update serialise the chat's issue state — the
+	// draft directory and the revision marker — on their own
+	// per-chat lock, not on the worktree run lock: they touch no
+	// working-tree state.
+	// /gtw config only reads and writes ~/.nightme/gtw.yml — that file is shared by
 	// every chat, so its read-modify-write is serialised by
 	// configWriteMu rather than by the per-chat lock. /gtw abort
 	// takes no lock either — it must not queue behind the very
@@ -472,6 +484,8 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices, mgr *c
 	switch input.Args[1] {
 	case "plan":
 		return f.runPlan(ctx, cs, input)
+	case "update":
+		return f.runIssueUpdate(ctx, cs, input), nil
 	case "new":
 		return f.runNew(ctx, rt, cs, input)
 	case "config":
@@ -558,16 +572,32 @@ func gtwTail(input command.SlashInput) (tail, line string) {
 	return command.CommandTail(input.Text, 2)
 }
 
-// runPlan handles `/gtw plan [topic]`. The topic is free-form
-// prose for the agent, so it bypasses command.ParseCmdArgs like
-// /steer does: a leading "-" is data, not a flag. It comes from the
-// raw text, so a multi-line topic keeps its line structure.
+// Only a leading -i on the command line reserves the issue form; other text is prose.
 func (f *Factory) runPlan(ctx context.Context, cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
+	// The plan names the issue a revision writes to, so it touches
+	// the chat's revision marker.
+	if mu := f.mgr.draftLockFor(input.ChatID); mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	if _, failOut := requireCwd(ctx, cs); failOut != nil {
 		return failOut, nil
 	}
 	topic, _ := gtwTail(input)
-	_, _ = RunPlan(ctx, cs, f.deps, input.ChatID, input.MessageID, topic)
+	id, isIssue, err := planIssueTarget(topic)
+	if err != nil {
+		return issueEditFailure(ctx, http.StatusBadRequest, err.Error()), nil
+	}
+	if isIssue {
+		// /gtw plan <issue-id> is sugar over /gtw plan [topic]:
+		// the published issue becomes the topic.
+		return f.runIssuePlan(ctx, cs, input, id), nil
+	}
+	// A new plan supersedes the revision the chat had selected.
+	if err := deleteIssueEditMarker(input.ChatID); err != nil {
+		slog.Default().Warn("gtw: remove the issue marker", "err", err)
+	}
+	_, _ = RunPlan(ctx, cs, f.deps, input.ChatID, input.MessageID, planTopicForm(topic))
 	return &command.SlashOutput{Consumed: true}, nil
 }
 
@@ -600,6 +630,12 @@ func (f *Factory) runAssign(ctx context.Context, cs *chatsession.ChatSession, in
 // are being created", which drafting does not do. They run once per
 // `/gtw new -y`, however many drafts it creates.
 func (f *Factory) runNew(ctx context.Context, _ command.RuntimeServices, cs *chatsession.ChatSession, input command.SlashInput) (*command.SlashOutput, error) {
+	// The drafts are the chat's: /gtw update empties the same
+	// directory and /gtw new -y reads it.
+	if mu := f.mgr.draftLockFor(input.ChatID); mu != nil {
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	tail, line := gtwTail(input)
 	args, err := parseNewIssueArgs(tail, line)
 	if err != nil {

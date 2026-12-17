@@ -43,6 +43,7 @@ var excludedSubcommands = map[string]map[string]bool{
 		"config": true,
 		"plan":   true,
 		"new":    true,
+		"update": true,
 		"close":  true,
 		"sync":   true,
 		"abort":  true,

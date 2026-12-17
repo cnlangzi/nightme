@@ -25,6 +25,21 @@ func newTestProber(restarter func(ctx context.Context) error) *prober {
 	return p
 }
 
+// waitFor polls until cond holds. The prober's ticks arrive on a
+// schedule, not on demand: a loaded runner may deliver them late, and
+// a fixed sleep would turn that lateness into a failure.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
 func TestProber_StartStopHappy(t *testing.T) {
 	p := newTestProber(func(_ context.Context) error { return nil })
 	if !p.Start() {
@@ -47,14 +62,12 @@ func TestProber_TickerFires(t *testing.T) {
 	p.Start()
 	defer p.Stop()
 
+	waitFor(t, "the ticker to fire", func() bool { return calls.Load() >= 1 })
 	// 100ms / 30ms interval = ~3 fires expected. Allow 1-10 to
 	// tolerate scheduler jitter without being flaky.
+	before := calls.Load()
 	time.Sleep(100 * time.Millisecond)
-	got := calls.Load()
-	if got < 1 {
-		t.Errorf("ticker never fired (calls=%d)", got)
-	}
-	if got > 10 {
+	if got := calls.Load() - before; got > 10 {
 		t.Errorf("ticker fired too many times (calls=%d) — interval config wrong?", got)
 	}
 }
@@ -114,12 +127,10 @@ func TestProber_RetryOnFailure(t *testing.T) {
 	p.Start()
 	defer p.Stop()
 
-	// Force several ticks by sleeping through several intervals.
-	time.Sleep(150 * time.Millisecond)
+	// A failing restart must not stop the loop: the prober keeps
+	// ticking until the WS is back.
+	waitFor(t, "the prober to retry after a failed restart", func() bool { return calls.Load() >= 2 })
 
-	if got := calls.Load(); got < 2 {
-		t.Errorf("expected multiple restarts despite failure, got %d", got)
-	}
 	// Snapshot should record the latest error.
 	snap := p.Snapshot()
 	if snap.LastError == "" {
@@ -137,8 +148,8 @@ func TestProber_Snapshot(t *testing.T) {
 	}
 	defer p.Stop()
 
-	// Wait for at least 2 ticks.
-	time.Sleep(80 * time.Millisecond)
+	// Wait for a tick to have run.
+	waitFor(t, "the prober to tick", func() bool { return p.Snapshot().ForceCount > 0 })
 
 	snap := p.Snapshot()
 	if !snap.Active {

@@ -208,7 +208,7 @@ func TestRenderPendingDrafts_BlocksAreIntroducedByRules(t *testing.T) {
 	raw2 := "# feat(b): second\n\nbody two\n"
 	drafts := []issueDraft{{key: "01", raw: raw1}, {key: "02", raw: raw2}}
 
-	got := renderPendingDrafts(drafts)
+	got := renderPendingDrafts(drafts, newIssueHint)
 
 	want := "---\n01.md\n" + raw1 + "\n---\n02.md\n" + raw2 +
 		"\n---\nReply with changes, or run /gtw new -y to create the issues.\n"
@@ -225,7 +225,7 @@ func TestRenderPendingDrafts_ClosingHintAppearsOnce(t *testing.T) {
 	raw2 := "# feat(b): second\n\nbody two\n"
 	drafts := []issueDraft{{key: "01", raw: raw1}, {key: "02", raw: raw2}}
 
-	got := renderPendingDrafts(drafts)
+	got := renderPendingDrafts(drafts, newIssueHint)
 
 	if n := strings.Count(got, newIssueHint); n != 1 {
 		t.Errorf("the closing hint appears %d times, want 1:\n%s", n, got)
@@ -242,7 +242,7 @@ func TestRenderPendingDrafts_RuleStandsOnItsOwnLine(t *testing.T) {
 	raw := "# feat(a): first\n\nbody one\n"
 	drafts := []issueDraft{{key: "01", raw: raw}}
 
-	got := renderPendingDrafts(drafts)
+	got := renderPendingDrafts(drafts, newIssueHint)
 
 	if !strings.Contains(got, "body one\n\n---\n") {
 		t.Errorf("the rule is not separated from the text above it:\n%q", got)
@@ -259,7 +259,7 @@ func TestRenderPendingDrafts_ContentWithoutTrailingNewline(t *testing.T) {
 	raw := "# feat(a): first\n\nbody without a newline"
 	drafts := []issueDraft{{key: "01", raw: raw}}
 
-	got := renderPendingDrafts(drafts)
+	got := renderPendingDrafts(drafts, newIssueHint)
 
 	want := "---\n01.md\n" + raw + "\n\n---\n" + newIssueHint + "\n"
 	if got != want {
@@ -275,7 +275,7 @@ func TestRenderPendingDrafts_EndsWithTheAgentsClosingSentence(t *testing.T) {
 	if !strings.Contains(prompt, newIssueHint) {
 		t.Errorf("the prompt does not name the closing sentence %q", newIssueHint)
 	}
-	got := renderPendingDrafts([]issueDraft{{key: "01", raw: "# feat(a): first\n\nbody\n"}})
+	got := renderPendingDrafts([]issueDraft{{key: "01", raw: "# feat(a): first\n\nbody\n"}}, newIssueHint)
 	if !strings.HasSuffix(got, newIssueHint+"\n") {
 		t.Errorf("the render does not end with the closing sentence:\n%q", got)
 	}

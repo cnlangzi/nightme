@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -340,6 +341,12 @@ type GitProvider interface {
 	// GetIssue fetches the issue with the given id. Returns
 	// ErrIssueNotFound when the platform responds 404.
 	GetIssue(ctx context.Context, owner, repo string, id int) (*Issue, error)
+
+	// UpdateIssue changes only the title and body of the existing issue.
+	UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error
+
+	// CloseIssue closes the existing issue.
+	CloseIssue(ctx context.Context, owner, repo string, id int) error
 
 	// ListIssues returns the repository's open issues, oldest
 	// first.
@@ -830,6 +837,43 @@ func writeIssueBodyFile(body string) (string, error) {
 		return "", fmt.Errorf("write issue body file: %w", err)
 	}
 	return f.Name(), nil
+}
+
+// githubIssueFields is the JSON body of a GitHub issue update.
+type githubIssueFields struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+// gitlabIssueFields is the JSON body of a GitLab issue update. The
+// body travels under the platform's own key.
+type gitlabIssueFields struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method, path string, data []byte) error {
+	// Keep the body off argv and pass literal strings, including an empty body.
+	payload, err := writeIssueBodyFile(string(data))
+	if err != nil {
+		return err
+	}
+	defer os.Remove(payload)
+	args := []string{"api", "--method", method, path, "--input", payload}
+	if host != "" {
+		args = append(args, "--hostname", host)
+	}
+	_, stderr, err := runner.Run(ctx, cli, args...)
+	if err == nil {
+		return nil
+	}
+	if wrapped := wrapCLINotInstalled(err, cli); wrapped != nil {
+		return wrapped
+	}
+	if hasHTTPStatus(stderr, http.StatusNotFound) {
+		return fmt.Errorf("%w: %s api update issue: %s", ErrIssueNotFound, cli, strings.TrimSpace(stderr))
+	}
+	return fmt.Errorf("%s api update issue: %w: %s", cli, err, strings.TrimSpace(stderr))
 }
 
 // issueIDFromURL extracts the trailing issue number from an
@@ -1605,9 +1649,13 @@ func (c *GitHubProvider) runner() CLIRunner {
 // and decodes the result. The --json flag was added in gh 2.8; if
 // the user's gh is older the command fails with a clear message.
 func (c *GitHubProvider) GetIssue(ctx context.Context, owner, repo string, id int) (*Issue, error) {
+	repoRef := owner + "/" + repo
+	if c.host != "" {
+		repoRef = c.host + "/" + repoRef
+	}
 	args := []string{
 		"issue", "view", fmt.Sprintf("%d", id),
-		"--repo", owner + "/" + repo,
+		"--repo", repoRef,
 		"--json", "number,title,body,state,labels,url",
 	}
 	stdout, stderr, err := c.runner().Run(ctx, "gh", args...)
@@ -1644,6 +1692,15 @@ func (c *GitHubProvider) GetIssue(ctx context.Context, owner, repo string, id in
 		URL:         raw.URL,
 		Attachments: c.attachmentsFromBody(raw.Body),
 	}, nil
+}
+
+func (c *GitHubProvider) UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error {
+	path := fmt.Sprintf("repos/%s/%s/issues/%d", owner, repo, id)
+	data, err := json.Marshal(githubIssueFields{Title: title, Body: body})
+	if err != nil {
+		return err
+	}
+	return updateIssueFields(ctx, c.runner(), "gh", c.host, "PATCH", path, data)
 }
 
 // ListIssues runs `gh api "repos/<owner>/<repo>/issues?state=open&per_page=100&sort=created&direction=asc"`
@@ -2594,12 +2651,13 @@ func (c *GitLabProvider) runner() CLIRunner {
 // GetIssue runs `glab issue view <id> --output json`. Older glab
 // versions emit a different shape; we accept either.
 func (c *GitLabProvider) GetIssue(ctx context.Context, owner, repo string, id int) (*Issue, error) {
-	// glab uses --repo for the "owner/repo" form (since 1.11). We
-	// pass it explicitly to avoid relying on the user's local
-	// `glab repo clone` state.
+	repoRef := owner + "/" + repo
+	if c.host != "" {
+		repoRef = "https://" + c.host + "/" + repoRef
+	}
 	args := []string{
 		"issue", "view", fmt.Sprintf("%d", id),
-		"--repo", owner + "/" + repo,
+		"--repo", repoRef,
 		"--output", "json",
 	}
 	stdout, stderr, err := c.runner().Run(ctx, "glab", args...)
@@ -2630,6 +2688,91 @@ func (c *GitLabProvider) GetIssue(ctx context.Context, owner, repo string, id in
 		URL:         raw.WebURL,
 		Attachments: c.attachmentsFromBody(raw.Body),
 	}, nil
+}
+
+func (c *GitLabProvider) UpdateIssue(ctx context.Context, owner, repo string, id int, title, body string) error {
+	if err := validateGitLabIssueBody(body); err != nil {
+		return err
+	}
+	path := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
+	data, err := json.Marshal(gitlabIssueFields{Title: title, Description: body})
+	if err != nil {
+		return err
+	}
+	return updateIssueFields(ctx, c.runner(), "glab", c.host, "PUT", path, data)
+}
+
+// gitLabQuickActionLine matches a line that GitLab would read as a
+// quick action — a slash command at the start of a line.
+var gitLabQuickActionLine = regexp.MustCompile(`(?m)^/[A-Za-z][A-Za-z0-9_-]*(?:[ \t]|$)`)
+
+// validateGitLabIssueBody refuses a body the platform would act on
+// instead of display. GitLab runs the slash commands in a
+// description, so a body that starts a line with one would trigger
+// it. Code blocks are exempt: a command shown in a block is not a
+// command.
+func validateGitLabIssueBody(body string) error {
+	if gitLabQuickActionLine.MatchString(stripFencedCode(body)) {
+		return errors.New("GitLab description contains a possible quick action; put literal slash commands in a code block")
+	}
+	return nil
+}
+
+// stripFencedCode removes the fenced code blocks of a Markdown
+// body, so a command shown in one is not read as a command.
+func stripFencedCode(body string) string {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	kept := make([]string, 0, len(lines))
+	inFence := false
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+// CloseIssue closes the issue.
+//
+// GitHub records the close without a reason: what the issue was
+// replaced by is recorded by the relation between the issues and by
+// the body of the issue that replaces it.
+func (c *GitHubProvider) CloseIssue(ctx context.Context, owner, repo string, id int) error {
+	path := fmt.Sprintf("repos/%s/%s/issues/%d", owner, repo, id)
+	args := []string{"api", "--method", "PATCH", path, "-f", "state=closed"}
+	if c.host != "" {
+		args = append(args, "--hostname", c.host)
+	}
+	_, stderr, err := c.runner().Run(ctx, "gh", args...)
+	if err != nil {
+		if hasHTTPStatus(stderr, http.StatusNotFound) {
+			return fmt.Errorf("%w: gh api %s: %s", ErrIssueNotFound, path, strings.TrimSpace(stderr))
+		}
+		return fmt.Errorf("gh api close issue: %v: %s", err, stderr)
+	}
+	return nil
+}
+
+// CloseIssue closes the issue.
+func (c *GitLabProvider) CloseIssue(ctx context.Context, owner, repo string, id int) error {
+	path := fmt.Sprintf("projects/%s/issues/%d", url.PathEscape(owner+"/"+repo), id)
+	args := []string{"api", "--method", "PUT", path, "-f", "state_event=close"}
+	if c.host != "" {
+		args = append(args, "--hostname", c.host)
+	}
+	_, stderr, err := c.runner().Run(ctx, "glab", args...)
+	if err != nil {
+		if hasHTTPStatus(stderr, http.StatusNotFound) {
+			return fmt.Errorf("%w: glab api %s: %s", ErrIssueNotFound, path, strings.TrimSpace(stderr))
+		}
+		return fmt.Errorf("glab api close issue: %v: %s", err, stderr)
+	}
+	return nil
 }
 
 // ListIssues runs `glab api "projects/<owner%2Frepo>/issues?state=opened&per_page=100&order_by=created_at&sort=asc"`
@@ -2767,6 +2910,9 @@ func decodeGitLabBlockers(stdout string) ([]*Issue, error) {
 // no body-from-file flag, while `glab api` reads `@<path>` field
 // values from disk and returns the created issue as JSON.
 func (c *GitLabProvider) CreateIssue(ctx context.Context, owner, repo, title, body string) (*Issue, error) {
+	if err := validateGitLabIssueBody(body); err != nil {
+		return nil, err
+	}
 	bodyFile, err := writeIssueBodyFile(body)
 	if err != nil {
 		return nil, err

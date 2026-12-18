@@ -453,7 +453,7 @@ func TestHandle_ContinueResumesTheFailedGroup(t *testing.T) {
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
@@ -473,7 +473,7 @@ func TestHandle_ContinueResumesTheFailedGroup(t *testing.T) {
 	if cfgs[0].SessionID != "sess-ts" {
 		t.Errorf("resumed session id = %q, want %q", cfgs[0].SessionID, "sess-ts")
 	}
-	if cfgs[0].Workspace != "/recorded/ws" {
+	if cfgs[0].Workspace != cs.SelectedCwd() {
 		t.Errorf("resumed workspace = %q, want the recorded workspace", cfgs[0].Workspace)
 	}
 
@@ -507,7 +507,7 @@ func TestHandle_ContinueResumesTheFailedGroup(t *testing.T) {
 	if len(injected) != 1 {
 		t.Fatalf("the AS received %d blocks, want 1", len(injected))
 	}
-	wantPrefix := fmt.Sprintf("## Code review of /recorded/ws (run by %q)", recorded.name)
+	wantPrefix := fmt.Sprintf("## Code review of %s (run by %q)", cs.SelectedCwd(), recorded.name)
 	if !strings.Contains(injected[0].Text, wantPrefix) {
 		t.Errorf("the injected block does not carry the review wrapper; got:\n%s", injected[0].Text)
 	}
@@ -620,7 +620,7 @@ func TestHandle_ContinueWithAnUnknownAgent(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, "review-never-registered", reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, "review-never-registered", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -652,7 +652,7 @@ func TestHandle_ContinueWithAnotherAgentTakesTheGroupsOver(t *testing.T) {
 
 	const prompt = "the stored prompt of the group"
 	f := NewFactory()
-	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", prompt: prompt, err: errors.New("boom")},
 	}})
@@ -673,7 +673,7 @@ func TestHandle_ContinueWithAnotherAgentTakesTheGroupsOver(t *testing.T) {
 	if cfgs[0].SessionID != "" {
 		t.Errorf("the takeover reopened the session %q, want a new one", cfgs[0].SessionID)
 	}
-	if cfgs[0].Workspace != "/recorded/ws" {
+	if cfgs[0].Workspace != cs.SelectedCwd() {
 		t.Errorf("the takeover workspace = %q, want the recorded workspace", cfgs[0].Workspace)
 	}
 	blocks := taker.receivedBlocks()
@@ -709,7 +709,7 @@ func TestHandle_TakeoverFailureKeepsTheRecoveryAttempt(t *testing.T) {
 	cs, asDriver := newContinueChatSession(t, chatID, recorded.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", prompt: "the stored prompt", err: errors.New("boom")},
 	}})
 
@@ -764,7 +764,7 @@ func TestHandle_TakeoverAfterAContinuationReplaysTheStoredPrompt(t *testing.T) {
 
 	const prompt = "the stored prompt of the group"
 	f := NewFactory()
-	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{
 			pattern:   "**/*.ts",
 			files:     []string{"c.ts"},
@@ -830,7 +830,7 @@ func TestHandle_TakeoverDoesNotReachPastASpentGroup(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, recorded.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{
 			pattern:   "**/*.ts",
 			files:     []string{"c.ts"},
@@ -888,7 +888,7 @@ func TestHandle_ContinueWithNothingToResume(t *testing.T) {
 			cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 			f := NewFactory()
-			f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: tc.outcomes})
+			f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: tc.outcomes})
 
 			out := dispatchContinue(t, f, cs, chatID, "review", "-c")
 
@@ -915,7 +915,7 @@ func TestHandle_ContinueRejectedWhileAReviewRuns(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, runner.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, runner.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, runner.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -943,7 +943,7 @@ func TestHandle_ContinueTwiceReportsNothingLeft(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -992,7 +992,7 @@ func TestHandle_ContinuationOrdersTheLines(t *testing.T) {
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1056,7 +1056,7 @@ func TestHandle_ContinuationVerdictCarriesTheDigest(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1091,7 +1091,7 @@ func TestHandle_ContinueAfterAFailedRetryReportsTheSpentAttempt(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1142,7 +1142,7 @@ func TestHandle_ReviewWithoutGroupsKeepsTheResumeState(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1179,7 +1179,7 @@ func TestHandle_ContinuationAddsItsGroupToTheRecord(t *testing.T) {
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1189,7 +1189,7 @@ func TestHandle_ContinuationAddsItsGroupToTheRecord(t *testing.T) {
 	// A newer review finished while the continuation was still
 	// running: it brought a group of its own. It ran in the same
 	// context, so the record is the same one.
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}, sessionID: "sess-go", err: errors.New("boom")},
 	}})
 	close(starter.block)

@@ -87,7 +87,7 @@ func TestHandle_ContinueRerunsTheGroupThatNeverStarted(t *testing.T) {
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{
 			pattern: "**/*.ts",
@@ -107,7 +107,7 @@ func TestHandle_ContinueRerunsTheGroupThatNeverStarted(t *testing.T) {
 	if cfgs[0].SessionID != "" {
 		t.Errorf("the re-run carried session id %q, want none (it is a fresh session)", cfgs[0].SessionID)
 	}
-	if cfgs[0].Workspace != "/recorded/ws" {
+	if cfgs[0].Workspace != cs.SelectedCwd() {
 		t.Errorf("the re-run workspace = %q, want the recorded workspace", cfgs[0].Workspace)
 	}
 
@@ -133,7 +133,7 @@ func TestHandle_ContinueRecoversAGroupOnlyOnce(t *testing.T) {
 	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 

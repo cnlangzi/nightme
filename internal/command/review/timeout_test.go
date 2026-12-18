@@ -393,7 +393,7 @@ func TestHandle_ContinueResumesTheTimedOutGroup(t *testing.T) {
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{
 			pattern:   "**/*.ts",
 			files:     []string{"c.ts"},

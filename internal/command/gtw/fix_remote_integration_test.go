@@ -537,6 +537,61 @@ func TestFixRemote_HappyPath(t *testing.T) {
 	}
 }
 
+// TestFixRemote_LongTitleDerivesShortBranch covers the branch-name
+// budget on the issue-title path: a title long enough to blow past
+// the cap must still produce a branch git can work with — the name
+// is cut at a word boundary, and the worktree is created under it.
+func TestFixRemote_LongTitleDerivesShortBranch(t *testing.T) {
+	rig := newFixRemoteRig(t)
+	issueID := 21
+	title := "fix tunnel yamux fallback drops unclaimed inbound streams " +
+		"relay bidirectional stalls on full duplex tunnel over websocket now"
+	rig.prov.SetIssue(issueID, &Issue{
+		ID:     issueID,
+		Title:  title,
+		Body:   "The tunnel stalls when the relay buffer fills up.",
+		State:  "open",
+		Labels: []string{LabelAssigned},
+		URL:    "https://github.com/cnlangzi/nightme/issues/21",
+	})
+
+	res, err := rig.drive(t, "21")
+	if err != nil {
+		t.Fatalf("RunFix: %v", err)
+	}
+	if res == nil || !res.Consumed {
+		t.Fatalf("Result = %+v, want Consumed=true", res)
+	}
+
+	branch := DeriveBranchFromTitle(title, issueID)
+	if len(branch) > maxBranchBytes {
+		t.Errorf("derived branch is %d bytes, want <= %d", len(branch), maxBranchBytes)
+	}
+	if last := branch[len(branch)-1]; !isASCIIAlnum(last) {
+		t.Errorf("branch %q ends with %q, want an alphanumeric byte", branch, string(last))
+	}
+
+	// Git created the branch under the capped name.
+	out, _ := mustGitOut(t, rig.repoRoot, "branch", "--list", branch)
+	if !strings.Contains(out, branch) {
+		t.Errorf("branch %q not created; `git branch --list` = %q", branch, out)
+	}
+
+	// The yml in the worktree names the same branch.
+	wtOut, _ := mustGitOut(t, rig.repoRoot, "worktree", "list", "--porcelain")
+	realWt := parseSecondWorktree(wtOut, filepath.Dir(rig.repoRoot))
+	if realWt == "" {
+		t.Fatalf("could not parse created worktree from:\n%s", wtOut)
+	}
+	parsed, err := ReadGTWYml(realWt)
+	if err != nil {
+		t.Fatalf("ReadGTWYml: %v", err)
+	}
+	if parsed.Branch != branch {
+		t.Errorf("yml branch = %q, want %q", parsed.Branch, branch)
+	}
+}
+
 // TestFixRemote_IssueNotFound verifies a 404 from the provider
 // surfaces as a clean "Issue #N not found" reply — and crucially
 // that NO label is added and NO worktree is created.

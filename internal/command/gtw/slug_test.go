@@ -175,7 +175,7 @@ func TestDeriveBranchFromTitle_CapsLongTitle(t *testing.T) {
 // TestDeriveBranchFromTitle_CapCountsBytesNotRunes covers the
 // limit's unit. The conventional-commit scope is carried into the
 // branch unslugified, so it can hold multi-byte characters: a
-// rune-based limit would let the byte length blow past 128.
+// rune-based limit would let the byte length blow past 100.
 func TestDeriveBranchFromTitle_CapCountsBytesNotRunes(t *testing.T) {
 	scope := strings.Repeat("核", 20)
 	title := "feat(" + scope + "): " + strings.Repeat("y", 200)
@@ -201,15 +201,18 @@ func TestDeriveBranchFromTitle_CapCountsBytesNotRunes(t *testing.T) {
 // landing inside a multi-byte rune: the byte-exact cut would split
 // the rune, so the derivation backs up to the rune boundary and
 // drops the incomplete rune.
+//
+// A scope this long fills the budget on its own, so the whole name
+// is cut rather than the slug segment.
 func TestDeriveBranchFromTitle_CutKeepsRuneBoundary(t *testing.T) {
 	scope := strings.Repeat("核", 60)
 	title := "feat(" + scope + "): tail"
-	got := DeriveBranchFromTitle(title, 7)
+	got := DeriveBranchFromTitle(title, 42)
 
-	// "7-feat-" is 7 bytes; the scope starts there. The byte cut at
-	// 128 lands 121 bytes into the scope — one byte into the 41st
-	// rune — so the complete runes are the first 40.
-	want := "7-feat-" + strings.Repeat("核", 40)
+	// "42-feat-" is 8 bytes; the scope starts there. The byte cut at
+	// 100 lands 92 bytes into the scope — two bytes into the 31st
+	// rune — so the complete runes are the first 30.
+	want := "42-feat-" + strings.Repeat("核", 30)
 	if got != want {
 		t.Errorf("DeriveBranchFromTitle = %q (%d bytes), want %q (%d bytes)",
 			got, len(got), want, len(want))
@@ -229,20 +232,98 @@ func TestDeriveBranchFromTitle_CutKeepsRuneBoundary(t *testing.T) {
 // with "invalid branch name", the same opaque failure the cap
 // exists to remove.
 func TestDeriveBranchFromTitle_CapTrimsRefInvalidTail(t *testing.T) {
-	scope := strings.Repeat("a", 118) + "."
+	scope := strings.Repeat("a", 91) + "."
 	title := "feat(" + scope + "): " + strings.Repeat("y", 100)
 	got := DeriveBranchFromTitle(title, 42)
 
-	// "42-feat-" is 8 bytes; the scope follows. The byte cut at 128
-	// lands on the dash that closes the scope, one byte past the
-	// scope's trailing dot — both are trimmed.
-	want := "42-feat-" + strings.Repeat("a", 118)
+	// "42-feat-" is 8 bytes; the scope follows. The byte cut at 100
+	// lands exactly on the scope's trailing dot, which git refuses
+	// at the end of a ref component — so the dot is trimmed.
+	want := "42-feat-" + strings.Repeat("a", 91)
 	if got != want {
 		t.Errorf("DeriveBranchFromTitle = %q (%d bytes), want %q (%d bytes)",
 			got, len(got), want, len(want))
 	}
 	if last := got[len(got)-1]; !isASCIIAlnum(last) {
 		t.Errorf("branch %q ends with %q, want an alphanumeric byte", got, string(last))
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		cmd := exec.Command("git", "check-ref-format", "--allow-onelevel", got)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("git rejects %q as a ref name: %v\n%s", got, err, out)
+		}
+	}
+}
+
+// TestDeriveBranchFromTitle_LongTitleCutsAtWordBoundary covers the
+// slug budget: an over-long title loses its tail at a word
+// boundary, so the branch ends on a complete word rather than half
+// of one.
+func TestDeriveBranchFromTitle_LongTitleCutsAtWordBoundary(t *testing.T) {
+	got := DeriveBranchFromTitle(
+		"fix tunnel yamux fallback drops unclaimed inbound streams relay "+
+			"bidirectional stalls on full duplex tunnel over websocket now",
+		21)
+
+	want := "21-fix-tunnel-yamux-fallback-drops-unclaimed-inbound-streams-" +
+		"relay-bidirectional-stalls-on-full"
+	if got != want {
+		t.Errorf("DeriveBranchFromTitle = %q (%d bytes), want %q (%d bytes)",
+			got, len(got), want, len(want))
+	}
+	if len(got) > maxBranchBytes {
+		t.Errorf("branch is %d bytes, want <= %d", len(got), maxBranchBytes)
+	}
+	if last := got[len(got)-1]; !isASCIIAlnum(last) {
+		t.Errorf("branch %q ends with %q, want an alphanumeric byte", got, string(last))
+	}
+}
+
+// TestDeriveBranchFromTitle_HeadSurvivesLongTitle covers the budget
+// split: the head (issue id + conventional-commit prefix) is never
+// squeezed out by the title body.
+func TestDeriveBranchFromTitle_HeadSurvivesLongTitle(t *testing.T) {
+	got := DeriveBranchFromTitle("feat(login): "+strings.Repeat("state expires ", 30), 42)
+
+	if !strings.HasPrefix(got, "42-feat-login-") {
+		t.Errorf("branch %q lost the issue id + conventional-commit prefix", got)
+	}
+	if len(got) > maxBranchBytes {
+		t.Errorf("branch is %d bytes, want <= %d", len(got), maxBranchBytes)
+	}
+	if last := got[len(got)-1]; !isASCIIAlnum(last) {
+		t.Errorf("branch %q ends with %q, want an alphanumeric byte", got, string(last))
+	}
+}
+
+// TestDeriveBranchFromTitle_SingleLongWord covers a title whose
+// slug has no dash at all: the cut is byte-wise, and the result
+// still ends on an alphanumeric byte.
+func TestDeriveBranchFromTitle_SingleLongWord(t *testing.T) {
+	got := DeriveBranchFromTitle(strings.Repeat("x", 300), 42)
+
+	if !strings.HasPrefix(got, "42-") {
+		t.Errorf("branch %q lost the issue id", got)
+	}
+	if len(got) > maxBranchBytes {
+		t.Errorf("branch is %d bytes, want <= %d", len(got), maxBranchBytes)
+	}
+	if last := got[len(got)-1]; !isASCIIAlnum(last) {
+		t.Errorf("branch %q ends with %q, want an alphanumeric byte", got, string(last))
+	}
+}
+
+// TestDeriveBranchFromTitle_MultibyteScopeIsValidRef covers a scope
+// made of multi-byte characters: the cut must not split a rune, and
+// git must accept the result as a ref name.
+func TestDeriveBranchFromTitle_MultibyteScopeIsValidRef(t *testing.T) {
+	got := DeriveBranchFromTitle("feat("+strings.Repeat("核", 60)+"): tail", 42)
+
+	if !utf8.ValidString(got) {
+		t.Errorf("branch %q is not valid UTF-8", got)
+	}
+	if len(got) > maxBranchBytes {
+		t.Errorf("branch is %d bytes, want <= %d", len(got), maxBranchBytes)
 	}
 	if _, err := exec.LookPath("git"); err == nil {
 		cmd := exec.Command("git", "check-ref-format", "--allow-onelevel", got)
@@ -267,9 +348,9 @@ func TestDeriveBranchFromTitle_AtLimitUnchanged(t *testing.T) {
 }
 
 // TestDeriveBranchFromName_CapsLongName covers the byte cap on the
-// user-supplied path. The cut lands on the dash that ends the
-// 16th repetition, so the trailing dash is trimmed and the result
-// is 127 bytes.
+// user-supplied path. The cut lands on the dash that ends the 12th
+// repetition, so the trailing dash is trimmed and the result is 99
+// bytes.
 func TestDeriveBranchFromName_CapsLongName(t *testing.T) {
 	name := strings.Repeat("abc-def-", 20)
 	got, err := DeriveBranchFromName(name)
@@ -290,6 +371,25 @@ func TestDeriveBranchFromName_CapsLongName(t *testing.T) {
 	full := slugify(name)
 	if !strings.HasPrefix(full, got) {
 		t.Errorf("branch %q is not a prefix of %q", got, full)
+	}
+	if last := got[len(got)-1]; !isASCIIAlnum(last) {
+		t.Errorf("branch %q ends with %q, want an alphanumeric byte", got, string(last))
+	}
+}
+
+// TestDeriveBranchFromName_LongNameCutsAtWordBoundary covers the
+// local-mode budget: the name loses its tail at a word boundary, so
+// the result ends on a complete word.
+func TestDeriveBranchFromName_LongNameCutsAtWordBoundary(t *testing.T) {
+	got, err := DeriveBranchFromName(strings.Repeat("abc-def-", 20))
+	if err != nil {
+		t.Fatalf("DeriveBranchFromName: %v", err)
+	}
+
+	want := strings.Repeat("abc-def-", 12) + "abc"
+	if got != want {
+		t.Errorf("DeriveBranchFromName = %q (%d bytes), want %q (%d bytes)",
+			got, len(got), want, len(want))
 	}
 	if last := got[len(got)-1]; !isASCIIAlnum(last) {
 		t.Errorf("branch %q ends with %q, want an alphanumeric byte", got, string(last))

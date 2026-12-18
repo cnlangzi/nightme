@@ -41,6 +41,41 @@ import (
 	"github.com/cnlangzi/nightme/internal/command"
 )
 
+// ymlBranchHint is the extra remedy line for a branch name that came
+// from .nightme/gtw.yml.
+//
+// The yml is the source of truth for that path, so renaming the
+// branch alone leaves it pointing at the old name — the next run
+// reads the same over-long name and refuses again.
+const ymlBranchHint = "↳ .nightme/gtw.yml still names the old branch — update its `branch:` field"
+
+// refuseLongBranch returns the early-return Result for a branch name
+// gtw cannot build git arguments from.
+//
+// The gate exists for names gtw did not derive — a branch somebody
+// made by hand, or one in a hand-edited .nightme/gtw.yml. gtw
+// cannot rename those (the branch is already recorded locally and
+// on the remote), so all it can do is refuse the ones whose length
+// pushes a git argv element past what the filesystem can hold.
+//
+// extraHint adds a remedy line the caller knows about and the gate
+// does not; it is "" when the rename alone unblocks the run.
+func refuseLongBranch(
+	ctx context.Context,
+	cs *chatsession.ChatSession,
+	chatID, messageID, branch, extraHint string,
+) *Result {
+	msg := fmt.Sprintf(
+		"❌ branch name is %d bytes — over the %d-byte limit\n"+
+			"↳ rename it: git branch -m <shorter-name>",
+		len(branch), maxUsableBranchBytes)
+	if extraHint != "" {
+		msg += "\n" + extraHint
+	}
+	return replyOutcome(ctx, cs.Emitter(), chatID, messageID, msg,
+		command.FailedOutcome(http.StatusBadRequest, "the branch name is too long to work with"))
+}
+
 // loadDispatchContext returns the Context for /gtw commit,
 // /gtw push, or /gtw pr, or an already-sent *Result on
 // early-return errors. The caller must check `res != nil`
@@ -66,6 +101,9 @@ func loadDispatchContext(
 			return Context{}, replyOutcome(ctx, cs.Emitter(), chatID, messageID,
 				"❌ .nightme/gtw.yml is malformed (worktree/branch/repoRoot required)",
 				command.FailedOutcome(http.StatusInternalServerError, "the gtw state file is malformed"))
+		}
+		if len(c.Branch) > maxUsableBranchBytes {
+			return Context{}, refuseLongBranch(ctx, cs, chatID, messageID, c.Branch, ymlBranchHint)
 		}
 		return c, nil
 	}
@@ -98,6 +136,9 @@ func loadDispatchContext(
 		return Context{}, replyOutcome(ctx, cs.Emitter(), chatID, messageID,
 			fmt.Sprintf("❌ %s is on a detached HEAD; checkout a named branch first", cwd),
 			command.FailedOutcome(http.StatusConflict, "the workspace is on a detached HEAD"))
+	}
+	if len(branch) > maxUsableBranchBytes {
+		return Context{}, refuseLongBranch(ctx, cs, chatID, messageID, branch, "")
 	}
 	return Context{
 		Mode:     ModeLocal,

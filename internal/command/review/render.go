@@ -60,12 +60,18 @@ func reviewPromptFrame(thinkShows bool) string {
 // The plan is the first thing the review says — the user learns what
 // the run is about to do before any group produces output.
 //
+// The count is the count of THIS round: the plan line says how many
+// groups this run fanned out to, which is not the number of groups
+// the review as a whole has (a continuation runs the groups that are
+// left, a review that carries the groups of an earlier round has
+// more). The count says so.
+//
 // A continuation marks what it does with each group: a group that is
 // resumed is marked "(resumed)", a group that is re-run is marked
 // "(re-run)". A plain review carries no marker.
 func renderPlanLine(runner string, groups []agent.ReviewPlanGroup) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "🔍 review · %s · %s · %s",
+	fmt.Fprintf(&b, "🔍 review · %s · %s · %s (this round)",
 		runner, reviewRuleSet(groups), plural(len(groups), "subagent"))
 	for i, g := range groups {
 		fmt.Fprintf(&b, "\n%d. %s — %s", i+1, agent.CodeSpan(g.Label), plural(len(g.Files), "file"))

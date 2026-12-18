@@ -127,7 +127,7 @@ func TestReviewContinueVerdict(t *testing.T) {
 			enableThink(t, cs)
 
 			f := NewFactory()
-			f.record(chatID, recorded.name, dir, reviewRun{outcomes: []reviewOutcome{
+			f.record(chatID, recorded.name, reviewContext{cwd: dir}, reviewRun{outcomes: []reviewOutcome{
 				{pattern: "**/*.go", files: []string{"a.go"}, sessionID: "sess-go", err: errors.New("boom")},
 			}})
 

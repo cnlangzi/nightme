@@ -371,7 +371,7 @@ func TestFactory_RecordIsInMemory(t *testing.T) {
 	dir := t.TempDir()
 	f := NewFactory()
 
-	f.record("chat-a", "agent-x", dir, reviewRun{outcomes: []reviewOutcome{
+	f.record("chat-a", "agent-x", reviewContext{cwd: dir}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
@@ -383,8 +383,8 @@ func TestFactory_RecordIsInMemory(t *testing.T) {
 	if rec.agent != "agent-x" {
 		t.Errorf("record agent = %q, want %q", rec.agent, "agent-x")
 	}
-	if rec.workspace != dir {
-		t.Errorf("record workspace = %q, want %q", rec.workspace, dir)
+	if rec.context.cwd != dir {
+		t.Errorf("record workspace = %q, want %q", rec.context.cwd, dir)
 	}
 	if len(rec.outcomes) != 2 {
 		t.Fatalf("record carries %d outcomes, want 2", len(rec.outcomes))
@@ -449,11 +449,11 @@ func TestHandle_ContinueResumesTheFailedGroup(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-continue-chat"
-	cs, asDriver := newContinueChatSession(t, chatID, chatRunner.name, t.TempDir(), em)
+	cs, asDriver := newContinueChatSession(t, chatID, chatRunner.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
@@ -516,6 +516,76 @@ func TestHandle_ContinueResumesTheFailedGroup(t *testing.T) {
 	}
 }
 
+// TestHandle_ContinueAfterANewConversationHasNothingToResume: the
+// record belongs to the conversation the review ran in. A /new starts
+// another one, and the record is that other conversation's — there is
+// nothing to continue.
+func TestHandle_ContinueAfterANewConversationHasNothingToResume(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &reviewSessionStarter{name: "review-new-conversation-agent"}
+	agents.registry.Register(starter)
+
+	em := newRecordingEmitter()
+	const chatID = "review-new-conversation-chat"
+	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	as := cs.SelectedAgentSession()
+	as.SetSessionID("sess-before")
+
+	f := NewFactory()
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd(), sessionID: "sess-before"}, reviewRun{
+		outcomes: []reviewOutcome{
+			{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
+		},
+	})
+
+	// The chat starts a new conversation.
+	as.SetSessionID("sess-after")
+
+	out := dispatchContinue(t, f, cs, chatID, "review", "-c")
+	if !strings.Contains(out.Reply, "no review to continue — run /review first") {
+		t.Fatalf("unexpected reply: %q", out.Reply)
+	}
+	if got := starter.startedConfigs(); len(got) != 0 {
+		t.Errorf("a group of another conversation was resumed: %d sessions", len(got))
+	}
+	if _, ok := f.lookup(chatID); ok {
+		t.Error("the record of the old conversation is still there")
+	}
+}
+
+// TestHandle_ContinueInAnotherWorkspaceHasNothingToResume: the record
+// belongs to the workspace the review ran in — another workspace is
+// another review.
+func TestHandle_ContinueInAnotherWorkspaceHasNothingToResume(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &reviewSessionStarter{name: "review-other-workspace-agent"}
+	agents.registry.Register(starter)
+
+	em := newRecordingEmitter()
+	const chatID = "review-other-workspace-chat"
+	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+
+	f := NewFactory()
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{
+		outcomes: []reviewOutcome{
+			{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
+		},
+	})
+
+	// The chat moves to another workspace.
+	if err := cs.SetSelectedCwd(t.TempDir()); err != nil {
+		t.Fatalf("SetSelectedCwd: %v", err)
+	}
+
+	out := dispatchContinue(t, f, cs, chatID, "review", "-c")
+	if !strings.Contains(out.Reply, "no review to continue — run /review first") {
+		t.Fatalf("unexpected reply: %q", out.Reply)
+	}
+	if got := starter.startedConfigs(); len(got) != 0 {
+		t.Errorf("a group of another workspace was resumed: %d sessions", len(got))
+	}
+}
+
 // TestHandle_ContinueWithoutARecord covers the "nothing to continue"
 // path: no review ran in this chat, so there is nothing to resume.
 func TestHandle_ContinueWithoutARecord(t *testing.T) {
@@ -547,10 +617,10 @@ func TestHandle_ContinueWithAnUnknownAgent(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-unknown-agent-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, "review-never-registered", "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, "review-never-registered", reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -577,12 +647,12 @@ func TestHandle_ContinueWithAnotherAgentTakesTheGroupsOver(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-takeover-chat"
-	cs, _ := newContinueChatSession(t, chatID, recorded.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, recorded.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	const prompt = "the stored prompt of the group"
 	f := NewFactory()
-	f.record(chatID, recorded.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", prompt: prompt, err: errors.New("boom")},
 	}})
@@ -636,10 +706,10 @@ func TestHandle_TakeoverFailureKeepsTheRecoveryAttempt(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-takeover-fail-chat"
-	cs, asDriver := newContinueChatSession(t, chatID, recorded.name, t.TempDir(), em)
+	cs, asDriver := newContinueChatSession(t, chatID, recorded.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", prompt: "the stored prompt", err: errors.New("boom")},
 	}})
 
@@ -689,12 +759,12 @@ func TestHandle_TakeoverAfterAContinuationReplaysTheStoredPrompt(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-prompt-takeover-chat"
-	cs, _ := newContinueChatSession(t, chatID, recorded.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, recorded.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	const prompt = "the stored prompt of the group"
 	f := NewFactory()
-	f.record(chatID, recorded.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{
 			pattern:   "**/*.ts",
 			files:     []string{"c.ts"},
@@ -757,10 +827,10 @@ func TestHandle_TakeoverDoesNotReachPastASpentGroup(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-spent-takeover-chat"
-	cs, _ := newContinueChatSession(t, chatID, recorded.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, recorded.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{
 			pattern:   "**/*.ts",
 			files:     []string{"c.ts"},
@@ -815,10 +885,10 @@ func TestHandle_ContinueWithNothingToResume(t *testing.T) {
 
 			em := newRecordingEmitter()
 			const chatID = "review-nothing-chat"
-			cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+			cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 			f := NewFactory()
-			f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: tc.outcomes})
+			f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: tc.outcomes})
 
 			out := dispatchContinue(t, f, cs, chatID, "review", "-c")
 
@@ -842,10 +912,10 @@ func TestHandle_ContinueRejectedWhileAReviewRuns(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-busy-chat"
-	cs, _ := newContinueChatSession(t, chatID, runner.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, runner.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, runner.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, runner.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -870,10 +940,10 @@ func TestHandle_ContinueTwiceReportsNothingLeft(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-twice-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -918,11 +988,11 @@ func TestHandle_ContinuationOrdersTheLines(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-order-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -983,10 +1053,10 @@ func TestHandle_ContinuationVerdictCarriesTheDigest(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-cont-digest-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1009,8 +1079,8 @@ func TestHandle_ContinuationVerdictCarriesTheDigest(t *testing.T) {
 // spent, so the next `--continue` says so — the group did reach the
 // agent, it was already retried.
 //
-// A spent group does not hold the review back any more: the review is
-// delivered, and the card names the group that died.
+// A spent group holds the review back: the review is not complete, so
+// nothing is delivered — the card names the group that died.
 func TestHandle_ContinueAfterAFailedRetryReportsTheSpentAttempt(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &reviewSessionStarter{name: "review-retried-agent", fail: true}
@@ -1018,10 +1088,10 @@ func TestHandle_ContinueAfterAFailedRetryReportsTheSpentAttempt(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-retried-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1047,9 +1117,9 @@ func TestHandle_ContinueAfterAFailedRetryReportsTheSpentAttempt(t *testing.T) {
 
 	out := dispatchContinue(t, f, cs, chatID, "review", "-c")
 
-	// The review was delivered with the group that died named in it:
-	// there is nothing left to continue.
-	if !strings.Contains(out.Reply, "the last review completed") {
+	// The group's recovery attempt is spent: the review is not
+	// complete and nothing is left to continue.
+	if !strings.Contains(out.Reply, "already retried") {
 		t.Fatalf("unexpected reply: %q", out.Reply)
 	}
 	if strings.Contains(out.Reply, "never reached the agent") {
@@ -1069,10 +1139,10 @@ func TestHandle_ReviewWithoutGroupsKeepsTheResumeState(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-empty-diff-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1105,11 +1175,11 @@ func TestHandle_ContinuationAddsItsGroupToTheRecord(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-clobber-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -1117,8 +1187,9 @@ func TestHandle_ContinuationAddsItsGroupToTheRecord(t *testing.T) {
 	waitForStart(t, starter)
 
 	// A newer review finished while the continuation was still
-	// running: it brought a group of its own.
-	f.record(chatID, starter.name, "/newer/ws", reviewRun{outcomes: []reviewOutcome{
+	// running: it brought a group of its own. It ran in the same
+	// context, so the record is the same one.
+	f.record(chatID, starter.name, reviewContext{cwd: "/recorded/ws"}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}, sessionID: "sess-go", err: errors.New("boom")},
 	}})
 	close(starter.block)

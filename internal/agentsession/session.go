@@ -1594,6 +1594,11 @@ func (as *AgentSession) New(ctx context.Context) error {
 	if h == nil {
 		return ErrNotRunning
 	}
+	// The conversation the old session id names is about to be gone.
+	// The id is cleared before the bridge resets, so nothing can read
+	// it as the id of the current conversation: the new id arrives
+	// with the bridge's fresh Ready event.
+	as.SetSessionID("")
 	return h.New(ctx)
 }
 

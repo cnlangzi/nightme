@@ -11,6 +11,11 @@ package review
 // A run that leaves the review pending delivers nothing: the card says
 // what is still missing and how to finish it, and the findings wait
 // for the round that completes the review.
+//
+// The findings belong to the conversation the review ran in. When the
+// chat moved on while the review ran, they are not handed over: the
+// agent would answer a review that belongs to a conversation it never
+// saw.
 
 import (
 	"context"
@@ -66,12 +71,19 @@ type reviewDelivery struct {
 
 // deliver hands the run's result to the chat.
 //
-// The review is delivered when no group can be picked up any more: the
-// card carries the verdict and the findings table, and the agent gets
-// the merged document — once. A review that is not over yet delivers
+// The review is delivered when every group of it succeeded: the card
+// carries the verdict and the findings table, and the agent gets the
+// merged document — once. A review that is not over yet delivers
 // nothing: the card says what is missing and how to finish it.
+//
+// The findings belong to the conversation the review ran in. When the
+// chat moved on while the review ran, they are not handed over.
 func (f *Factory) deliver(d reviewDelivery) {
 	pending := d.rec.pending()
+	// The context gate: the record belongs to the conversation the
+	// review ran in, and the chat's context is the conversation it is
+	// in now.
+	moved := !d.rec.context.matches(currentContext(d.cs))
 	verdict := newVerdict(d.rec, pending)
 
 	// The end hint goes into the sink BEFORE the drain, so it lands
@@ -107,17 +119,13 @@ func (f *Factory) deliver(d reviewDelivery) {
 	digest := ""
 	if !pending {
 		digest = reviewDigest(d.rec)
-		// The review is over: the record knows it before the card
-		// goes out. The user reads the card and may ask for a
-		// continuation right away — there is nothing left to pick up.
-		f.markDelivered(d.chatID, d.rec.findings, d.rec.deliveredContributions())
 	}
 	if d.ctx.Err() == nil {
 		sendVerdict(d.ctx, d.emitter, d.chatID, d.replyTo, d.runner, d.result,
 			verdict, digest)
 	}
 
-	d.report(verdict, pending)
+	d.report(verdict, pending, moved)
 
 	if pending {
 		// The review is not over: nothing is injected, and the
@@ -126,11 +134,21 @@ func (f *Factory) deliver(d reviewDelivery) {
 		return
 	}
 
+	if moved {
+		// The chat moved on while the review ran: the findings are
+		// not handed to an agent that never asked for them. The chat
+		// says so — the findings stay in the record, and the record
+		// is void for a chat that is no longer the conversation it
+		// belongs to.
+		sendReviewLine(d.ctx, d.emitter, d.chatID, d.replyTo, d.runner, reviewContextMovedNotice)
+		return
+	}
+
 	// The merged document — rebuilt from the record, so it carries
 	// every group's findings, not only this run's. The notices of
 	// every round of the review ride along: the agent reads them with
 	// the findings.
-	formatted := agent.FormatReviewMessage(d.rec.workspace, d.runner,
+	formatted := agent.FormatReviewMessage(d.rec.context.cwd, d.runner,
 		d.rec.mergedDocument(), d.rec.notes...)
 	blocks := []agent.ContentBlock{{
 		Type: agent.ContentText,
@@ -143,8 +161,8 @@ func (f *Factory) deliver(d reviewDelivery) {
 	//
 	// The self-verdict waits for that turn: it is where the fixes the
 	// findings asked for land.
-	before := readBaseline(d.ctx, d.rec.workspace)
-	selfVerdict := watchSelfVerdict(d.ctx, d.cs, d.replyTo, d.rec.workspace, d.runner,
+	before := readBaseline(d.ctx, d.rec.context.cwd)
+	selfVerdict := watchSelfVerdict(d.ctx, d.cs, d.replyTo, d.rec.context.cwd, d.runner,
 		before, len(d.rec.findings))
 	injectWork := d.cs.HoldUntilPromptEnd(d.replyTo)
 	if err := d.sendBlocks(d.ctx, blocks, agentsession.WithReplyTo(d.replyTo)); err != nil {
@@ -169,18 +187,20 @@ func (f *Factory) deliver(d reviewDelivery) {
 			Status:     http.StatusInternalServerError,
 			StatusText: "review findings could not be delivered to the agent",
 			Data: map[string]string{
-				KeyAgent: d.runner, BoolKeyDelivered: "false",
+				KeyAgent: d.runner, BoolKeyDelivered: "false", BoolKeyPending: "true",
 			},
 		})
 		injectWork.Release()
 		// No turn will run, so nothing was fixed: give the share of
 		// the message's work back.
 		selfVerdict.release()
-		// The findings never reached the agent: they go back into the
-		// cache, and the next review command delivers them.
-		f.restoreFindings(d.chatID, d.rec.findings, d.rec.deliveredContributions())
 		return
 	}
+
+	// The findings reached the agent: the review is over. The record
+	// keeps only the mark that it was delivered — the next review
+	// starts from scratch, and its group count is its own.
+	f.markDelivered(d.chatID)
 }
 
 // injectionRefusalLine renders the reason the injection was refused,
@@ -208,31 +228,52 @@ func injectionRefusalLine(err error) string {
 	return "The findings were not delivered to the agent: " + refused.Reason + "."
 }
 
+// reviewContextMovedNotice tells the chat that the findings were not
+// handed over: the chat moved on while the review ran.
+const reviewContextMovedNotice = "⚠️ the chat moved on while the review ran — " +
+	"the findings were not delivered to the agent"
+
 // report tells the message what the run did.
 //
-// A review that is delivered is a success — unless a group died for
-// good, which is not a clean result. A review that is not over yet is
-// incomplete: the findings are in, but the review is not.
-func (d reviewDelivery) report(verdict verdict, pending bool) {
+// A review that is delivered is a success. A review that is not over
+// yet is incomplete: the findings are in, but the review is not — and
+// a continuation can finish it. A review whose chat moved on is not
+// delivered either: the findings stayed where they were.
+//
+// The unfinished count is what a continuation can still pick up: the
+// groups whose recovery chance is not spent. A group that is spent
+// counts as nothing — a continuation would spin on it.
+func (d reviewDelivery) report(verdict verdict, pending, moved bool) {
 	success := true
 	status := http.StatusOK
 	summary := "review delivered"
-	if pending || len(verdict.failed) > 0 {
+	switch {
+	case pending:
 		success = false
 		status = http.StatusInternalServerError
 		summary = fmt.Sprintf("%d of %d groups unfinished", len(verdict.failed), verdict.groups)
+		if d.rec.recoverableGroups() > 0 {
+			summary += " — /review --continue finishes them"
+		}
+	case moved:
+		success = false
+		status = http.StatusInternalServerError
+		summary = "the review's context changed — the findings were not delivered to the agent"
 	}
 	data := d.data
 	if data == nil {
 		data = map[string]string{}
 	}
 	if verdict.groups > 0 {
-		data[KeyUnfinished] = strconv.Itoa(len(verdict.failed))
+		data[KeyUnfinished] = strconv.Itoa(d.rec.recoverableGroups())
 	}
 	if verdict.findings > 0 {
 		data[KeyFindings] = strconv.Itoa(verdict.findings)
 	}
-	data[BoolKeyDelivered] = strconv.FormatBool(!pending)
+	data[BoolKeyDelivered] = strconv.FormatBool(!pending && !moved)
+	if pending || moved {
+		data[BoolKeyPending] = "true"
+	}
 	d.work.Report(outcome.Outcome{
 		Success:    success,
 		Status:     status,
@@ -241,80 +282,24 @@ func (d reviewDelivery) report(verdict verdict, pending bool) {
 	})
 }
 
-// markDelivered empties the chat's cache of the findings that were
-// delivered, marks the outputs that reached the agent and marks the
-// record as delivered.
+// markDelivered empties the chat's record: the review is over, and
+// the next round starts from scratch.
 //
-// The groups' states stay: they are what a later `--continue` reads.
-func (f *Factory) markDelivered(chatID string, delivered []reviewFinding, outputs []reviewContribution) {
+// Only the mark that the review was delivered stays: a `--continue`
+// after the delivery has nothing to pick up, and the next review's
+// group count is its own.
+func (f *Factory) markDelivered(chatID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec, ok := f.records[chatID]
 	if !ok {
 		return
 	}
-	rec.findings = withoutFindings(rec.findings, delivered)
-	rec.contributions = markContributions(rec.contributions, outputs, true)
-	rec.delivered = len(rec.findings) == 0
+	rec.outcomes = nil
+	rec.plan = nil
+	rec.findings = nil
+	rec.contributions = nil
+	rec.notes = nil
+	rec.delivered = true
 	f.records[chatID] = rec
-}
-
-// restoreFindings puts the findings that never reached the agent back
-// into the chat's cache: the review is not over, and the next review
-// command delivers them.
-func (f *Factory) restoreFindings(chatID string, findings []reviewFinding, outputs []reviewContribution) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rec, ok := f.records[chatID]
-	if !ok {
-		return
-	}
-	for _, f := range findings {
-		if holdsFinding(rec.findings, f.groupKey, f.finding) {
-			continue
-		}
-		rec.findings = append(rec.findings, f)
-	}
-	rec.contributions = markContributions(rec.contributions, outputs, false)
-	rec.delivered = false
-	f.records[chatID] = rec
-}
-
-// markContributions marks the given outputs as delivered (or not) in
-// the record's contributions.
-func markContributions(contributions, outputs []reviewContribution, delivered bool) []reviewContribution {
-	if len(outputs) == 0 {
-		return contributions
-	}
-	marked := make([]reviewContribution, 0, len(contributions))
-	for _, c := range contributions {
-		for _, o := range outputs {
-			if c.source == o.source && c.pattern == o.pattern && c.text == o.text {
-				c.delivered = delivered
-				break
-			}
-		}
-		marked = append(marked, c)
-	}
-	return marked
-}
-
-// withoutFindings returns the findings that are not in the delivered
-// set.
-func withoutFindings(findings, delivered []reviewFinding) []reviewFinding {
-	if len(delivered) == 0 {
-		return findings
-	}
-	gone := make(map[reviewFinding]bool, len(delivered))
-	for _, f := range delivered {
-		gone[f] = true
-	}
-	var kept []reviewFinding
-	for _, f := range findings {
-		if gone[f] {
-			continue
-		}
-		kept = append(kept, f)
-	}
-	return kept
 }

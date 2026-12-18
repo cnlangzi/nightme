@@ -91,8 +91,9 @@ type Outcome struct {
 | `groups` | review 跑了几组（`/review`） |
 | `findings` | review 收集到的 findings 条数（`/review`） |
 | `continued_groups` | 续跑完成了几组（`/review --continue` 只跑没完成的那几组：跑到 agent 的那几组续跑，没跑到的那几组重跑） |
-| `unfinished` | 没跑完的项数（`/review` 的 fan-out 跑过就有：全部跑完时是 `0`；fan-out 之前就失败就没有这个键） |
+| `unfinished` | 还能被捡起来的项数（`/review`：`--continue` 捡得起的 group 数 —— 恢复机会用完的不算，捡不动；fan-out 跑过就有，全部跑完时是 `0`；fan-out 之前就失败就没有这个键） |
 | `delivered` | `/review` 的 findings 有没有交付给 agent（`"false"` = 这次 review 还没到齐，findings 还在等；`"true"` = 已经注入 agent） |
+| `pending` | `/review` 这次 review 还没交付（`"true"` = 还没到齐，findings 还在等；交付之后这个键不出现） |
 | `addressed` | `/review` 的 findings 有没有被处理（`"true"` = findings 交到 agent 手里之后，工作区多了新提交或新改动；`"false"` = 工作区没变）；没有 findings、agent 回合没有干净结束、工作区读不到时都没有这个键 |
 | `subcommand` | 被 `/gtw abort` 取消的子命令 |
 | `elapsed` | 被取消的子命令（`/gtw abort`）或 review（`/review --abort`）已经跑了多久 |
@@ -131,7 +132,7 @@ type Outcome struct {
 | `409` | 与眼下的世界冲突：分支已存在、issue 被占、工作区脏、PR 没提交 |
 | `429` | 上游在限流 |
 | `499` | 有人把它停了（`/stop` 停掉的回合、`/gtw abort` 取消的命令、`/review --abort` 取消的 review） |
-| `500` | 坏了：agent 没跑成、工作区读不了、状态文件坏了、回合死了 |
+| `500` | 坏了：agent 没跑成、工作区读不了、状态文件坏了、回合死了；`/review` 的这次 review 还没到齐（`Data` 里带 `pending="true"`） |
 | `501` | agent 不支持这个动作 |
 | `503` | 平台或上游不可用：label 写不上、provider 连不上、队列满了 |
 | `0` | 没人报过结论 |

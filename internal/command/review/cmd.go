@@ -34,8 +34,10 @@
 //     "continue"), a group that never reached the agent is re-run (a
 //     fresh session carries the prompt the group was asked to run).
 //     The merged result is delivered exactly like a review's. The
-//     resume state lives in the factory's memory, keyed by chat id —
-//     nothing is written to disk.
+//     resume state lives in the factory's memory, keyed by chat id and
+//     belonging to the chat's context (its workspace and the
+//     conversation of its selected agent session) — nothing is written
+//     to disk.
 //   - `--abort` stops the review (or the continuation) that is
 //     running in this chat: the run's context is cancelled, which
 //     closes the agent sessions of its groups. The stopped groups
@@ -549,6 +551,12 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	sendBlocks := as.SendBlocks // close over SendBlocks for Inject
 	emitter := cs.Emitter()
 
+	// The context this round runs in: the workspace it reviews and
+	// the conversation of the agent session the findings are meant
+	// for. The record keeps it, and the chat's own context is
+	// compared against it before the findings are handed over.
+	runCtx := currentContext(cs)
+
 	// The review outlives the command: the command returns as soon
 	// as the goroutine is launched, but the review itself runs for
 	// minutes and then feeds the findings back into the chat's
@@ -606,7 +614,7 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	// `/review --abort` can stop the run. It is registered BEFORE the
 	// goroutine starts, so an abort that arrives right after the
 	// command returned cannot race the registration.
-	revCtx, handle := f.newRun(chatID, cs.Context(), runnerName, "review")
+	revCtx, handle := f.newRun(chatID, cs.Context(), runnerName, reviewKindReview)
 	// The round this run belongs to: a run that started earlier does
 	// not overwrite the state a newer round found.
 	round := f.newRound()
@@ -693,8 +701,9 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 		groupOutcomes := collector.results()
 		var rec reviewRecord
 		if len(groupOutcomes) > 0 {
-			rec = f.record(chatID, runnerName, workspace, reviewRun{
+			rec = f.record(chatID, runnerName, runCtx, reviewRun{
 				id:            round,
+				kind:          reviewKindReview,
 				notes:         result.Notes,
 				outcomes:      groupOutcomes,
 				contributions: collector.said(),
@@ -891,6 +900,11 @@ const continueText = "continue"
 // A group that reached the agent is resumed; a group that never
 // reached the agent is re-run with the prompt it was asked to run.
 //
+// The record belongs to a context: the chat's workspace and the
+// conversation of its selected agent session. A record that no longer
+// matches is another conversation's — it is dropped, and there is
+// nothing to continue.
+//
 // The runner is the agent recorded with the previous run — a session
 // belongs to one agent and cannot be moved to another, so the
 // four-tier runner resolution does not apply. The sessions run in the
@@ -913,6 +927,17 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 
 	rec, ok := f.lookup(chatID)
 	if !ok {
+		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound, "this chat has no review to continue"))
+		return replyWith(ctx, rt, notices,
+			"❌ no review to continue — run /review first",
+		), nil
+	}
+	// The record belongs to a context: the chat's workspace and the
+	// conversation of its selected agent session. When the chat moved
+	// on since the review ran, the record is another conversation's
+	// — it goes, and there is nothing to continue.
+	if !rec.context.matches(currentContext(cs)) {
+		f.drop(chatID)
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound, "this chat has no review to continue"))
 		return replyWith(ctx, rt, notices,
 			"❌ no review to continue — run /review first",
@@ -990,16 +1015,21 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	// The sessions run in the recorded workspace, not in the chat
 	// session's current one.
 	rc := agent.StartConfig{
-		Workspace: rec.workspace,
+		Workspace: rec.context.cwd,
 	}
 
 	// Capture the inputs the goroutine needs for an async reply. We
 	// grab them by value so the closure doesn't pin SlashInput / agent
 	// references for the whole continuation run.
 	replyTo := input.MessageID
-	workspace := rec.workspace
 	sendBlocks := as.SendBlocks // close over SendBlocks for Inject
 	emitter := cs.Emitter()
+
+	// The context this round runs in — the conversation the review
+	// belongs to. The chat's context matched the record's a moment
+	// ago; the record keeps the context of the round that completes
+	// it.
+	runCtx := currentContext(cs)
 
 	// The continuation outlives the command exactly like a plain
 	// review does — same hold, same reason. See handleReview.
@@ -1012,7 +1042,7 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	// `/review --abort` can stop it too. It is registered BEFORE the
 	// goroutine starts, so an abort that arrives right after the
 	// command returned cannot race the registration.
-	revCtx, handle := f.newRun(chatID, cs.Context(), runnerName, "continue")
+	revCtx, handle := f.newRun(chatID, cs.Context(), runnerName, reviewKindContinue)
 	// The round this run belongs to: a run that started earlier does
 	// not overwrite the state a newer round found.
 	round := f.newRound()
@@ -1109,8 +1139,9 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 		// came from — it is the only way to run the group on another
 		// agent.
 		carryPrompts(groupOutcomes, rec.outcomes)
-		merged := f.record(chatID, runnerName, workspace, reviewRun{
+		merged := f.record(chatID, runnerName, runCtx, reviewRun{
 			id:            round,
+			kind:          reviewKindContinue,
 			notes:         result.Notes,
 			outcomes:      groupOutcomes,
 			contributions: collector.said(),

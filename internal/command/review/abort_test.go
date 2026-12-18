@@ -643,10 +643,10 @@ func TestHandle_AbortStopsARunningContinuation(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-abort-cont-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}, sessionID: "sess-go", err: errors.New("boom")},
 	}})
 
@@ -786,7 +786,7 @@ func TestHandle_AbortedContinuationKeepsTheSessionIds(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-abort-ids-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	// More groups than the fan-out's semaphore has slots, so the last
 	// one waits for a slot that only frees when the abort unwinds the
@@ -803,7 +803,7 @@ func TestHandle_AbortedContinuationKeepsTheSessionIds(t *testing.T) {
 	}
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: outcomes})
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: outcomes})
 
 	hold := cs.Hold("msg-1")
 	dispatchWithMessage(t, f, cs, chatID, "msg-1", "review", "-c")

@@ -389,11 +389,11 @@ func TestHandle_ContinueResumesTheTimedOutGroup(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-timeout-continue-chat"
-	cs, _ := newContinueChatSession(t, chatID, chatRunner.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, chatRunner.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, recorded.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, recorded.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{
 			pattern:   "**/*.ts",
 			files:     []string{"c.ts"},

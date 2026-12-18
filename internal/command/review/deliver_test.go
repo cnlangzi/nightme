@@ -40,6 +40,9 @@ type reviewFanoutStarter struct {
 	// suffix is appended to every group's output — the text of the
 	// round that produced it.
 	suffix string
+	// block, when non-nil, holds the review after it reported its
+	// plan: the chat can move on while the review runs.
+	block chan struct{}
 
 	mu      sync.Mutex
 	started []agent.StartConfig
@@ -63,10 +66,17 @@ func (s *reviewFanoutStarter) RunOnce(context.Context, agent.StartConfig, []agen
 	return agent.RunResult{}, errors.New("reviewFanoutStarter: RunOnce must not be used on the session path")
 }
 
-func (s *reviewFanoutStarter) Review(_ context.Context, _ agent.StartConfig, opts ...agent.RunOnceOption) (agent.RunResult, error) {
+func (s *reviewFanoutStarter) Review(ctx context.Context, _ agent.StartConfig, opts ...agent.RunOnceOption) (agent.RunResult, error) {
 	cfg := agent.ParseRunOnceOptions(opts)
 	if cfg.OnReviewPlan != nil {
 		cfg.OnReviewPlan(s.groups)
+	}
+	if s.block != nil {
+		select {
+		case <-s.block:
+		case <-ctx.Done():
+			return agent.RunResult{}, ctx.Err()
+		}
 	}
 	sections := make([]agent.ReviewGroupSection, 0, len(s.groups))
 	for i, g := range s.groups {
@@ -204,6 +214,131 @@ func TestHandle_ReviewWithAFailedGroupDeliversNothing(t *testing.T) {
 	}
 }
 
+// TestHandle_ReviewWithADeadGroupDeliversNothing: a group that failed
+// twice is spent — the review is not complete, so its findings stay
+// where they are: a partial review reads as a complete one, and the
+// agent would answer a review that is missing a group.
+func TestHandle_ReviewWithADeadGroupDeliversNothing(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &reviewFanoutStarter{
+		name: "review-dead-group-agent",
+		groups: []agent.ReviewPlanGroup{
+			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
+			{Pattern: "**/*.ts", Label: "**/*.ts", Files: []string{"c.ts"}},
+		},
+		failed:    1,
+		failAgain: true,
+	}
+	agents.registry.Register(starter)
+
+	em := newRecordingEmitter()
+	const chatID = "review-dead-group-chat"
+	cs, asDriver := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+
+	f := NewFactory()
+	dispatchContinue(t, f, cs, chatID, "review")
+	em.waitForOutReply(t, "/review --continue")
+	waitUntilIdle(t, f, chatID)
+
+	// The failed group is picked up and fails again: its one recovery
+	// attempt is spent, and the review is still not complete.
+	dispatchContinue(t, f, cs, chatID, "review", "-c")
+	// The verdict is the last thing the delivery sends: waiting for it
+	// means the delivery has run.
+	em.waitForOutReply(t, "already retried")
+	waitUntilIdle(t, f, chatID)
+
+	if blocks := asDriver.blocks(); len(blocks) != 0 {
+		t.Errorf("the incomplete review injected %d blocks, want none:\n%s", len(blocks), blocks[0].Text)
+	}
+}
+
+// TestHandle_ReviewInANewConversationIsNotDelivered: the findings
+// belong to the conversation the review ran in. When the chat moved on
+// while the review ran, they are not handed to the agent — it would
+// answer a review that belongs to a conversation it never saw.
+func TestHandle_ReviewInANewConversationIsNotDelivered(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &reviewFanoutStarter{
+		name: "review-moved-on-agent",
+		groups: []agent.ReviewPlanGroup{
+			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
+		},
+		block: make(chan struct{}),
+	}
+	agents.registry.Register(starter)
+
+	em := newRecordingEmitter()
+	const chatID = "review-moved-on-chat"
+	cs, asDriver := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	as := cs.SelectedAgentSession()
+	as.SetSessionID("sess-before")
+
+	f := NewFactory()
+	dispatchContinue(t, f, cs, chatID, "review")
+	// The plan line means the review is in flight.
+	em.waitForOutReply(t, "review · ")
+
+	// The chat starts a new conversation while the review runs.
+	as.SetSessionID("sess-after")
+	close(starter.block)
+	waitUntilIdle(t, f, chatID)
+
+	// The notice is the last thing the delivery does: waiting for it
+	// means the delivery has run.
+	notice := em.waitForOutReply(t, "the findings were not delivered")
+	if !strings.Contains(notice.Text, "the chat moved on") {
+		t.Errorf("the chat does not learn that the findings stayed behind:\n%s", notice.Text)
+	}
+	if blocks := asDriver.blocks(); len(blocks) != 0 {
+		t.Errorf("the review injected %d blocks into the new conversation, want none:\n%s", len(blocks), blocks[0].Text)
+	}
+}
+
+// TestHandle_TheGroupCountHasOneSource: the groups of a delivery are
+// counted once — the verdict counts the groups of the review, the
+// document the agent reads counts the same ones, and the plan line
+// says how many groups this round ran.
+func TestHandle_TheGroupCountHasOneSource(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &reviewFanoutStarter{
+		name: "review-count-agent",
+		groups: []agent.ReviewPlanGroup{
+			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
+			{Pattern: "**/*.ts", Label: "**/*.ts", Files: []string{"c.ts"}},
+		},
+		failed: 1,
+		reply:  "- **high**: c.ts:7 — the resumed finding",
+	}
+	agents.registry.Register(starter)
+
+	em := newRecordingEmitter()
+	const chatID = "review-count-chat"
+	cs, asDriver := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+
+	f := NewFactory()
+	dispatchContinue(t, f, cs, chatID, "review")
+	em.waitForOutReply(t, "/review --continue")
+	waitUntilIdle(t, f, chatID)
+
+	// The continuation runs the one group that is left.
+	dispatchContinue(t, f, cs, chatID, "review", "-c")
+	waitUntilIdle(t, f, chatID)
+
+	// The plan line counts this round's groups, and says so.
+	plan := em.waitForOutReply(t, "1 subagent (this round)")
+	if !strings.Contains(plan.Text, "🔍 review ·") {
+		t.Errorf("the plan line does not name the round:\n%s", plan.Text)
+	}
+
+	// The verdict counts the groups of the review — both of them.
+	em.waitForOutReply(t, "review · 2 subagents")
+	injected := waitForBlocks(t, asDriver, 1)[0].Text
+	if !strings.Contains(injected, "Reviewed 2 groups.") {
+		t.Errorf("the document does not count the same groups as the verdict:\n%s", injected)
+	}
+}
+
 // TestHandle_ReviewAndContinueDeliverTheFindingsOnce: the review and
 // the continuation that finishes it are delivered together — one
 // document for the agent, one table for the card.
@@ -335,10 +470,10 @@ func TestHandle_ReviewDeliversTheDocumentTheFanOutProduced(t *testing.T) {
 	}
 }
 
-// TestHandle_DeliveryMarksTheOutputAsDelivered: the output the
-// delivery handed the agent does not go into the next delivery — the
-// agent already has it.
-func TestHandle_DeliveryMarksTheOutputAsDelivered(t *testing.T) {
+// TestHandle_DeliveryEmptiesTheRecord: the delivery empties the
+// record — the next review starts from scratch, and the output the
+// agent already has does not go into the next delivery.
+func TestHandle_DeliveryEmptiesTheRecord(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &reviewFanoutStarter{
 		name:   "review-rounds-agent",
@@ -362,11 +497,11 @@ func TestHandle_DeliveryMarksTheOutputAsDelivered(t *testing.T) {
 	if !ok {
 		t.Fatal("the review kept no record")
 	}
-	if len(rec.contributions) != 1 {
-		t.Fatalf("the record holds %d contributions, want 1", len(rec.contributions))
+	if len(rec.outcomes) != 0 {
+		t.Errorf("the delivered record still holds %d outcomes, want none", len(rec.outcomes))
 	}
-	if !rec.contributions[0].delivered {
-		t.Error("the output the agent received is not marked as delivered")
+	if len(rec.contributions) != 0 {
+		t.Errorf("the delivered record still holds %d contributions, want none", len(rec.contributions))
 	}
 	if doc := rec.mergedDocument(); strings.Contains(doc, "of the first round") {
 		t.Errorf("the delivered output is in the next document again:\n%s", doc)
@@ -410,11 +545,15 @@ func TestHandle_FailedInjectionReportsNotDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreate: %v", err)
 	}
-	if err := cs.SetSelectedCwd(t.TempDir()); err != nil {
+	// The chat's selected cwd and the agent session's cwd are the
+	// same directory: that is the key the chat resolves the agent
+	// session by.
+	dir := t.TempDir()
+	if err := cs.SetSelectedCwd(dir); err != nil {
 		t.Fatalf("SetSelectedCwd: %v", err)
 	}
 	cs.WithEmitter(em)
-	as := chatsession.NewAgentSession("as-"+chatID, cs.ID, starter.name, t.TempDir(), nil)
+	as := chatsession.NewAgentSession("as-"+chatID, cs.ID, starter.name, dir, nil)
 	agentstest.SetHandle(as, liveAgent(starter.name, &failingDriver{}))
 	agentstest.SetStatus(as, agentsession.StatusRunning)
 	cs.AttachAgentSessionForTest(as)

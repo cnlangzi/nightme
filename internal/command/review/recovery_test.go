@@ -39,6 +39,10 @@ func TestSpec_UsageDescribesTheContinuation(t *testing.T) {
 // TestHandle_ReviewKeepsTheGroupPrompt: the record of the last
 // review holds the prompt each group ran — a group that never reached
 // the agent is re-run with it.
+//
+// The group fails: a review that is not complete keeps its record, and
+// the prompt is what a later round replays. A review that is delivered
+// empties its record — there is nothing left to re-run.
 func TestHandle_ReviewKeepsTheGroupPrompt(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &planReviewStarter{
@@ -46,6 +50,7 @@ func TestHandle_ReviewKeepsTheGroupPrompt(t *testing.T) {
 		groups: []agent.ReviewPlanGroup{
 			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
 		},
+		failed: 1,
 		prompt: "the group's prompt",
 		texts:  []string{"the findings"},
 	}
@@ -83,11 +88,11 @@ func TestHandle_ContinueRerunsTheGroupThatNeverStarted(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-rerun-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 	enableThink(t, cs)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.go", files: []string{"a.go"}},
 		{
 			pattern: "**/*.ts",
@@ -107,7 +112,7 @@ func TestHandle_ContinueRerunsTheGroupThatNeverStarted(t *testing.T) {
 	if cfgs[0].SessionID != "" {
 		t.Errorf("the re-run carried session id %q, want none (it is a fresh session)", cfgs[0].SessionID)
 	}
-	if cfgs[0].Workspace != "/recorded/ws" {
+	if cfgs[0].Workspace != cs.SelectedCwd() {
 		t.Errorf("the re-run workspace = %q, want the recorded workspace", cfgs[0].Workspace)
 	}
 
@@ -130,10 +135,10 @@ func TestHandle_ContinueRecoversAGroupOnlyOnce(t *testing.T) {
 
 	em := newRecordingEmitter()
 	const chatID = "review-once-chat"
-	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+	cs, _ := newContinueChatSession(t, chatID, starter.name, "/recorded/ws", em)
 
 	f := NewFactory()
-	f.record(chatID, starter.name, "/recorded/ws", reviewRun{outcomes: []reviewOutcome{
+	f.record(chatID, starter.name, reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "**/*.ts", files: []string{"c.ts"}, sessionID: "sess-ts", err: errors.New("boom")},
 	}})
 
@@ -143,9 +148,9 @@ func TestHandle_ContinueRecoversAGroupOnlyOnce(t *testing.T) {
 
 	out := dispatchContinue(t, f, cs, chatID, "review", "-c")
 
-	// The review is over — it was delivered with the group that died
-	// named in it — so there is nothing to continue.
-	if !strings.Contains(out.Reply, "the last review completed") {
+	// The group's recovery attempt is spent: the review is not
+	// complete, and there is nothing a continuation can pick up.
+	if !strings.Contains(out.Reply, "already retried") {
 		t.Fatalf("unexpected reply: %q", out.Reply)
 	}
 	if got := len(starter.startedConfigs()); got != started {
@@ -312,7 +317,7 @@ func TestReviewContinueOutcome_SpeaksOfContinuedGroups(t *testing.T) {
 
 	cs, em := newOutcomeChat(t, "review-continue-summary", "reviewer")
 	f := NewFactory()
-	f.record(cs.ChatID, "reviewer", cs.SelectedCwd(), reviewRun{outcomes: []reviewOutcome{
+	f.record(cs.ChatID, "reviewer", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 		{pattern: "group-1", files: []string{"a.go"}, sessionID: "sess-1", err: errors.New("boom")},
 		{pattern: "group-2", files: []string{"b.go"}, sessionID: "sess-2", err: errors.New("boom")},
 	}})
@@ -335,8 +340,9 @@ func TestReviewContinueOutcome_SpeaksOfContinuedGroups(t *testing.T) {
 	got := waitOutcome(t, em, 5*time.Second)
 	assertOutcome(t, got, http.StatusInternalServerError, map[string]string{
 		"continued_groups": "2",
-		"unfinished":       "1",
-		"delivered":        "true",
+		"unfinished":       "0",
+		"delivered":        "false",
+		"pending":          "true",
 	})
 	if got.StatusText != "1 of 2 groups unfinished" {
 		t.Errorf("the summary = %q, want %q", got.StatusText, "1 of 2 groups unfinished")

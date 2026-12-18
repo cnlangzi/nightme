@@ -114,9 +114,136 @@ func TestRecord_MergeDropsTheRepeatedFinding(t *testing.T) {
 	}
 }
 
-// TestRecord_PendingUntilNoGroupCanBePickedUp: the review is pending
-// while a failed group can still be picked up by a continuation.
-func TestRecord_PendingUntilNoGroupCanBePickedUp(t *testing.T) {
+// TestRecord_ANewReviewAbandonsTheGroupsThatFailed: a new review does
+// not carry the groups that failed over — they have had their one
+// recovery chance. The groups that finished stay, with their findings.
+func TestRecord_ANewReviewAbandonsTheGroupsThatFailed(t *testing.T) {
+	rec := testRecord(
+		[]reviewOutcome{
+			{pattern: "**/*.go"},
+			{pattern: "**/*.ts", err: errors.New("boom")},
+		},
+		[]reviewContribution{
+			testContribution("**/*.go", agent.ReviewFinding{Path: "a.go", Content: "the problem"}),
+		},
+		nil,
+	)
+	rec.merge(reviewRun{
+		kind: reviewKindReview,
+		outcomes: []reviewOutcome{
+			{pattern: "**/*.rs"},
+			{pattern: "**/*.py"},
+		},
+		contributions: []reviewContribution{
+			testContribution("**/*.rs"),
+			testContribution("**/*.py"),
+		},
+	})
+
+	if len(rec.outcomes) != 3 {
+		t.Fatalf("the record holds %d outcomes, want 3 (the group that finished and the two of this round)", len(rec.outcomes))
+	}
+	for _, o := range rec.outcomes {
+		if o.pattern == "**/*.ts" {
+			t.Errorf("the group that failed is still in the review: %+v", o)
+		}
+	}
+	if failed := rec.failedGroups(); len(failed) != 0 {
+		t.Errorf("the failure block names %d groups, want none", len(failed))
+	}
+	if len(rec.findings) != 1 {
+		t.Errorf("the record holds %d findings, want the one of the group that finished", len(rec.findings))
+	}
+}
+
+// TestRecord_RecordOfAnotherContextIsDropped: a record that belongs to
+// another conversation goes when a round writes this one — the chat
+// moved on, and the groups and findings of the old conversation are
+// not its own.
+func TestRecord_RecordOfAnotherContextIsDropped(t *testing.T) {
+	f := NewFactory()
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws", sessionID: "sess-1"}, reviewRun{
+		outcomes: []reviewOutcome{{pattern: "**/*.go", err: errors.New("boom")}},
+	})
+
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws", sessionID: "sess-2"}, reviewRun{
+		outcomes: []reviewOutcome{{pattern: "**/*.ts"}},
+	})
+
+	rec, ok := f.lookup("chat-a")
+	if !ok {
+		t.Fatal("the record is gone")
+	}
+	if len(rec.outcomes) != 1 {
+		t.Fatalf("the record holds %d outcomes, want the one of this round", len(rec.outcomes))
+	}
+	if rec.outcomes[0].pattern != "**/*.ts" {
+		t.Errorf("the record holds the group of the old conversation: %+v", rec.outcomes[0])
+	}
+}
+
+// TestRecord_AnOlderRoundDoesNotDropTheNewerFailure: a round that
+// started before the round that wrote the states does not touch them —
+// it may not drop the groups the newer round found failed.
+func TestRecord_AnOlderRoundDoesNotDropTheNewerFailure(t *testing.T) {
+	rec := testRecord(
+		[]reviewOutcome{{pattern: "**/*.go", err: errors.New("boom")}},
+		nil,
+		nil,
+	)
+	rec.generation = 2
+	rec.merge(reviewRun{
+		id:       1,
+		kind:     reviewKindReview,
+		outcomes: []reviewOutcome{{pattern: "**/*.go", err: errors.New("boom")}},
+	})
+
+	if len(rec.outcomes) != 1 {
+		t.Fatalf("the record holds %d outcomes, want the newer round's one", len(rec.outcomes))
+	}
+	if !rec.pending() {
+		t.Error("the record is not pending any more — the newer round's failed group is gone")
+	}
+}
+
+// TestFactory_DeliveryLeavesANewerRoundsRecordAlone: a newer round
+// that merged while the delivery was in flight owns the record — the
+// delivery does not wipe its groups.
+func TestFactory_DeliveryLeavesANewerRoundsRecordAlone(t *testing.T) {
+	f := NewFactory()
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws"}, reviewRun{
+		id:       1,
+		outcomes: []reviewOutcome{{pattern: "**/*.go"}},
+	})
+	// A newer round merges while the first one is still in flight.
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws"}, reviewRun{
+		id:       2,
+		outcomes: []reviewOutcome{{pattern: "**/*.ts", err: errors.New("boom")}},
+	})
+
+	// The first round's delivery lands late.
+	f.markDelivered("chat-a", 1)
+
+	rec, ok := f.lookup("chat-a")
+	if !ok {
+		t.Fatal("the record is gone")
+	}
+	if len(rec.outcomes) != 2 {
+		t.Fatalf("the record holds %d outcomes, want the groups of both rounds", len(rec.outcomes))
+	}
+	if !rec.pending() {
+		t.Error("the newer round's failed group is gone")
+	}
+	if rec.delivered {
+		t.Error("the record says the review was delivered")
+	}
+}
+
+// TestRecord_PendingUntilEveryGroupFinished: the review is pending
+// while a group of it has not finished — a group whose recovery
+// attempt is spent counts too: the review it belongs to is not
+// complete, whatever happens to the group next.
+func TestRecord_PendingUntilEveryGroupFinished(t *testing.T) {
 	cases := []struct {
 		name    string
 		outcome reviewOutcome
@@ -124,8 +251,8 @@ func TestRecord_PendingUntilNoGroupCanBePickedUp(t *testing.T) {
 	}{
 		{"the group reached the agent", reviewOutcome{pattern: "**/*.go", sessionID: "sess-go", err: errors.New("boom")}, true},
 		{"the group kept its prompt", reviewOutcome{pattern: "**/*.go", prompt: "the prompt", err: errors.New("boom")}, true},
-		{"the group's recovery attempt is spent", reviewOutcome{pattern: "**/*.go", sessionID: "sess-go", spent: true, err: errors.New("boom")}, false},
-		{"the group reached neither the agent nor a prompt", reviewOutcome{pattern: "**/*.go", err: errors.New("boom")}, false},
+		{"the group's recovery attempt is spent", reviewOutcome{pattern: "**/*.go", sessionID: "sess-go", spent: true, err: errors.New("boom")}, true},
+		{"the group reached neither the agent nor a prompt", reviewOutcome{pattern: "**/*.go", err: errors.New("boom")}, true},
 		{"the group finished", reviewOutcome{pattern: "**/*.go"}, false},
 	}
 	for _, tc := range cases {
@@ -133,6 +260,31 @@ func TestRecord_PendingUntilNoGroupCanBePickedUp(t *testing.T) {
 			rec := testRecord([]reviewOutcome{tc.outcome}, nil, nil)
 			if got := rec.pending(); got != tc.pending {
 				t.Errorf("pending() = %v, want %v", got, tc.pending)
+			}
+		})
+	}
+}
+
+// TestRecord_RecoverableGroupsAreTheOnesAContinuationCanPickUp: the
+// groups a continuation can still finish — the ones whose recovery
+// chance is not spent and that have something to recover with.
+func TestRecord_RecoverableGroupsAreTheOnesAContinuationCanPickUp(t *testing.T) {
+	cases := []struct {
+		name        string
+		outcome     reviewOutcome
+		recoverable int
+	}{
+		{"the group reached the agent", reviewOutcome{pattern: "**/*.go", sessionID: "sess-go", err: errors.New("boom")}, 1},
+		{"the group kept its prompt", reviewOutcome{pattern: "**/*.go", prompt: "the prompt", err: errors.New("boom")}, 1},
+		{"the group's recovery attempt is spent", reviewOutcome{pattern: "**/*.go", sessionID: "sess-go", spent: true, err: errors.New("boom")}, 0},
+		{"the group reached neither the agent nor a prompt", reviewOutcome{pattern: "**/*.go", err: errors.New("boom")}, 0},
+		{"the group finished", reviewOutcome{pattern: "**/*.go"}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := testRecord([]reviewOutcome{tc.outcome}, nil, nil)
+			if got := rec.recoverableGroups(); got != tc.recoverable {
+				t.Errorf("recoverableGroups() = %d, want %d", got, tc.recoverable)
 			}
 		})
 	}
@@ -221,36 +373,55 @@ func TestRecord_ContributingOutputsKeepTheUniqueFinding(t *testing.T) {
 	}
 }
 
-// TestRecord_DeliveredOutputDoesNotComeBack: an output the agent
-// already has does not go into the merged document again.
-func TestRecord_DeliveredOutputDoesNotComeBack(t *testing.T) {
-	rec := testRecord(
-		[]reviewOutcome{{pattern: "**/*.go"}},
-		[]reviewContribution{
-			{pattern: "**/*.go", text: "the first output", findings: []agent.ReviewFinding{
+// TestFactory_DeliveredRecordIsEmpty: the delivery empties the
+// record — the next review starts from scratch, and the merged
+// document of an empty record says nothing.
+func TestFactory_DeliveredRecordIsEmpty(t *testing.T) {
+	f := NewFactory()
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws"}, reviewRun{
+		outcomes: []reviewOutcome{{pattern: "**/*.go"}},
+		contributions: []reviewContribution{
+			{pattern: "**/*.go", text: "the output", findings: []agent.ReviewFinding{
 				{Path: "a.go", Content: "the problem"},
 			}},
 		},
-		nil,
-	)
-	rec.merge(reviewRun{
-		outcomes: []reviewOutcome{{pattern: "**/*.go"}},
-		contributions: []reviewContribution{
-			{pattern: "**/*.go", text: "the later output", findings: []agent.ReviewFinding{
-				{Path: "b.go", Content: "another problem"},
-			}},
-		},
 	})
-	// The delivery hands the first output to the agent.
-	rec.contributions = markContributions(rec.contributions, []reviewContribution{rec.contributions[0]}, true)
+	f.markDelivered("chat-a", 0)
 
-	outputs := rec.contributingOutputs("", "**/*.go")
-	if len(outputs) != 1 || outputs[0].text != "the later output" {
-		t.Errorf("the contributing outputs are %v, want the undelivered one alone", outputs)
+	rec, ok := f.lookup("chat-a")
+	if !ok {
+		t.Fatal("the record was not found")
 	}
-	doc := rec.mergedDocument()
-	if strings.Contains(doc, "the first output") {
+	if !rec.delivered {
+		t.Error("the record does not know that the review was delivered")
+	}
+	if len(rec.outcomes) != 0 {
+		t.Errorf("the delivered record still holds %d outcomes, want none", len(rec.outcomes))
+	}
+	if len(rec.contributions) != 0 {
+		t.Errorf("the delivered record still holds %d contributions, want none", len(rec.contributions))
+	}
+	if len(rec.findings) != 0 {
+		t.Errorf("the delivered record still holds %d findings, want none", len(rec.findings))
+	}
+	if doc := rec.mergedDocument(); strings.Contains(doc, "the output") {
 		t.Errorf("the delivered output is in the document again:\n%s", doc)
+	}
+
+	// The next review starts from scratch: its group count is its own.
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws"}, reviewRun{
+		kind:     reviewKindReview,
+		outcomes: []reviewOutcome{{pattern: "**/*.ts"}},
+	})
+	rec, ok = f.lookup("chat-a")
+	if !ok {
+		t.Fatal("the record is gone")
+	}
+	if len(rec.outcomes) != 1 {
+		t.Errorf("the record holds %d outcomes, want the one of the new review", len(rec.outcomes))
+	}
+	if rec.outcomes[0].pattern != "**/*.ts" {
+		t.Errorf("the record holds a group of the delivered review: %+v", rec.outcomes[0])
 	}
 }
 

@@ -14,8 +14,15 @@
 // group is in: the record holds what each group said, the findings
 // that have not been delivered yet, and the state of every group
 // (pattern, files, session id, prompt, error). The review is
-// delivered once, when no group can be picked up any more — one
-// document for the agent, one table for the card.
+// delivered once, when every group of it succeeded — one document for
+// the agent, one table for the card. A review with a group missing is
+// not delivered at all: a partial review reads as a complete one.
+//
+// The record belongs to a context: the chat's working directory and
+// the agent-side session id of the chat's selected agent session. A
+// record whose context no longer matches the chat's belongs to
+// another conversation and is dropped — the chat moved on, and the
+// groups and findings of the old conversation are not its own.
 //
 // The record is held in the command factory's memory, keyed by chat
 // id — a chat never resumes another chat's review, and nothing is
@@ -34,6 +41,18 @@ import (
 	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
+	"github.com/cnlangzi/nightme/internal/chatsession"
+)
+
+// The kinds of run a review record holds. A run either starts a review
+// or continues the one the record already holds — the two treat the
+// groups that failed differently.
+const (
+	// reviewKindReview starts a new review.
+	reviewKindReview = "review"
+	// reviewKindContinue finishes the groups of the review the record
+	// already holds.
+	reviewKindContinue = "continue"
 )
 
 // runHandle is one running review run the user can abort.
@@ -233,17 +252,71 @@ type reviewContribution struct {
 	findings []agent.ReviewFinding
 	// parsed reports whether the group's output was readable.
 	parsed bool
-	// delivered marks an output the agent already has: it does not go
-	// into the merged document a second time.
-	delivered bool
+}
+
+// reviewContext is the conversation a review record belongs to: the
+// chat's working directory and the agent-side session id of the chat's
+// selected agent session.
+//
+// A record whose context no longer matches the chat's belongs to
+// another conversation — the chat moved on (a new conversation, another
+// workspace) — and its groups and findings are not this chat's any
+// more.
+type reviewContext struct {
+	// cwd is the working directory the review ran in.
+	cwd string
+	// sessionID is the agent-side session id of the chat's selected
+	// agent session.
+	sessionID string
+}
+
+// matches reports whether the context is the chat's current one.
+//
+// A session id the record never learned constrains nothing: the agent
+// session had not reported one when the round started. A chat whose
+// session id is empty has been reset — the conversation the record
+// belongs to is gone.
+func (c reviewContext) matches(current reviewContext) bool {
+	if c.cwd != current.cwd {
+		return false
+	}
+	switch {
+	case current.sessionID == "":
+		return c.sessionID == ""
+	case c.sessionID == "":
+		return true
+	default:
+		return c.sessionID == current.sessionID
+	}
+}
+
+// currentContext returns the context the chat is in now: the working
+// directory it is pointed at and the agent-side session id of the agent
+// session it has selected.
+//
+// The selected agent session is read without spawning one: the context
+// of a chat whose agent session is not up yet is a context without a
+// session id.
+func currentContext(cs *chatsession.ChatSession) reviewContext {
+	if cs == nil {
+		return reviewContext{}
+	}
+	c := reviewContext{cwd: cs.SelectedCwd()}
+	if as := cs.SelectedAgentSession(); as != nil {
+		c.sessionID = as.SessionID()
+	}
+	return c
 }
 
 // reviewRecord is the review a chat is in the middle of: the runner,
-// the workspace, the state of every group, what the groups said and
-// the findings that have not been delivered yet.
+// the context it belongs to, the state of every group, what the groups
+// said and the findings that have not been delivered yet.
 type reviewRecord struct {
-	agent     string
-	workspace string
+	agent string
+	// context is the conversation this record belongs to. It is the
+	// record's key: a record whose context no longer matches the
+	// chat's belongs to another conversation.
+	context reviewContext
 	// outcomes holds one entry per group, keyed by the group's
 	// identity: the latest word about the group.
 	outcomes []reviewOutcome
@@ -395,6 +468,10 @@ func carryPrompts(outcomes []reviewOutcome, prev []reviewOutcome) {
 // What the groups said is kept: every successful group of every run
 // adds a contribution, and the findings that are new add themselves
 // to the cache.
+//
+// A new review does not carry the groups that failed over: they have
+// had their one recovery chance. The groups that finished stay —
+// their findings are work already done.
 func (r *reviewRecord) merge(run reviewRun) {
 	if len(run.outcomes) > 0 {
 		// The review is in a new round: whatever was delivered before
@@ -415,6 +492,15 @@ func (r *reviewRecord) merge(run reviewRun) {
 	// before the round that wrote them does not overwrite what that
 	// round found. What it found itself still joins the record.
 	if run.id >= r.generation {
+		if run.kind == reviewKindReview {
+			// The groups that failed before this round are abandoned
+			// before this round's results join: this round's own
+			// groups enter the review whatever became of them. Only a
+			// round that may write the states may abandon the failed
+			// groups — a stale round must not drop what a newer round
+			// found.
+			outcomes, findings, contributions = dropFailedGroups(outcomes, findings, contributions)
+		}
 		for _, o := range run.outcomes {
 			if i := groupIndex(outcomes, o.source, o.pattern); i >= 0 {
 				outcomes[i] = o
@@ -431,6 +517,43 @@ func (r *reviewRecord) merge(run reviewRun) {
 	r.outcomes = outcomes
 	r.findings = findings
 	r.contributions = contributions
+}
+
+// dropFailedGroups removes the groups that did not finish: their
+// state, their outputs and their findings leave the review with them.
+//
+// The groups that finished stay — a group's findings are work already
+// done.
+func dropFailedGroups(outcomes []reviewOutcome, findings []reviewFinding,
+	contributions []reviewContribution,
+) ([]reviewOutcome, []reviewFinding, []reviewContribution) {
+	failed := make(map[string]bool)
+	var kept []reviewOutcome
+	for _, o := range outcomes {
+		if o.err != nil {
+			failed[groupKey(o.source, o.pattern)] = true
+			continue
+		}
+		kept = append(kept, o)
+	}
+	if len(failed) == 0 {
+		return outcomes, findings, contributions
+	}
+	var keptFindings []reviewFinding
+	for _, f := range findings {
+		if failed[f.groupKey] {
+			continue
+		}
+		keptFindings = append(keptFindings, f)
+	}
+	var keptContributions []reviewContribution
+	for _, c := range contributions {
+		if failed[groupKey(c.source, c.pattern)] {
+			continue
+		}
+		keptContributions = append(keptContributions, c)
+	}
+	return kept, keptFindings, keptContributions
 }
 
 // indexOfGroup returns the position of the group's state in the
@@ -481,25 +604,43 @@ func holdsFinding(findings []reviewFinding, key string, f agent.ReviewFinding) b
 	return false
 }
 
-// pending reports whether a group of this review can still be
-// picked up by /review --continue.
+// pending reports whether the review is complete: a group of it has
+// not finished.
 //
-// A failed group holds the review back while it can be recovered: it
-// reached the agent (the continuation reopens its session) or it
-// kept its prompt (the continuation re-runs it). A group whose
-// recovery attempt is spent, and a group that reached neither the
-// agent nor a stored prompt, are the end of the line — they no
-// longer hold the review back.
+// A review is delivered as a whole or not at all — a partial review
+// reads as a complete one, and the agent would answer a review that
+// is missing half of its groups. A group whose recovery attempt is
+// spent counts as unfinished too: the review it belongs to is not
+// complete, whatever happens to it next.
 func (r reviewRecord) pending() bool {
+	for _, o := range r.outcomes {
+		if o.err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// recoverableGroups returns the number of groups a continuation can
+// still finish: the ones that failed AND still have their recovery
+// attempt.
+//
+// A failed group is recoverable while it reached the agent (the
+// continuation reopens its session) or kept its prompt (the
+// continuation re-runs it). A group whose recovery attempt is spent,
+// and a group that reached neither the agent nor a stored prompt, are
+// the end of the line — a continuation cannot pick them up.
+func (r reviewRecord) recoverableGroups() int {
+	n := 0
 	for _, o := range r.outcomes {
 		if o.err == nil || o.spent {
 			continue
 		}
 		if o.sessionID != "" || o.prompt != "" {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // finishedGroups returns the number of groups that finished.
@@ -558,7 +699,7 @@ func (r reviewRecord) unparsedGroups() int {
 		contributions := 0
 		readable := false
 		for _, c := range r.contributions {
-			if c.source != o.source || c.pattern != o.pattern || c.delivered {
+			if c.source != o.source || c.pattern != o.pattern {
 				continue
 			}
 			contributions++
@@ -613,19 +754,17 @@ type groupRef struct {
 // outputs do not have: an output that only repeats what the agent
 // already heard would double the agent's input without adding
 // anything.
-//
-// A delivered output belongs nowhere: the agent has it.
 func (r reviewRecord) contributingOutputs(source, pattern string) []reviewContribution {
-	var undelivered []reviewContribution
+	var outputs []reviewContribution
 	for _, c := range r.contributions {
-		if c.source != source || c.pattern != pattern || c.delivered {
+		if c.source != source || c.pattern != pattern {
 			continue
 		}
-		undelivered = append(undelivered, c)
+		outputs = append(outputs, c)
 	}
 	var kept []reviewContribution
-	for i, c := range undelivered {
-		if i < len(undelivered)-1 && !carriesOwnFinding(undelivered[i+1:], c.findings) {
+	for i, c := range outputs {
+		if i < len(outputs)-1 && !carriesOwnFinding(outputs[i+1:], c.findings) {
 			continue
 		}
 		kept = append(kept, c)
@@ -662,10 +801,8 @@ func (r reviewRecord) mergedDocument() string {
 // sections builds the merged document's sections: one per group that
 // has something to say.
 //
-// A group that finished carries the outputs the agent has not seen
-// yet; a group that failed carries the error that ended it. A group
-// whose output already reached the agent carries nothing — the agent
-// has it.
+// A group that finished carries its outputs; a group that failed
+// carries the error that ended it.
 func (r reviewRecord) sections() []agent.ReviewGroupSection {
 	var sections []agent.ReviewGroupSection
 	for _, g := range r.groupOrder() {
@@ -691,16 +828,6 @@ func (r reviewRecord) sections() []agent.ReviewGroupSection {
 		}
 	}
 	return sections
-}
-
-// deliveredContributions returns the contributions the merged document
-// carries: they are the ones that reach the agent.
-func (r reviewRecord) deliveredContributions() []reviewContribution {
-	var delivered []reviewContribution
-	for _, g := range r.groupOrder() {
-		delivered = append(delivered, r.contributingOutputs(g.source, g.pattern)...)
-	}
-	return delivered
 }
 
 // stateOf returns the state of a group, and whether the record knows
@@ -745,6 +872,11 @@ type reviewRun struct {
 	// the order they started, so a run that started earlier never
 	// overwrites the state a newer round found.
 	id uint64
+	// kind is what the run was: "review" starts a review, "continue"
+	// finishes the one the record already holds. The two treat the
+	// groups that failed differently — a new review abandons them, a
+	// continuation picks them up.
+	kind string
 	// notes are the run-level notices of the run.
 	notes []string
 	// outcomes holds one entry per group the run ran.
@@ -765,18 +897,34 @@ func (f *Factory) newRound() uint64 {
 
 // record folds a run's results into the chat's review record and
 // returns the merged record.
-func (f *Factory) record(chatID, agentName, workspace string, run reviewRun) reviewRecord {
+//
+// The record belongs to a context. A record whose context is not the
+// one this run ran in belongs to another conversation: it goes, and
+// this run starts a review of its own.
+func (f *Factory) record(chatID, agentName string, ctx reviewContext, run reviewRun) reviewRecord {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.records == nil {
 		f.records = make(map[string]reviewRecord)
 	}
-	rec := f.records[chatID]
+	rec, ok := f.records[chatID]
+	if ok && !rec.context.matches(ctx) {
+		// The chat moved on while this run was in flight: the record
+		// belongs to a conversation that is gone.
+		rec = reviewRecord{}
+	}
 	rec.agent = agentName
-	rec.workspace = workspace
+	rec.context = ctx
 	rec.merge(run)
 	f.records[chatID] = rec
 	return rec
+}
+
+// drop forgets the chat's review record.
+func (f *Factory) drop(chatID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.records, chatID)
 }
 
 // lookup returns the chat's review record.

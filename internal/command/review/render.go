@@ -60,12 +60,18 @@ func reviewPromptFrame(thinkShows bool) string {
 // The plan is the first thing the review says — the user learns what
 // the run is about to do before any group produces output.
 //
+// The count is the count of THIS round: the plan line says how many
+// groups this run fanned out to, which is not the number of groups
+// the review as a whole has (a continuation runs the groups that are
+// left, a review that carries the groups of an earlier round has
+// more). The count says so.
+//
 // A continuation marks what it does with each group: a group that is
 // resumed is marked "(resumed)", a group that is re-run is marked
 // "(re-run)". A plain review carries no marker.
 func renderPlanLine(runner string, groups []agent.ReviewPlanGroup) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "🔍 review · %s · %s · %s",
+	fmt.Fprintf(&b, "🔍 review · %s · %s · %s (this round)",
 		runner, reviewRuleSet(groups), plural(len(groups), "subagent"))
 	for i, g := range groups {
 		fmt.Fprintf(&b, "\n%d. %s — %s", i+1, agent.CodeSpan(g.Label), plural(len(g.Files), "file"))
@@ -122,9 +128,8 @@ type verdict struct {
 	// failed holds every group that did not finish, with the state
 	// the continuation could still act on.
 	failed []failedGroup
-	// pending marks a review that is not over yet: a group can still
-	// be picked up by /review --continue, so the counts are a lower
-	// bound.
+	// pending marks a review that is not over yet: a group of it has
+	// not finished, so the counts are a lower bound.
 	pending bool
 }
 
@@ -188,8 +193,8 @@ func (g failedGroup) actionable() bool {
 
 // newVerdict builds the verdict of a review from its record.
 //
-// pending says the review is not over yet: a group can still be
-// picked up by /review --continue, so the counts are a lower bound.
+// pending says the review is not over yet: a group of it has not
+// finished, so the counts are a lower bound.
 func newVerdict(rec reviewRecord, pending bool) verdict {
 	v := verdict{
 		groups:   len(rec.outcomes),

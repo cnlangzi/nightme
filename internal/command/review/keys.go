@@ -27,16 +27,25 @@ const (
 	KeyGroups = "groups"
 	// KeyKind is which run was cancelled: review or continue.
 	KeyKind = "kind"
+	// BoolKeyPending says whether the findings were delivered: "true"
+	// means they were not — the review is not complete yet, or the
+	// chat moved on while the review ran. The key is absent once the
+	// findings reached the agent.
+	BoolKeyPending = "pending"
 	// KeyScope is the scope the runner was written in: global, repo or
 	// default.
 	KeyScope = "scope"
 	// KeyTimedOutGroups is how many groups ran out of time.
 	KeyTimedOutGroups = "timed_out_groups"
-	// KeyUnfinished is the number of review groups that did not
-	// finish. It is the switch a consumer reads to decide how to pick
-	// the work up — the chain of a step hands the unfinished part
-	// over to the next agent, and the count is what tells it that
-	// there is a part to hand over.
+	// KeyUnfinished is the number of review groups a continuation can
+	// still pick up. It is the switch a consumer reads to decide how
+	// to pick the work up — the chain of a step hands the unfinished
+	// part over to the next agent, and the count is what tells it
+	// that there is a part to hand over.
+	//
+	// A group whose recovery chance is spent does not count: a
+	// continuation cannot finish it, and handing it over would spin
+	// the chain on work nobody can pick up.
 	//
 	// The count is a number, not a list: the groups themselves stay
 	// with the run that produced them.

@@ -256,7 +256,8 @@ func TestReviewOutcome(t *testing.T) {
 			want:    http.StatusInternalServerError,
 			wantErr: true,
 			data: map[string]string{
-				"groups": "3", "unfinished": "1", "agent": "reviewer", "delivered": "false",
+				"groups": "3", "unfinished": "1", "agent": "reviewer",
+				"delivered": "false", "pending": "true",
 			},
 		},
 		{
@@ -267,7 +268,8 @@ func TestReviewOutcome(t *testing.T) {
 			want:          http.StatusInternalServerError,
 			wantErr:       true,
 			data: map[string]string{
-				"unfinished": "2", "agent": "reviewer", "delivered": "false",
+				"unfinished": "2", "agent": "reviewer",
+				"delivered": "false", "pending": "true",
 			},
 		},
 		{
@@ -346,7 +348,7 @@ func TestReviewContinueOutcome(t *testing.T) {
 
 		cs, em := newOutcomeChat(t, "review-continue-ok", "reviewer")
 		f := NewFactory()
-		f.record(cs.ChatID, "reviewer", cs.SelectedCwd(), reviewRun{outcomes: []reviewOutcome{
+		f.record(cs.ChatID, "reviewer", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 			{pattern: "group-1", files: []string{"a.go"}, sessionID: "sess-1", err: errors.New("boom")},
 		}})
 
@@ -382,7 +384,7 @@ func TestReviewContinueOutcome(t *testing.T) {
 
 		cs, em := newOutcomeChat(t, "review-continue-fail", "reviewer")
 		f := NewFactory()
-		f.record(cs.ChatID, "reviewer", cs.SelectedCwd(), reviewRun{outcomes: []reviewOutcome{
+		f.record(cs.ChatID, "reviewer", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 			{pattern: "group-1", files: []string{"a.go"}, sessionID: "sess-1", err: errors.New("boom")},
 			{pattern: "group-2", files: []string{"b.go"}, sessionID: "sess-2", err: errors.New("boom")},
 		}})
@@ -405,9 +407,10 @@ func TestReviewContinueOutcome(t *testing.T) {
 		got := waitOutcome(t, em, 5*time.Second)
 		assertOutcome(t, got, http.StatusInternalServerError, map[string]string{
 			"continued_groups": "2",
-			"unfinished":       "1",
+			"unfinished":       "0",
 			"agent":            "reviewer",
-			"delivered":        "true",
+			"delivered":        "false",
+			"pending":          "true",
 		})
 	})
 
@@ -420,7 +423,7 @@ func TestReviewContinueOutcome(t *testing.T) {
 
 		cs, em := newOutcomeChat(t, "review-continue-all-fail", "reviewer")
 		f := NewFactory()
-		f.record(cs.ChatID, "reviewer", cs.SelectedCwd(), reviewRun{outcomes: []reviewOutcome{
+		f.record(cs.ChatID, "reviewer", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 			{pattern: "group-1", files: []string{"a.go"}, sessionID: "sess-1", err: errors.New("boom")},
 			{pattern: "group-2", files: []string{"b.go"}, sessionID: "sess-2", err: errors.New("boom")},
 		}})
@@ -442,9 +445,10 @@ func TestReviewContinueOutcome(t *testing.T) {
 		hold.Release()
 		got := waitOutcome(t, em, 5*time.Second)
 		assertOutcome(t, got, http.StatusInternalServerError, map[string]string{
-			"unfinished": "2",
+			"unfinished": "0",
 			"agent":      "reviewer",
-			"delivered":  "true",
+			"delivered":  "false",
+			"pending":    "true",
 		})
 	})
 
@@ -454,7 +458,7 @@ func TestReviewContinueOutcome(t *testing.T) {
 
 		cs, em := newOutcomeChat(t, "review-continue-nothing", "reviewer")
 		f := NewFactory()
-		f.record(cs.ChatID, "reviewer", cs.SelectedCwd(), reviewRun{outcomes: []reviewOutcome{
+		f.record(cs.ChatID, "reviewer", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{outcomes: []reviewOutcome{
 			{pattern: "group-1", files: []string{"a.go"}, sessionID: "sess-1"},
 		}})
 

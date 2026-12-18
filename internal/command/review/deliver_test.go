@@ -540,11 +540,15 @@ func TestHandle_FailedInjectionReportsNotDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreate: %v", err)
 	}
-	if err := cs.SetSelectedCwd(t.TempDir()); err != nil {
+	// The chat's selected cwd and the agent session's cwd are the
+	// same directory: that is the key the chat resolves the agent
+	// session by.
+	dir := t.TempDir()
+	if err := cs.SetSelectedCwd(dir); err != nil {
 		t.Fatalf("SetSelectedCwd: %v", err)
 	}
 	cs.WithEmitter(em)
-	as := chatsession.NewAgentSession("as-"+chatID, cs.ID, starter.name, t.TempDir(), nil)
+	as := chatsession.NewAgentSession("as-"+chatID, cs.ID, starter.name, dir, nil)
 	agentstest.SetHandle(as, liveAgent(starter.name, &failingDriver{}))
 	agentstest.SetStatus(as, agentsession.StatusRunning)
 	cs.AttachAgentSessionForTest(as)

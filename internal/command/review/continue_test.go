@@ -324,7 +324,11 @@ func newContinueChatSession(t *testing.T, chatID, agentName, dir string, em mess
 	cs.WithEmitter(em)
 
 	asDriver := &recordingDriver{}
-	as := chatsession.NewAgentSession("as-"+chatID, cs.ID, agentName, dir, nil)
+	// The agent session lives in the chat's workspace — the pool is
+	// keyed by (agent, workspace), and the chat cleans the workspace
+	// it is given. An agent session that kept the raw path would sit
+	// in the pool under a key the lookup never asks for.
+	as := chatsession.NewAgentSession("as-"+chatID, cs.ID, agentName, cs.SelectedCwd(), nil)
 	agentstest.SetHandle(as, liveAgent(agentName, asDriver))
 	agentstest.SetStatus(as, agentsession.StatusRunning)
 	cs.AttachAgentSessionForTest(as)

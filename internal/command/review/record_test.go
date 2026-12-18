@@ -182,6 +182,63 @@ func TestRecord_RecordOfAnotherContextIsDropped(t *testing.T) {
 	}
 }
 
+// TestRecord_AnOlderRoundDoesNotDropTheNewerFailure: a round that
+// started before the round that wrote the states does not touch them —
+// it may not drop the groups the newer round found failed.
+func TestRecord_AnOlderRoundDoesNotDropTheNewerFailure(t *testing.T) {
+	rec := testRecord(
+		[]reviewOutcome{{pattern: "**/*.go", err: errors.New("boom")}},
+		nil,
+		nil,
+	)
+	rec.generation = 2
+	rec.merge(reviewRun{
+		id:       1,
+		kind:     reviewKindReview,
+		outcomes: []reviewOutcome{{pattern: "**/*.go", err: errors.New("boom")}},
+	})
+
+	if len(rec.outcomes) != 1 {
+		t.Fatalf("the record holds %d outcomes, want the newer round's one", len(rec.outcomes))
+	}
+	if !rec.pending() {
+		t.Error("the record is not pending any more — the newer round's failed group is gone")
+	}
+}
+
+// TestFactory_DeliveryLeavesANewerRoundsRecordAlone: a newer round
+// that merged while the delivery was in flight owns the record — the
+// delivery does not wipe its groups.
+func TestFactory_DeliveryLeavesANewerRoundsRecordAlone(t *testing.T) {
+	f := NewFactory()
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws"}, reviewRun{
+		id:       1,
+		outcomes: []reviewOutcome{{pattern: "**/*.go"}},
+	})
+	// A newer round merges while the first one is still in flight.
+	f.record("chat-a", "agent-x", reviewContext{cwd: "/ws"}, reviewRun{
+		id:       2,
+		outcomes: []reviewOutcome{{pattern: "**/*.ts", err: errors.New("boom")}},
+	})
+
+	// The first round's delivery lands late.
+	f.markDelivered("chat-a", 1)
+
+	rec, ok := f.lookup("chat-a")
+	if !ok {
+		t.Fatal("the record is gone")
+	}
+	if len(rec.outcomes) != 2 {
+		t.Fatalf("the record holds %d outcomes, want the groups of both rounds", len(rec.outcomes))
+	}
+	if !rec.pending() {
+		t.Error("the newer round's failed group is gone")
+	}
+	if rec.delivered {
+		t.Error("the record says the review was delivered")
+	}
+}
+
 // TestRecord_PendingUntilEveryGroupFinished: the review is pending
 // while a group of it has not finished — a group whose recovery
 // attempt is spent counts too: the review it belongs to is not
@@ -329,7 +386,7 @@ func TestFactory_DeliveredRecordIsEmpty(t *testing.T) {
 			}},
 		},
 	})
-	f.markDelivered("chat-a")
+	f.markDelivered("chat-a", 0)
 
 	rec, ok := f.lookup("chat-a")
 	if !ok {

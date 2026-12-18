@@ -660,10 +660,11 @@ record 按 chat id 记在 factory 的内存里,存着这次 review 的组集合�
 `/new` 换掉了 agent 的对话上下文,`/cwd` 换掉了工作区 —— 两者都让上下文键对不上。
 上下文键的 session id 是 agent 侧会话的身份,`AgentSession.New` 在 bridge 重置之前
 先清掉它:bridge 的 `New()` 返回后新的 Ready 才带新 id 到达,不清就有约 100ms 的
-陈旧窗口。
+陈旧窗口。bridge 重置失败时那个 id 放回去 —— 旧对话还活着,后来的 resume 还要找得到它。
 
 交付成功后 record 的内容清空(组集合、plan、findings、contributions),只留一个"已
-交付"标记:下一次 `/review` 的组数只算它自己的组。
+交付"标记:下一次 `/review` 的组数只算它自己的组。记录还属于这一轮时才清空 ——
+交付在飞的时候并进来的新一轮自己拥有这份记录。
 
 ### 组数的口径
 
@@ -735,7 +736,8 @@ review 时那一个 —— `source` 与 pattern 一起构成组的身份,所以 
 - **group 的状态**按 `(source, pattern)` 合并:新一轮对某个 group 的说法**整条替换**
   旧的那条 —— 新一轮把它审成了成功就是成功,失败了就是失败。每一轮有编号(按开始的
   先后),**先开始的那一轮不覆盖后开始的那一轮的状态** —— 它只把自己找到的东西添
-  加进来。
+  加进来。放弃失败 group 的那一步也在这道闸门里:先开始的那一轮不许放弃后开始
+  的那一轮找到的失败 group。
 - **group 清单**(plan)按 `(source, pattern)` 合并:先出现的标签与位置为准。
 - **contribution**(每个成功 group 每轮一条)只追加,不替换 —— 同一 group 跑过两遍,
   两条 contribution 都留着。合并文本取每组最新的那份产出,更早的那份只在带着后面几份

@@ -926,18 +926,15 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	chatID := input.ChatID
 
 	rec, ok := f.lookup(chatID)
-	if !ok {
-		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound, "this chat has no review to continue"))
-		return replyWith(ctx, rt, notices,
-			"❌ no review to continue — run /review first",
-		), nil
-	}
-	// The record belongs to a context: the chat's workspace and the
-	// conversation of its selected agent session. When the chat moved
-	// on since the review ran, the record is another conversation's
-	// — it goes, and there is nothing to continue.
-	if !rec.context.matches(currentContext(cs)) {
+	if ok && !rec.context.matches(currentContext(cs)) {
+		// The record belongs to a context: the chat's workspace and
+		// the conversation of its selected agent session. When the
+		// chat moved on since the review ran, the record is another
+		// conversation's — it goes, and there is nothing to continue.
 		f.drop(chatID)
+		ok = false
+	}
+	if !ok {
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound, "this chat has no review to continue"))
 		return replyWith(ctx, rt, notices,
 			"❌ no review to continue — run /review first",

@@ -478,12 +478,6 @@ func (r *reviewRecord) merge(run reviewRun) {
 		// belongs to the round before it.
 		r.delivered = false
 	}
-	if run.kind == reviewKindReview {
-		// The groups that failed before this round are abandoned
-		// before its results join: this round's own groups enter the
-		// review whatever became of them.
-		r.dropFailedGroups()
-	}
 	r.plan = mergeReviewPlan(r.plan, run.plan)
 	r.notes = append(r.notes, run.notes...)
 
@@ -498,6 +492,15 @@ func (r *reviewRecord) merge(run reviewRun) {
 	// before the round that wrote them does not overwrite what that
 	// round found. What it found itself still joins the record.
 	if run.id >= r.generation {
+		if run.kind == reviewKindReview {
+			// The groups that failed before this round are abandoned
+			// before this round's results join: this round's own
+			// groups enter the review whatever became of them. Only a
+			// round that may write the states may abandon the failed
+			// groups — a stale round must not drop what a newer round
+			// found.
+			outcomes, findings, contributions = dropFailedGroups(outcomes, findings, contributions)
+		}
 		for _, o := range run.outcomes {
 			if i := groupIndex(outcomes, o.source, o.pattern); i >= 0 {
 				outcomes[i] = o
@@ -521,10 +524,12 @@ func (r *reviewRecord) merge(run reviewRun) {
 //
 // The groups that finished stay — a group's findings are work already
 // done.
-func (r *reviewRecord) dropFailedGroups() {
+func dropFailedGroups(outcomes []reviewOutcome, findings []reviewFinding,
+	contributions []reviewContribution,
+) ([]reviewOutcome, []reviewFinding, []reviewContribution) {
 	failed := make(map[string]bool)
 	var kept []reviewOutcome
-	for _, o := range r.outcomes {
+	for _, o := range outcomes {
 		if o.err != nil {
 			failed[groupKey(o.source, o.pattern)] = true
 			continue
@@ -532,25 +537,23 @@ func (r *reviewRecord) dropFailedGroups() {
 		kept = append(kept, o)
 	}
 	if len(failed) == 0 {
-		return
+		return outcomes, findings, contributions
 	}
 	var keptFindings []reviewFinding
-	for _, f := range r.findings {
+	for _, f := range findings {
 		if failed[f.groupKey] {
 			continue
 		}
 		keptFindings = append(keptFindings, f)
 	}
 	var keptContributions []reviewContribution
-	for _, c := range r.contributions {
+	for _, c := range contributions {
 		if failed[groupKey(c.source, c.pattern)] {
 			continue
 		}
 		keptContributions = append(keptContributions, c)
 	}
-	r.outcomes = kept
-	r.findings = keptFindings
-	r.contributions = keptContributions
+	return kept, keptFindings, keptContributions
 }
 
 // indexOfGroup returns the position of the group's state in the

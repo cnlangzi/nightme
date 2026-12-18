@@ -1598,8 +1598,17 @@ func (as *AgentSession) New(ctx context.Context) error {
 	// The id is cleared before the bridge resets, so nothing can read
 	// it as the id of the current conversation: the new id arrives
 	// with the bridge's fresh Ready event.
+	//
+	// A bridge that fails to reset leaves the old conversation alive:
+	// its id goes back, so a later resume still finds the conversation
+	// it belongs to.
+	previous := as.SessionID()
 	as.SetSessionID("")
-	return h.New(ctx)
+	if err := h.New(ctx); err != nil {
+		as.SetSessionID(previous)
+		return err
+	}
+	return nil
 }
 
 // HandlePTYRestart implements the PTY fallback for in-place reset.

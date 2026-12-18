@@ -83,6 +83,12 @@ func (f *Factory) deliver(d reviewDelivery) {
 	// The context gate: the record belongs to the conversation the
 	// review ran in, and the chat's context is the conversation it is
 	// in now.
+	//
+	// A record that never learned a session id — the agent session
+	// had not reported one when the round started — cannot say which
+	// conversation it belongs to, so the working directory is all it
+	// constrains. A conversation that starts after such a round is
+	// therefore not detected as a different one.
 	moved := !d.rec.context.matches(currentContext(d.cs))
 	verdict := newVerdict(d.rec, pending)
 
@@ -200,7 +206,7 @@ func (f *Factory) deliver(d reviewDelivery) {
 	// The findings reached the agent: the review is over. The record
 	// keeps only the mark that it was delivered — the next review
 	// starts from scratch, and its group count is its own.
-	f.markDelivered(d.chatID)
+	f.markDelivered(d.chatID, d.rec.generation)
 }
 
 // injectionRefusalLine renders the reason the injection was refused,
@@ -252,8 +258,15 @@ func (d reviewDelivery) report(verdict verdict, pending, moved bool) {
 		success = false
 		status = http.StatusInternalServerError
 		summary = fmt.Sprintf("%d of %d groups unfinished", len(verdict.failed), verdict.groups)
-		if d.rec.recoverableGroups() > 0 {
-			summary += " — /review --continue finishes them"
+		if recoverable := d.rec.recoverableGroups(); recoverable > 0 {
+			if recoverable < len(verdict.failed) {
+				// Some of the groups are spent: the continuation
+				// finishes the others, and the spent ones wait for a
+				// new review.
+				summary += fmt.Sprintf(" — /review --continue finishes %d of them", recoverable)
+			} else {
+				summary += " — /review --continue finishes them"
+			}
 		}
 	case moved:
 		success = false
@@ -288,11 +301,15 @@ func (d reviewDelivery) report(verdict verdict, pending, moved bool) {
 // Only the mark that the review was delivered stays: a `--continue`
 // after the delivery has nothing to pick up, and the next review's
 // group count is its own.
-func (f *Factory) markDelivered(chatID string) {
+//
+// The wipe happens only while the record still holds the round that
+// was delivered: a newer round that merged while this one was in
+// flight owns the record now, and its groups are not this review's.
+func (f *Factory) markDelivered(chatID string, generation uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec, ok := f.records[chatID]
-	if !ok {
+	if !ok || rec.generation > generation {
 		return
 	}
 	rec.outcomes = nil

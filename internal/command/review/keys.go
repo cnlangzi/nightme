@@ -27,9 +27,10 @@ const (
 	KeyGroups = "groups"
 	// KeyKind is which run was cancelled: review or continue.
 	KeyKind = "kind"
-	// BoolKeyPending says whether the review is still waiting for its
-	// groups: the findings were not delivered, because the review is
-	// not complete. It is absent once the review has been delivered.
+	// BoolKeyPending says whether the findings were delivered: "true"
+	// means they were not — the review is not complete yet, or the
+	// chat moved on while the review ran. The key is absent once the
+	// findings reached the agent.
 	BoolKeyPending = "pending"
 	// KeyScope is the scope the runner was written in: global, repo or
 	// default.

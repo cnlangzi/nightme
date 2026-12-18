@@ -128,9 +128,8 @@ type verdict struct {
 	// failed holds every group that did not finish, with the state
 	// the continuation could still act on.
 	failed []failedGroup
-	// pending marks a review that is not over yet: a group can still
-	// be picked up by /review --continue, so the counts are a lower
-	// bound.
+	// pending marks a review that is not over yet: a group of it has
+	// not finished, so the counts are a lower bound.
 	pending bool
 }
 
@@ -194,8 +193,8 @@ func (g failedGroup) actionable() bool {
 
 // newVerdict builds the verdict of a review from its record.
 //
-// pending says the review is not over yet: a group can still be
-// picked up by /review --continue, so the counts are a lower bound.
+// pending says the review is not over yet: a group of it has not
+// finished, so the counts are a lower bound.
 func newVerdict(rec reviewRecord, pending bool) verdict {
 	v := verdict{
 		groups:   len(rec.outcomes),

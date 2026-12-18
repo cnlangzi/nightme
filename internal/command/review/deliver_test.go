@@ -243,6 +243,9 @@ func TestHandle_ReviewWithADeadGroupDeliversNothing(t *testing.T) {
 	// The failed group is picked up and fails again: its one recovery
 	// attempt is spent, and the review is still not complete.
 	dispatchContinue(t, f, cs, chatID, "review", "-c")
+	// The verdict is the last thing the delivery sends: waiting for it
+	// means the delivery has run.
+	em.waitForOutReply(t, "already retried")
 	waitUntilIdle(t, f, chatID)
 
 	if blocks := asDriver.blocks(); len(blocks) != 0 {
@@ -281,12 +284,14 @@ func TestHandle_ReviewInANewConversationIsNotDelivered(t *testing.T) {
 	close(starter.block)
 	waitUntilIdle(t, f, chatID)
 
-	if blocks := asDriver.blocks(); len(blocks) != 0 {
-		t.Errorf("the review injected %d blocks into the new conversation, want none:\n%s", len(blocks), blocks[0].Text)
-	}
+	// The notice is the last thing the delivery does: waiting for it
+	// means the delivery has run.
 	notice := em.waitForOutReply(t, "the findings were not delivered")
 	if !strings.Contains(notice.Text, "the chat moved on") {
 		t.Errorf("the chat does not learn that the findings stayed behind:\n%s", notice.Text)
+	}
+	if blocks := asDriver.blocks(); len(blocks) != 0 {
+		t.Errorf("the review injected %d blocks into the new conversation, want none:\n%s", len(blocks), blocks[0].Text)
 	}
 }
 

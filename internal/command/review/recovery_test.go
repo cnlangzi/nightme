@@ -39,6 +39,10 @@ func TestSpec_UsageDescribesTheContinuation(t *testing.T) {
 // TestHandle_ReviewKeepsTheGroupPrompt: the record of the last
 // review holds the prompt each group ran — a group that never reached
 // the agent is re-run with it.
+//
+// The group fails: a review that is not complete keeps its record, and
+// the prompt is what a later round replays. A review that is delivered
+// empties its record — there is nothing left to re-run.
 func TestHandle_ReviewKeepsTheGroupPrompt(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &planReviewStarter{
@@ -46,6 +50,7 @@ func TestHandle_ReviewKeepsTheGroupPrompt(t *testing.T) {
 		groups: []agent.ReviewPlanGroup{
 			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
 		},
+		failed: 1,
 		prompt: "the group's prompt",
 		texts:  []string{"the findings"},
 	}

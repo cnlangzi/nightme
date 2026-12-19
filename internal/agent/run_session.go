@@ -89,7 +89,17 @@ func ResumeSession(ctx context.Context, s Starter, cfg StartConfig, blocks []Con
 	}
 	defer a.Close()
 
-	return DrainSession(ctx, a, blocks, ParseRunOnceOptions(opts).OnEvent)
+	// The handle travels with the session: the caller gets the live
+	// agent while the turn runs, and a nil agent when the session is
+	// over. The nil comes first, so the handle never outlives the
+	// agent it points at.
+	parsed := ParseRunOnceOptions(opts)
+	if parsed.OnSessionHandle != nil {
+		parsed.OnSessionHandle(a)
+		defer parsed.OnSessionHandle(nil)
+	}
+
+	return DrainSession(ctx, a, blocks, parsed.OnEvent)
 }
 
 // DrainSession sends blocks to a live agent and drains its event

@@ -295,6 +295,24 @@ func waitForSessions(t *testing.T, starter *abortStarter, n int) {
 	t.Fatalf("the starter opened %d sessions, want %d", len(starter.startedConfigs()), n)
 }
 
+// waitForAbortBlocks waits until the starter's sessions received n
+// blocks.
+//
+// A session is opened before it is sent anything, so a test that
+// looks at the blocks right after the session opened may look too
+// early.
+func waitForAbortBlocks(t *testing.T, starter *abortStarter, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(starter.receivedBlocks()) >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("the sessions received %d blocks, want %d", len(starter.receivedBlocks()), n)
+}
+
 // waitForClose waits until the starter closed n sessions.
 func waitForClose(t *testing.T, starter *abortStarter, n int) {
 	t.Helper()
@@ -574,6 +592,9 @@ func TestHandle_AbortKeepsTheStoppedGroupsResumable(t *testing.T) {
 		t.Fatalf("the follow-up continuation was refused: %q", out.Reply)
 	}
 	waitForSessions(t, starter, 2)
+	// The resumed session is opened before it is sent anything: the
+	// "continue" block lands a moment after the session opened.
+	waitForAbortBlocks(t, starter, 2)
 
 	cfgs := starter.startedConfigs()
 	resumed := cfgs[len(cfgs)-1]

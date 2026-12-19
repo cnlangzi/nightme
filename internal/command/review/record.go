@@ -996,6 +996,9 @@ type outcomeCollector struct {
 	outcomes      []reviewOutcome
 	contributions []reviewContribution
 	planGroups    []agent.ReviewPlanGroup
+	// stalls are the groups a run found quiet but alive — their
+	// bridge answered the probe, so they kept running.
+	stalls []string
 }
 
 // observe records one group's outcome. It is the
@@ -1060,6 +1063,30 @@ func (c *outcomeCollector) plan() []agent.ReviewPlanGroup {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]agent.ReviewPlanGroup(nil), c.planGroups...)
+}
+
+// planSize returns how many groups the fan-out fanned out to.
+func (c *outcomeCollector) planSize() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.planGroups)
+}
+
+// noteStall records a group that went quiet but is still alive and
+// returns every group of the run in that state.
+//
+// A group that stays quiet is reported again by the next probe, so the
+// same group is only listed once.
+func (c *outcomeCollector) noteStall(group string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, g := range c.stalls {
+		if g == group {
+			return append([]string(nil), c.stalls...)
+		}
+	}
+	c.stalls = append(c.stalls, group)
+	return append([]string(nil), c.stalls...)
 }
 
 // results returns the collected outcomes in the order they were

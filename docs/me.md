@@ -92,6 +92,7 @@ type Outcome struct {
 | `findings` | review 收集到的 findings 条数（`/review`） |
 | `continued_groups` | 续跑完成了几组（`/review --continue` 只跑没完成的那几组：跑到 agent 的那几组续跑，没跑到的那几组重跑） |
 | `unfinished` | 还能被捡起来的项数（`/review`：`--continue` 捡得起的 group 数 —— 恢复机会用完的不算，捡不动；fan-out 跑过就有，全部跑完时是 `0`；fan-out 之前就失败就没有这个键） |
+| `timed_out_groups` | 有几组因为静默阈值超时（`/review`：探过桥、桥不应答而被关掉的 group 数；没有超时的 run 没有这个键） |
 | `delivered` | `/review` 的 findings 有没有交付给 agent（`"false"` = 这次 review 还没到齐，findings 还在等；`"true"` = 已经注入 agent） |
 | `pending` | `/review` 的 findings 有没有交付（`"true"` = 还没交付：review 还没到齐，或者 review 跑的时候 chat 换了上下文；findings 还在等；交付之后这个键不出现） |
 | `addressed` | `/review` 的 findings 有没有被处理（`"true"` = findings 交到 agent 手里之后，工作区多了新提交或新改动；`"false"` = 工作区没变）；没有 findings、agent 回合没有干净结束、工作区读不到时都没有这个键 |

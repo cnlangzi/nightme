@@ -53,12 +53,12 @@ func TestParseReviewArgs_Timeout(t *testing.T) {
 		{
 			name:    "an unparsable value",
 			argv:    []string{"--timeout", "bogus"},
-			wantErr: "--timeout requires a duration like 15m",
+			wantErr: "--timeout requires a duration like 30m",
 		},
 		{
 			name:    "an empty value",
 			argv:    []string{"--timeout", ""},
-			wantErr: "--timeout requires a duration like 15m",
+			wantErr: "--timeout requires a duration like 30m",
 		},
 		{
 			name:    "a negative value",
@@ -374,6 +374,46 @@ func TestHandle_ReviewReportsTheTimedOutGroup(t *testing.T) {
 	for _, want := range []string{"1 of 2 subagents timed out", "→ /review -c"} {
 		if !strings.Contains(notice, want) {
 			t.Errorf("the notice does not carry %q: %s", want, notice)
+		}
+	}
+}
+
+// TestHandle_ReviewReportsTheSilentButAliveGroup: a group that went
+// quiet past its threshold but whose bridge answered is still running.
+// The chat is told which group it is and how long it has been quiet.
+func TestHandle_ReviewReportsTheSilentButAliveGroup(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &planReviewStarter{
+		name: "review-stall-alive-agent",
+		groups: []agent.ReviewPlanGroup{
+			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
+		},
+		stalls: []agent.ReviewGroupStall{{Group: "**/*.go", Silent: 30 * time.Minute}},
+	}
+	agents.registry.Register(starter)
+
+	cs, em := newOutcomeChat(t, "review-stall-alive-outcome", starter.name)
+	f := NewFactory()
+	hold := cs.Hold("msg-1")
+	ctx := chatsession.WithWork(context.Background(), hold)
+	out, err := f.Handle(ctx, command.RuntimeServices{}, nil, cs, command.SlashInput{
+		ChatID:    cs.ChatID,
+		MessageID: "msg-1",
+		Text:      "/review",
+		Args:      []string{"review"},
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if out == nil {
+		t.Fatal("Handle returned nil SlashOutput")
+	}
+	hold.Release()
+
+	msg := em.waitForOutReply(t, "silent for 30m0s")
+	for _, want := range []string{"1 of 1 subagents", "`**/*.go`", "still alive"} {
+		if !strings.Contains(msg.Text, want) {
+			t.Errorf("the notice does not carry %q: %s", want, msg.Text)
 		}
 	}
 }

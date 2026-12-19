@@ -11,6 +11,14 @@
 // says nothing for longer than the window is closed, the run reports
 // it, and the group stays resumable.
 //
+// The heartbeat counts events, not progress. A bridge that batches its
+// output produces nothing while it works — one long generation, one
+// long command — so a busy group looks exactly like a group that is
+// stuck. The window therefore does not close the group on its own: it
+// asks the bridge whether it still answers. A bridge that answers is
+// busy and the group keeps running with a fresh window; a bridge that
+// does not answer is stuck, and only then is the group closed.
+//
 // The watchdog lives here, next to the fan-out core, because "one group
 // = one subagent" only exists there. The shared session drain
 // (drainSessionEvents) serves /gtw commit and /gtw pr as well, and
@@ -29,10 +37,18 @@ import (
 // DefaultReviewGroupTimeout is the silence threshold a review group
 // gets when the caller does not pass one.
 //
-// It is long enough to cover the silent window of one LLM call plus a
-// tool round, and short enough to tell a wedged subagent from a slow
-// one.
-const DefaultReviewGroupTimeout = 15 * time.Minute
+// It matches the silence threshold of a chat turn (see
+// internal/agentsession): a healthy turn can be quiet for half an
+// hour, because a long generation produces no events while it works.
+const DefaultReviewGroupTimeout = 30 * time.Minute
+
+// reviewProbeTimeout bounds one probe round-trip.
+//
+// The real CLIs answer in milliseconds (measured: 89 ms for the codex
+// app-server, 90 ms for a warm Claude Code); half a minute leaves room
+// for a loaded machine without letting a dead bridge hold the group
+// open for long.
+const reviewProbeTimeout = 30 * time.Second
 
 // ErrGroupTimeout marks a review group whose subagent went silent.
 //
@@ -78,9 +94,21 @@ func WithReviewGroupTimeout(d time.Duration) RunOnceOption {
 // inside the window pushes the next expiry to lastBeat + timeout, so
 // the group is closed exactly when the silence reaches the threshold
 // and not one timer tick later.
+//
+// The window alone does not close the group — see fire.
 type groupWatchdog struct {
+	// ctx is the group's own context. The probe derives its deadline
+	// from it, so a group that is being closed ends its probe at once.
+	ctx context.Context
+	// group is the group's reader-facing name — what a stall report
+	// names.
+	group string
+	// timeout is the silence window.
 	timeout time.Duration
-	cancel  context.CancelCauseFunc
+	// cancel closes the group's context with ErrGroupTimeout.
+	cancel context.CancelCauseFunc
+	// onStall reports a group that went quiet but is still alive.
+	onStall func(ReviewGroupStall)
 
 	mu sync.Mutex
 	// timer is the AfterFunc timer that fires the check.
@@ -90,14 +118,48 @@ type groupWatchdog struct {
 	// stopped marks a disarmed watchdog: the group ended in time, or
 	// the timeout already fired.
 	stopped bool
+	// handle is the group's live agent — the one the probe asks
+	// whether it still answers. nil while the group has no live turn:
+	// it is still spawning, or between two turns.
+	handle *Agent
+	// generation counts the handle changes. A probe that comes back
+	// after the handle changed answered a question about a turn that is
+	// over.
+	generation uint64
 }
 
 // newGroupWatchdog arms the watchdog of one group.
-func newGroupWatchdog(timeout time.Duration, cancel context.CancelCauseFunc) *groupWatchdog {
-	w := &groupWatchdog{timeout: timeout, cancel: cancel}
+//
+// ctx is the group's own context, cancel the way the group is closed,
+// onStall the report of a group that is quiet but alive.
+//
+// The watchdog is armed under its own lock: the timer may fire before
+// this function returns, and the handler must not see a half-built
+// watchdog.
+func newGroupWatchdog(ctx context.Context, group string, timeout time.Duration,
+	cancel context.CancelCauseFunc, onStall func(ReviewGroupStall),
+) *groupWatchdog {
+	w := &groupWatchdog{
+		ctx:     ctx,
+		group:   group,
+		timeout: timeout,
+		cancel:  cancel,
+		onStall: onStall,
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.lastBeat = time.Now()
 	w.timer = time.AfterFunc(timeout, w.fire)
 	return w
+}
+
+// setHandle takes the group's live agent. A nil agent means the
+// group's turn is over: there is nobody left to probe.
+func (w *groupWatchdog) setHandle(a *Agent) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.handle = a
+	w.generation++
 }
 
 // beat records a heartbeat: the group's silence window starts over.
@@ -124,26 +186,115 @@ func (w *groupWatchdog) stop() {
 	w.timer.Stop()
 }
 
-// fire is the timer callback: it closes the group when the silence
-// reached the threshold.
+// fire is the timer callback: the group's silence reached the
+// threshold.
 //
-// The timer was armed before the last beat, so a beat inside the window
-// means the group is still alive — the handler re-arms for the time
-// that is left instead of closing it.
+// The threshold alone does not decide anything: a bridge that batches
+// its output produces no events while it works, so a busy group looks
+// like a stuck one. The handler asks the bridge before it closes the
+// group:
 //
-// The cancel happens under the lock, so the watchdog and the caller
+//   - The bridge answers: it is busy. The group keeps running, the
+//     window starts over, and the reader learns that the group is
+//     quiet but alive.
+//   - The bridge does not answer: it is stuck. The group is closed
+//     with ErrGroupTimeout.
+//   - There is no bridge to ask — the group is still spawning, or
+//     between two turns: the group is not judged at all, and the
+//     window starts over.
+//
+// The probe runs outside the lock: beat() runs on the group's drain
+// goroutine, and a lock held across the probe would stall the group's
+// event stream.
+//
+// The close happens under the lock, so the watchdog and the caller
 // that stops it agree on who won: whichever of them takes the lock
 // first decides whether the group is closed.
 func (w *groupWatchdog) fire() {
+	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	if left := w.timeout - time.Since(w.lastBeat); left > 0 {
+		w.timer.Reset(left)
+		w.mu.Unlock()
+		return
+	}
+	handle := w.handle
+	generation := w.generation
+	beatAt := w.lastBeat
+	w.mu.Unlock()
+
+	if handle == nil {
+		// Nobody to ask: the group has no live turn. It is not judged.
+		w.rearm()
+		return
+	}
+
+	probeCtx, cancelProbe := context.WithTimeout(w.ctx, reviewProbeTimeout)
+	err := handle.Ping(probeCtx)
+	cancelProbe()
+
+	w.mu.Lock()
+	switch {
+	case w.stopped:
+		w.mu.Unlock()
+		return
+	case w.ctx.Err() != nil:
+		// The group is being closed anyway — the user aborted, the
+		// run is over. A group that is on its way out is not a stuck
+		// group, and it is not a busy one either.
+		w.stopped = true
+		w.mu.Unlock()
+		return
+	case w.generation != generation:
+		// The group's turn changed while the probe was in flight: the
+		// answer was about a turn that is over.
+		w.rearmLocked()
+		w.mu.Unlock()
+		return
+	case !w.lastBeat.Equal(beatAt):
+		// The group produced an event while the probe was in flight:
+		// it is alive.
+		w.rearmLocked()
+		w.mu.Unlock()
+		return
+	case err == nil:
+		// The bridge answered: it is busy, not stuck.
+		w.rearmLocked()
+		w.mu.Unlock()
+		w.report()
+		return
+	default:
+		// The bridge did not answer: it is stuck.
+		w.stopped = true
+		w.cancel(ErrGroupTimeout)
+		w.mu.Unlock()
+	}
+}
+
+// rearm starts the silence window over without judging the group.
+func (w *groupWatchdog) rearm() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stopped {
 		return
 	}
-	if left := w.timeout - time.Since(w.lastBeat); left > 0 {
-		w.timer.Reset(left)
+	w.rearmLocked()
+}
+
+// rearmLocked starts the silence window over. The caller holds the
+// lock.
+func (w *groupWatchdog) rearmLocked() {
+	w.lastBeat = time.Now()
+	w.timer.Reset(w.timeout)
+}
+
+// report tells the reader that the group is quiet but alive.
+func (w *groupWatchdog) report() {
+	if w.onStall == nil {
 		return
 	}
-	w.stopped = true
-	w.cancel(ErrGroupTimeout)
+	w.onStall(ReviewGroupStall{Group: w.group, Silent: w.timeout})
 }

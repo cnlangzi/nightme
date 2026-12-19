@@ -8,7 +8,12 @@
 // recorded as failed, and it stays resumable.
 //
 // The threshold is a silence window, not a deadline: every event on the
-// group's session stream is a heartbeat that resets it.
+// group's session stream is a heartbeat that resets it. The window
+// alone does not close a group — a bridge that batches its output says
+// nothing while it works — so the group is judged only after its
+// bridge was asked whether it still answers (see
+// agent.WithReviewGroupTimeout). A bridge that answers means the group
+// is busy: it keeps running, and the chat is told that it is quiet.
 //
 // The policy lives here, in the command layer; the watchdog lives in
 // the agent package's fan-out core (agent.WithReviewGroupTimeout).
@@ -16,6 +21,7 @@
 package review
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -23,6 +29,7 @@ import (
 
 	"github.com/cnlangzi/nightme/internal/agent"
 	"github.com/cnlangzi/nightme/internal/config"
+	"github.com/cnlangzi/nightme/internal/messages"
 )
 
 // resolveReviewTimeout picks the silence threshold of a review run: the
@@ -120,4 +127,41 @@ func timeoutOutcomeData(data map[string]string, outcomes []reviewOutcome) map[st
 		data[KeyTimedOutGroups] = fmt.Sprintf("%d", n)
 	}
 	return data
+}
+
+// stallObserver returns the agent.WithReviewGroupStallObserver callback
+// of a review run: it tells the chat that a group went quiet past its
+// threshold and is still alive.
+//
+// The callback runs on the goroutine that drives the group's watchdog,
+// not on the group's own goroutine: a channel that is slow holds that
+// watchdog back, but the group's event stream keeps moving.
+func stallObserver(ctx context.Context, em messages.Emitter, collector *outcomeCollector,
+	chatID, replyTo, runner string,
+) func(agent.ReviewGroupStall) {
+	return func(stall agent.ReviewGroupStall) {
+		groups := collector.noteStall(stall.Group)
+		total := collector.planSize()
+		if total < len(groups) {
+			total = len(groups)
+		}
+		sendReviewLine(ctx, em, chatID, replyTo, runner,
+			renderStallLine(groups, total, stall.Silent))
+	}
+}
+
+// renderStallLine renders the notice a run sends when a group went
+// quiet but its bridge answered: how many of the run's groups are in
+// that state, how long they have been quiet, and which they are.
+//
+// The names go through the same code-span rule the timeout notice
+// uses: a glob carries markdown metacharacters, and a glob left bare
+// in the markdown stream turns the text around it bold.
+func renderStallLine(groups []string, total int, silent time.Duration) string {
+	names := make([]string, len(groups))
+	for i, g := range groups {
+		names[i] = agent.CodeSpan(g)
+	}
+	return fmt.Sprintf("⏱️ %d of %d subagents silent for %s but still alive (%s) — they keep running",
+		len(groups), total, silent, strings.Join(names, ", "))
 }

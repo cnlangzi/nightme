@@ -187,8 +187,9 @@ type ReviewConfig struct {
 	Agent string `yaml:"agent,omitempty"`
 
 	// Timeout is the per-subagent silence threshold of a review run:
-	// a group whose subagent produced no event for this long is
-	// closed and reported as timed out. A duration string ("15m").
+	// a group whose subagent produced no event for this long has its
+	// bridge asked whether it still answers — a bridge that answers
+	// is busy and the group keeps running. A duration string ("30m").
 	// Empty means the built-in default.
 	Timeout string `yaml:"timeout,omitempty"`
 }

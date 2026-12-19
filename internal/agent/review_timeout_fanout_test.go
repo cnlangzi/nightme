@@ -22,14 +22,27 @@ import (
 // reemitSilent makes the SECOND session of a group silent: the first
 // turn answers in a shape the parser cannot read, and the repair turn
 // that follows it never answers.
+//
+// silentAnswers makes the silent group's bridge answer the watchdog's
+// probe: the group is busy, not stuck, so it must not be closed.
 type timeoutFakeStarter struct {
 	name          string
 	silentPattern string
 	reemitSilent  bool
+	silentAnswers bool
 
 	mu       sync.Mutex
 	closed   []string
 	sessions int
+}
+
+// silent reports whether the given session's bridge is wedged: the
+// session never says a word, so it does not answer the probe either.
+func (s *timeoutFakeStarter) silent(d *timeoutFakeDriver) bool {
+	if strings.Contains(d.promptText(), s.silentPattern) {
+		return true
+	}
+	return s.reemitSilent && d.index > 1
 }
 
 func (s *timeoutFakeStarter) Info() Info {
@@ -85,13 +98,9 @@ func (d *timeoutFakeDriver) SendBlocks(_ context.Context, blocks []ContentBlock)
 	d.mu.Lock()
 	d.prompt = prompt
 	d.mu.Unlock()
-	if strings.Contains(prompt, d.starter.silentPattern) {
+	if d.starter.silent(d) {
 		// The silent group: no event, ever. The drain waits for the
 		// group's context.
-		return nil
-	}
-	if d.starter.reemitSilent && d.index > 1 {
-		// The repair turn: it never answers either.
 		return nil
 	}
 	go func() {
@@ -109,6 +118,13 @@ func (d *timeoutFakeDriver) SendBlocks(_ context.Context, blocks []ContentBlock)
 		close(d.events)
 	}()
 	return nil
+}
+
+// promptText returns the prompt this session was sent.
+func (d *timeoutFakeDriver) promptText() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.prompt
 }
 
 func (d *timeoutFakeDriver) SendPermission(string) error { return nil }
@@ -132,9 +148,14 @@ func (d *timeoutFakeDriver) Keepalive(context.Context, func(context.Context) err
 	return nil
 }
 
-// Ping answers the daemon's liveness probe. The fake is
-// responsive unless the test says otherwise.
-func (d *timeoutFakeDriver) Ping(context.Context) error { return nil }
+// Ping answers the watchdog's liveness probe. A wedged session does
+// not answer: the probe is what tells a busy group from a stuck one.
+func (d *timeoutFakeDriver) Ping(context.Context) error {
+	if d.starter.silent(d) && !d.starter.silentAnswers {
+		return errors.New("timeoutFakeDriver: the bridge does not answer")
+	}
+	return nil
+}
 
 // timeoutGroups are the two groups of the fan-out: one answers, one
 // never says a word.
@@ -280,6 +301,67 @@ func TestRunReviewGroups_AGroupThatBeatsDoesNotTimeOut(t *testing.T) {
 	}
 	if !strings.Contains(merged.Text, "the findings") {
 		t.Errorf("the findings are missing:\n%s", merged.Text)
+	}
+}
+
+// TestRunReviewGroups_ASilentButAliveGroupKeepsRunning: a group that
+// says nothing but whose bridge answers is busy, not stuck. The
+// watchdog probes it, the group keeps running, the silence window
+// starts over, and the reader is told that the group is alive.
+func TestRunReviewGroups_ASilentButAliveGroupKeepsRunning(t *testing.T) {
+	groups := timeoutGroups()
+	fs := &timeoutFakeStarter{
+		name:          "alive-agent",
+		silentPattern: "**/*.ts",
+		silentAnswers: true,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		cancel()
+	}()
+
+	var mu sync.Mutex
+	var seen []observedGroup
+	var stalls []ReviewGroupStall
+	_, err := runReviewGroups(ctx, fs, StartConfig{Workspace: "/nonexistent-repo"},
+		groups,
+		[]RunOnceOption{
+			WithReviewGroupTimeout(100 * time.Millisecond),
+			WithReviewJobObserver(func(job ReviewJob, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				seen = append(seen, observedGroup{job: job, err: err})
+			}),
+			WithReviewGroupStallObserver(func(st ReviewGroupStall) {
+				mu.Lock()
+				defer mu.Unlock()
+				stalls = append(stalls, st)
+			}),
+		}, timeoutGroupRunner(fs, groups))
+	if err != nil {
+		t.Fatalf("the fan-out failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, o := range seen {
+		if o.job.Pattern != "**/*.ts" {
+			continue
+		}
+		if errors.Is(o.err, ErrGroupTimeout) {
+			t.Errorf("the busy group was closed: %v", o.err)
+		}
+	}
+	// The window starts over after every probe that answers, so the
+	// group is probed again and again.
+	if len(stalls) < 2 {
+		t.Fatalf("the reader was told %d times, want at least 2 (the window starts over)", len(stalls))
+	}
+	if stalls[0].Group != "**/*.ts" {
+		t.Errorf("the stall names the group %q, want the silent group's name", stalls[0].Group)
 	}
 }
 

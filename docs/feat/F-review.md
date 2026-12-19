@@ -34,9 +34,9 @@
 
 `-g / --global` 把 runner 持久化成 `review.agent`;`--unset` 再删掉。
 
-**超时**:`--timeout <dur>` 优先,其次配置里的 `review.timeout`,最后是内置默认 15 分钟
-(`agent.DefaultReviewGroupTimeout`)。超时只针对"单个 group 静默"—— 到达 agent 的 group 会被关闭、
-标记为 timed out、并且仍然可续跑。review 本身没有墙钟截止时间:它跑到 chat session 的 context 被取消
+**超时**:`--timeout <dur>` 优先,其次配置里的 `review.timeout`,最后是内置默认 30 分钟
+(`agent.DefaultReviewGroupTimeout`)。超时只针对"单个 group 静默"—— 静默到点先探一次这个 group 的
+bridge,桥不应答才把它关闭、标记为 timed out、并且仍然可续跑。review 本身没有墙钟截止时间:它跑到 chat session 的 context 被取消
 (daemon 退出)或者用户 `--abort` 为止。
 
 ---
@@ -170,7 +170,7 @@ daemon 重启就没了。
 | builtin 路径 | `internal/agent/review.go::ReviewWithPrompt` |
 | 多 job 编排 | `internal/agent/review_with_ocr.go::delegateReviewMultiJob` |
 | 并发上限 | `internal/agent/aggregate_sink.go::maxConcurrentReviewJobs`(4) |
-| group 静默阈值 | `internal/agent/review_timeout.go::DefaultReviewGroupTimeout`(15 分钟) |
+| group 静默阈值 | `internal/agent/review_timeout.go::DefaultReviewGroupTimeout`(30 分钟) |
 | findings 解析 | `internal/agent/review_findings.go::ParseReviewFindings` |
 | 续跑内核 | `internal/agent/review_continue.go::ContinueReviewJobs` |
 | base 分支解析 | `internal/gitbase/gitbase.go::Resolve` |

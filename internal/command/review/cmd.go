@@ -47,9 +47,12 @@
 //     shutting down) or the user aborts it.
 //   - `--timeout <dur>` bounds how long a review group may stay
 //     silent. A group whose subagent produces no event for that long
-//     is closed, reported as timed out, and stays resumable. The
-//     threshold comes from the flag, else from `review.timeout` in
-//     the config file, else from the built-in default (15m).
+//     has its bridge asked whether it still answers: a bridge that
+//     answers is busy, and the group keeps running with a fresh
+//     window; a bridge that does not answer is closed, reported as
+//     timed out, and stays resumable. The threshold comes from the
+//     flag, else from `review.timeout` in the config file, else from
+//     the built-in default (30m).
 //   - The bridge's Starter.Review method calls agent.Review
 //     (uses the shared session helper internally). Most coding
 //     bridges delegate; pty/bash returns
@@ -144,6 +147,7 @@ func (f *Factory) Spec() command.Spec {
                                  #   the groups are re-run with their stored prompt
 /review --abort            # stop the review running in this chat
 /review --timeout 5m       # close a subagent that says nothing for 5 minutes
+                                 #   and whose bridge stops answering
                                  #   (0 disables the timeout)`,
 		Category: "workspace",
 	}
@@ -211,8 +215,11 @@ type Spec struct {
 	Abort bool
 
 	// Timeout is the per-group silence threshold of this invocation:
-	// how long a review group may go without an event before it is
-	// closed and reported as timed out. Zero disables the timeout.
+	// how long a review group may go without an event before its
+	// bridge is asked whether it still answers. A bridge that answers
+	// is busy and the group keeps running; a bridge that does not
+	// answer is closed and reported as timed out. Zero disables the
+	// timeout.
 	//
 	// TimeoutSet says whether the flag was given: not given means the
 	// config value, then the built-in default, decide.
@@ -248,7 +255,7 @@ func parseReviewArgs(argv []string) (Spec, error) {
 	if parsed.Has("timeout") {
 		d, err := time.ParseDuration(strings.TrimSpace(parsed.Value("timeout")))
 		if err != nil {
-			return Spec{}, errors.New("--timeout requires a duration like 15m")
+			return Spec{}, errors.New("--timeout requires a duration like 30m")
 		}
 		if d < 0 {
 			return Spec{}, errors.New("--timeout must not be negative")
@@ -679,8 +686,13 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 			// the user learns the group list before any group
 			// produces output.
 			agent.WithReviewPlanObserver(planObserver(revCtx, emitter, collector, chatID, replyTo, runnerName)),
+			// A group that went quiet past its threshold but whose
+			// bridge answered is still running — the chat learns that
+			// it is alive.
+			agent.WithReviewGroupStallObserver(stallObserver(revCtx, emitter, collector, chatID, replyTo, runnerName)),
 			// The silence threshold of one group: a subagent that
-			// stops producing anything is closed on its own.
+			// stops producing anything has its bridge asked whether
+			// it still answers.
 			agent.WithReviewGroupTimeout(timeout),
 		)
 
@@ -1090,8 +1102,13 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 			// The plan names the continued groups, before the first
 			// one produces output.
 			agent.WithReviewPlanObserver(planObserver(revCtx, emitter, collector, chatID, replyTo, runnerName)),
+			// A group that went quiet past its threshold but whose
+			// bridge answered is still running — the chat learns that
+			// it is alive.
+			agent.WithReviewGroupStallObserver(stallObserver(revCtx, emitter, collector, chatID, replyTo, runnerName)),
 			// The silence threshold of one group: a resumed subagent
-			// that stops producing anything is closed on its own.
+			// that stops producing anything has its bridge asked
+			// whether it still answers.
 			agent.WithReviewGroupTimeout(timeout),
 		)
 

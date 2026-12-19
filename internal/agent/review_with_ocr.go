@@ -157,10 +157,11 @@ type reviewGroupRunner func(ctx context.Context, groupIdx int, cfg StartConfig, 
 //
 // opts carries the caller's outer sink (WithEventSink), the
 // per-group observer (WithReviewJobObserver), the plan observer
-// (WithReviewPlanObserver) and the silence threshold
-// (WithReviewGroupTimeout). The outer sink is replaced per group by
-// the aggregator's wrapped sink; the observers and the threshold are
-// consumed here, not forwarded to the per-group turn.
+// (WithReviewPlanObserver), the silence threshold
+// (WithReviewGroupTimeout) and the stall observer
+// (WithReviewGroupStallObserver). The outer sink is replaced per group
+// by the aggregator's wrapped sink; the observers and the threshold
+// are consumed here, not forwarded to the per-group turn.
 //
 // A failed group reports the session id its session ran under, so the
 // caller can reopen that session later (see ResumeSession), and the
@@ -172,6 +173,10 @@ type reviewGroupRunner func(ctx context.Context, groupIdx int, cfg StartConfig, 
 // while its siblings keep running and their findings still reach the
 // caller. The group's failure is a *GroupTimeoutError, so the caller
 // can tell a timeout from any other failure.
+//
+// The watchdog asks the group's bridge before it closes the group: a
+// bridge that answers is busy, and the group keeps running with a
+// fresh silence window (see review_timeout.go).
 //
 // A group whose output the parser cannot read gets one re-emit turn:
 // its own session is reopened and asked to state the findings again
@@ -248,7 +253,8 @@ func runReviewGroups(
 			// not its silence.
 			var watchdog *groupWatchdog
 			if timeout > 0 {
-				watchdog = newGroupWatchdog(timeout, gcancel)
+				watchdog = newGroupWatchdog(gctx, reviewGroupName(groups[i]),
+					timeout, gcancel, cfgOpts.OnReviewGroupStall)
 			}
 
 			// The composite sink: the heartbeat is recorded first, so
@@ -265,6 +271,17 @@ func runReviewGroups(
 				}
 				forward(ev)
 			})}
+
+			// The setter for the handle of the group's live turn. The
+			// watchdog probes the bridge behind that handle: a group
+			// that went quiet is not judged before the bridge was
+			// asked whether it answers. The handle is nil while the
+			// group has no live turn.
+			setHandle := func(*Agent) {}
+			if watchdog != nil {
+				setHandle = watchdog.setHandle
+			}
+			runOpts = append(runOpts, WithSessionHandle(setHandle))
 
 			res, err := run(gctx, i, cfg, runOpts)
 			// The group's own output is parsed on its own — the
@@ -285,12 +302,16 @@ func runReviewGroups(
 				// the watchdog, but forwards nothing: a second
 				// terminal for the same job would double-count in the
 				// aggregator.
+				//
+				// The re-emit gets its own handle: it reopens the
+				// group's session, so the old handle is gone.
 				repaired, ok := reemitReviewFindings(gctx, s, cfg, res.SessionID,
 					WithEventSink(func(AgentEvent) {
 						if watchdog != nil {
 							watchdog.beat()
 						}
-					}))
+					}),
+					WithSessionHandle(setHandle))
 				switch {
 				case ok:
 					report = repaired

@@ -59,9 +59,9 @@ const permissionAllowOnce = "Allow once"
 // The session is closed before RunSession returns, whether the turn
 // succeeded or failed — no session outlives the call.
 //
-// opts configures per-call behaviour (see RunOnceOption). Today only
-// WithEventSink is defined; the sink observes every event the turn
-// produced and must not block.
+// opts configures per-call behaviour (see RunOnceOption): the sink
+// observes every event the turn produced and must not block, and the
+// session handle hands the live agent to the caller.
 func RunSession(ctx context.Context, s Starter, cfg StartConfig, blocks []ContentBlock, opts ...RunOnceOption) (RunResult, error) {
 	cfg.SessionID = ""
 	return ResumeSession(ctx, s, cfg, blocks, opts...)
@@ -89,7 +89,17 @@ func ResumeSession(ctx context.Context, s Starter, cfg StartConfig, blocks []Con
 	}
 	defer a.Close()
 
-	return DrainSession(ctx, a, blocks, ParseRunOnceOptions(opts).OnEvent)
+	// The handle travels with the session: the caller gets the live
+	// agent while the turn runs, and a nil agent when the session is
+	// over. The nil comes first, so the handle never outlives the
+	// agent it points at.
+	parsed := ParseRunOnceOptions(opts)
+	if parsed.OnSessionHandle != nil {
+		parsed.OnSessionHandle(a)
+		defer parsed.OnSessionHandle(nil)
+	}
+
+	return DrainSession(ctx, a, blocks, parsed.OnEvent)
 }
 
 // DrainSession sends blocks to a live agent and drains its event

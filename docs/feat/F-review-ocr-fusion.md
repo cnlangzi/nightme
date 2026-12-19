@@ -45,7 +45,7 @@ ocr 不进 `agent.Builtins`、不配 LLM、无双配置。`ocr` 缺失时静默�
 
 `docs/REVIEW.md` §2.5:"**不同的 reviewer,同一个 chat**"——`/review --agent <name>` 不切 AS,findings 全注入回当前 AS。
 
-两条路径都不引入新 reviewer,而是**增强 reviewer 的输入**:`cmd.go` 的 goroutine、`internal/agent/review_timeout.go` 的 `DefaultReviewGroupTimeout`(15 分钟静默阈值)、session 路径(`internal/agent/run_session.go`)、双路分发(`as.SendBlocks` + `emitter.Send`)、对话式 fix——全部复用。改的只是 prompt 的构造方式。
+两条路径都不引入新 reviewer,而是**增强 reviewer 的输入**:`cmd.go` 的 goroutine、`internal/agent/review_timeout.go` 的 `DefaultReviewGroupTimeout`(30 分钟静默阈值)、session 路径(`internal/agent/run_session.go`)、双路分发(`as.SendBlocks` + `emitter.Send`)、对话式 fix——全部复用。改的只是 prompt 的构造方式。
 
 ---
 
@@ -139,7 +139,7 @@ ocr 路径按 rule group 拆 N 个 job,builtin 路径合成 1–2 个 group。�
 | ocr 可用性探测 | `internal/agent/review_with_ocr.go::OcrAvailable` |
 | 多 job 并发编排 | `internal/agent/review_with_ocr.go::delegateReviewMultiJob` |
 | 并发上限 | `internal/agent/aggregate_sink.go::maxConcurrentReviewJobs`(4) |
-| per-group 静默阈值 | `internal/agent/review_timeout.go::DefaultReviewGroupTimeout`(15 分钟) |
+| per-group 静默阈值 | `internal/agent/review_timeout.go::DefaultReviewGroupTimeout`(30 分钟) |
 | base 分支解析 | `internal/gitbase/gitbase.go::Resolve` |
 | findings 解析 | `internal/agent/review_findings.go::ParseReviewFindings` |
 
@@ -161,7 +161,7 @@ ocr 路径按 rule group 拆 N 个 job,builtin 路径合成 1–2 个 group。�
 
 1. **ocr 安装依赖** — ocr 路径需 `ocr` 二进制(`npm i -g`),但**不需配 LLM**(委托 LLM-free)。builtin 路径无任何外部依赖。对策:`OcrAvailable()` 里 `exec.LookPath("ocr")`,缺失降级 builtin 路径。
 2. **跨平台二进制** — ocr 经 npm + GitHub release,需验 Windows/macOS/Linux。ocr 路径只依赖 `ocr delegate`(纯 Git 工程,无 LLM),比端到端轻。
-3. **超时** — per-group 静默阈值 15 分钟(`DefaultReviewGroupTimeout`);ocr 路径多跑 2 个 delegate 子命令(毫秒级),增量可忽略。
+3. **超时** — per-group 静默阈值 30 分钟(`DefaultReviewGroupTimeout`);ocr 路径多跑 2 个 delegate 子命令(毫秒级),增量可忽略。
 4. **输出截断** — 大 changeset 的 preview/rule JSON 可能大。Go 侧捕获 stdout,设够大 buffer / 流式解析 JSON。
 5. **prompt 膨胀** — reviewable 清单 + 规则 + diff 全塞 prompt 可能很长。对策:按 ocr 的"按 rule group 分批"拆多 job(每个 job 独立 ctx)。
 6. **定位精度** — 两条路径的行定位都由 host agent 做,有漂移风险。要行级精度走 Phase B 端到端。已知取舍,非 bug。

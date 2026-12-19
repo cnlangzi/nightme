@@ -1497,9 +1497,10 @@ type Starter interface {
 // silently ignore it (the option is kept in the package-private
 // config struct, not on the public Starter API).
 //
-// Today WithEventSink, WithReviewJobObserver, WithReviewPlanObserver
-// and WithReviewGroupTimeout are defined. The pattern is open for
-// future options (abort hooks, etc.).
+// Today WithEventSink, WithReviewJobObserver, WithReviewPlanObserver,
+// WithReviewGroupTimeout, WithReviewGroupStallObserver and
+// WithSessionHandle are defined. The pattern is open for future options
+// (abort hooks, etc.).
 type RunOnceOption func(*runOnceConfig)
 
 // runOnceConfig is the per-call config resolved from RunOnceOption
@@ -1525,6 +1526,14 @@ type RunOnceOption func(*runOnceConfig)
 //   - ReviewGroupTimeout: the per-group silence threshold of a review
 //     fan-out. Only the review fan-out reads it.
 //
+//   - OnSessionHandle: the live *Agent of the session, handed to the
+//     caller when the session starts and taken back when it ends. Only
+//     the session path (ResumeSession) reads it.
+//
+//   - OnReviewGroupStall: a review group that went silent past its
+//     threshold but whose bridge answered the probe. Only the review
+//     fan-out reads it.
+//
 // The struct is package-private so bridges don't accidentally grow
 // their own public RunOnceOption type. The "Options" pattern is
 // exposed via exported functional helpers (e.g. WithEventSink)
@@ -1549,6 +1558,18 @@ type runOnceConfig struct {
 	// DefaultReviewGroupTimeout. A pointer to 0 disables the timeout.
 	// Set by WithReviewGroupTimeout; the fan-out core reads it.
 	ReviewGroupTimeout *time.Duration
+
+	// OnSessionHandle (observer): receives the live *Agent of the
+	// session when it starts, and nil when the session is over.
+	// Set by WithSessionHandle; the session path invokes it.
+	OnSessionHandle func(*Agent)
+
+	// OnReviewGroupStall (observer): called when a review group went
+	// silent past its threshold but its bridge answered the probe —
+	// the group is alive, it just said nothing. Set by
+	// WithReviewGroupStallObserver; the fan-out core invokes it on the
+	// goroutine that drives the group's watchdog.
+	OnReviewGroupStall func(ReviewGroupStall)
 }
 
 // The modes a review fan-out can run a group in.
@@ -1617,6 +1638,21 @@ type ReviewJob struct {
 	Text string
 }
 
+// ReviewGroupStall reports a review group that went silent past its
+// threshold while its bridge kept answering.
+//
+// The group is not dead: the bridge answered the probe, so it is
+// working on something that produces no events — a long generation, a
+// long command. The group keeps running; the reader is told that it is
+// quiet, not gone.
+type ReviewGroupStall struct {
+	// Group is the group's reader-facing name (see ReviewGroupName).
+	Group string
+	// Silent is how long the group has said nothing — measured from
+	// its last event, so it grows while the group stays quiet.
+	Silent time.Duration
+}
+
 // WithEventSink returns a RunOnceOption that installs sink as the
 // per-call AgentEvent observer. The sink is invoked synchronously by
 // the bridge for every event the bridge emits (including Ready /
@@ -1674,6 +1710,36 @@ func WithReviewJobObserver(fn func(ReviewJob, error)) RunOnceOption {
 // RunSession call ignores it.
 func WithReviewPlanObserver(fn func([]ReviewPlanGroup)) RunOnceOption {
 	return func(c *runOnceConfig) { c.OnReviewPlan = fn }
+}
+
+// WithReviewGroupStallObserver registers a callback that receives a
+// ReviewGroupStall whenever a review group goes quiet past its
+// threshold and its bridge still answers.
+//
+// The callback fires on the goroutine that drives the group's
+// watchdog — not on the group's own goroutine, so the group's event
+// stream keeps moving while it runs.
+//
+// The observer is how a caller learns that a group is alive but
+// silent: the group keeps running, and the threshold did not close it.
+// Only the review fan-out invokes the observer; a plain RunOnce /
+// RunSession call ignores it.
+func WithReviewGroupStallObserver(fn func(ReviewGroupStall)) RunOnceOption {
+	return func(c *runOnceConfig) { c.OnReviewGroupStall = fn }
+}
+
+// WithSessionHandle registers a callback that receives the live *Agent
+// of the session: once when the session starts, once with nil when it
+// is over.
+//
+// The handle is what lets a caller reach the bridge behind a turn it
+// does not own — the review fan-out probes the bridge of a group that
+// went quiet (see agent.Ping). A nil agent means the session is over:
+// the handle must not be used any more.
+//
+// The callback runs on the session's own goroutine and must not block.
+func WithSessionHandle(fn func(*Agent)) RunOnceOption {
+	return func(c *runOnceConfig) { c.OnSessionHandle = fn }
 }
 
 // ParseRunOnceOptions resolves a variadic RunOnceOption slice into

@@ -229,9 +229,15 @@ func (d *sessionReplyDriver) Keepalive(context.Context, func(context.Context) er
 	return nil
 }
 
-// Ping answers the daemon's liveness probe. The fake is
-// responsive unless the test says otherwise.
-func (d *sessionReplyDriver) Ping(context.Context) error { return nil }
+// Ping answers the daemon's liveness probe. A session that is held
+// back answers nothing: its bridge is wedged, and that is what the
+// watchdog has to find.
+func (d *sessionReplyDriver) Ping(context.Context) error {
+	if d.starter.block != nil {
+		return errors.New("sessionReplyDriver: the bridge does not answer")
+	}
+	return nil
+}
 
 // reviewReply is a review output the parser can read: a reply that
 // already is one is kept as it is, an unreadable one is wrapped — so

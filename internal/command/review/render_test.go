@@ -940,6 +940,9 @@ type planReviewStarter struct {
 	// timedOut is how many of the groups report a silence timeout —
 	// the first ones, so the count lines up with `failed`.
 	timedOut int
+	// stalls are the groups the run found quiet but alive — their
+	// bridge answered the probe, so they kept running.
+	stalls []agent.ReviewGroupStall
 }
 
 func (s *planReviewStarter) Info() agent.Info {
@@ -976,6 +979,11 @@ func (s *planReviewStarter) Review(_ context.Context, _ agent.StartConfig, opts 
 				Kind:   agent.EventAgentResult,
 				Result: &agent.AgentResultEvent{},
 			})
+		}
+	}
+	if cfg.OnReviewGroupStall != nil {
+		for _, st := range s.stalls {
+			cfg.OnReviewGroupStall(st)
 		}
 	}
 	if cfg.OnReviewJob != nil {

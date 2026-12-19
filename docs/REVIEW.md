@@ -34,7 +34,7 @@
 | 13 | 跨 job 的 EventAgentTaskCreate/Update **按 task ID 去重 merge**,同一 ID 多个 job 的最新版本只发一份 | chat checklist 看到 N 份重复 task 条目,数量 = N × tasks |
 | 14 | `--continue` **只续跑失败的 group**,已完成的 group 不再问一遍 | 重复的 findings 混进输出 |
 | 15 | 每个 group 的 findings **整组一次性交付**(think kind,一条回复一个 group,正文前带 `[N]` 编号);thinking 仍按组攒批(2 KiB / 2 秒)边跑边流 | chat 里几百条碎片,sink 缓冲与 channel 的 PATCH 频率扛不住,findings 被丢;多组并发时碎片互相穿插,读者跟不住任何一组 |
-| 16 | 每个 group 有自己的**静默阈值**(默认 15m):窗口内没有心跳的 group 被单独关掉并记成超时,别的 group 不受影响;超时不吃掉这个 group 的恢复机会 | 一个卡死的 subagent 把整个 review 拖死:findings 永远不来,group 也不会被记成 failed,`--continue` 无从捡起 |
+| 16 | 每个 group 有自己的**静默阈值**(默认 30m):窗口内没有心跳的 group 先被**探一次桥**,桥不应答才被单独关掉并记成超时,别的 group 不受影响;超时不吃掉这个 group 的恢复机会 | 一个卡死的 subagent 把整个 review 拖死:findings 永远不来,group 也不会被记成 failed,`--continue` 无从捡起 |
 | 17 | review **要么整份交付要么不交付**:所有 group 都成功才注入 agent + 出 findings 表;上下文变了也不交付 | 残缺的 review 读起来像完整的一份,agent 按完整 review 作答 |
 | 18 | review 记录带**上下文键**(工作区 + agent 侧 session id),对不上就作废;新一轮的 `/review` 放弃记录里失败的 group | 换了对话或工作区还续跑旧 review,组数跨轮只增不减,失败块点名用户没见过的组 |
 
@@ -477,7 +477,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 | **注入主 agent 的那一轮**(合并全文 + 随 `/think` 变的 frame) | `internal/command/review/render.go::reviewPromptFrame` |
 | **`/review` 的 review 状态**(按 chat id,只活在 daemon 进程内存里:上下文键、每个 group 的最新状态、累积的 group 清单、每个 group 每轮说了什么、还没交付的 findings) | `internal/command/review/record.go` |
 | **交付**(门槛判定 → verdict 行 + findings 表 → 一次注入;pending 阶段不交付;上下文变了也不交付) | `internal/command/review/deliver.go` |
-| **每个 group 的静默阈值**(watchdog / 子 ctx / 心跳 sink / 超时错误 / flag 与 config 解析 / 超时报告) | `internal/agent/review_timeout.go` / `internal/command/review/timeout.go` |
+| **每个 group 的静默阈值**(watchdog / 探针 / 子 ctx / 心跳 sink / 超时错误 / flag 与 config 解析 / 超时报告 / "还活着"报告) | `internal/agent/review_timeout.go` / `internal/command/review/timeout.go` |
 | 单元测试(聚合器 / 攒批 / 解析 / 合并 / 并发 / 配对 / session drain / 静默阈值) | `internal/agent/aggregate_sink_test.go`、`internal/agent/review_coalesce_test.go`、`internal/agent/review_label_test.go`、`internal/agent/review_findings_test.go`、`internal/agent/merge_results_test.go`、`internal/agent/fanout_test.go`、`internal/agent/run_session_test.go`、`internal/agent/review_timeout_test.go`、`internal/agent/review_timeout_fanout_test.go`、`internal/command/review/timeout_test.go` |
 
 **不变量与实现的对应**:
@@ -492,7 +492,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 - **#13 Task 跨 job 去重**:eventAggregator 的 `tasks map[string]AgentTaskItem`,latest-wins 写入,forward 合并 snapshot。
 - **#14 分组投递**(新):一组一个 chunk 不单独成消息;findings 按 2 KiB 攒批、组结束时整组交付(think kind,`[N]` 行内编号),太长时按攒批边界切成连续几条;thinking 按 2 KiB / 2 秒 flush(2 秒在下一个事件到达时判定);组的终态与 fan-out 结束各兜底交付一次,不留字;没报 Ready 的组由 fan-out 结束时的 replay 兜底,不留字。
 - **#15 verdict 确定性**(新):verdict 行的 findings 计数来自 record 缓存里去重后的 findings,合并文本不解析;失败组算 failed 不算 unparsed;verdict 行与 digest 表取同一份数据,两者不会打架。
-- **#16 每个 group 的静默阈值**(新):fan-out 内核给每个 group 一个自己的子 ctx + watchdog;事件流上的任何事件都算心跳,重置计时器;到点用 `ErrGroupTimeout` 关掉这个 group,别的 group 不受影响(§2.9)。
+- **#16 每个 group 的静默阈值**(新):fan-out 内核给每个 group 一个自己的子 ctx + watchdog;事件流上的任何事件都算心跳,重置计时器;到点先探一次这个 group 的桥,探针有回就不关它(窗口重新计满),探针没回才用 `ErrGroupTimeout` 关掉这个 group,别的 group 不受影响(§2.9)。
 
 ---
 
@@ -892,10 +892,11 @@ review 是 fan-out:每个 group 一个独立 agent session(§2.5)。一个 subag
 会把它的 session 一直挂着:run 永远不结束,这个 group 的 findings 永远不来,group
 也不会被记成 failed,于是 `--continue` 无从捡起。
 
-阈值解决的就是这件事:**每个 group 有自己的静默窗口**。窗口内一声不吭的 group 被
-单独关掉,run 报告它超时,而它仍然可续跑(§2.7)。
+阈值解决的就是这件事:**每个 group 有自己的静默窗口**。窗口到点时 group **不直接被
+关掉**:watchdog 先探一次这个 group 的桥,桥不应答才把它关掉,run 报告它超时,而它
+仍然可续跑(§2.7)。
 
-### 判据:心跳
+### 判据:心跳 + 探针
 
 **心跳 = 该 group 的 session 事件流上的任何一个事件**:`EventAgentReady` /
 `EventAgentText` / `EventAgentThinking` / `EventAgentToolStart` /
@@ -907,23 +908,74 @@ review 是 fan-out:每个 group 一个独立 agent session(§2.5)。一个 subag
 `driver.Keepalive` 只看子进程活没活(活着 ≠ 在干活),而 fan-out 层拿不到
 subagent 的进程句柄。事件流是唯一一条跨 bridge 都有的"subagent 还在干活"的信号。
 
+**但心跳量的是"渲染出来的事件",不是"进度"。** 攒批的 bridge 在干活的时候一个字都
+不吐:codex 在 `initialize` 时用 `OptOutNotificationMethods` 关掉了
+`command/exec/outputDelta`、`item/agentMessage/delta`、`item/plan/delta`、
+`item/fileChange/outputDelta`、`item/reasoning/summaryTextDelta`、
+`item/reasoning/textDelta`,translator 只在 `item/completed` 才吐 text / thinking;
+omp 的 `text_delta` / `thinking_delta` 只进 buffer,到 `text_end` 或工具边界才发事件,
+`tool_execution_update`(工具的部分输出)被直接忽略。于是一次长生成、一次长命令,
+事件流上一个字都没有——**正在干活的 group 看起来是"静默"的**。只按心跳关人,会把
+长生成误杀成超时。
+
+所以窗口到点时的判据是**先探后杀**:
+
+**探针 = 向这个 group 的 bridge 发一次 `(*agent.Agent).Ping`**,问它的控制通道还答不
+答。探针有回 = 桥还活着(在忙);探针没回 = 桥不应答(卡死)。探针 30 秒为限,ctx 从
+这个 group 自己的子 ctx 派生——用户中止时探针立刻返回。
+
+探针跑在自己的 goroutine 里:管道写不是 context-aware 的(claudecode 的 `Ping` 先
+`writeLine` 再等回答,CLI 停了读就会把写堵住),探针不能被它拖住——拖住了这个 group
+就没有看门狗了。被丢下的那个 goroutine 在 bridge 关掉传输时结束(聊天回合自己的
+停滞检测也是这么做的,见 `internal/agentsession`)。
+
+每个 bridge 的探针都是它自己协议里最轻的一句:
+
+| bridge | 探针 |
+|---|---|
+| claudecode | `control_request`(走控制通道,不进模型上下文) |
+| codex | `getAuthStatus` |
+| acp(cursor / copilot / opencode / mcode 共用) | 自己的探针方法 |
+| omp / pi | `get_state` |
+| dsh | `Health` |
+| pty | 子进程存活检查 |
+
+用 JSON-RPC 错误作答的 bridge(codex / acp)按"有回"处理:桥答了,只是答的是"这个
+方法我不认"。
+
+### 阈值到点时的判定
+
+| 情况 | 行为 |
+|---|---|
+| 探针有回 | **不关这个 group**:静默窗口从探测那一刻起重新计满(再给一个完整窗口),chat 收到一条"该组还活着、只是没出声"的提示(静默时长从**该组最后一个事件**算起,所以它随着 group 一直沉默而变长) |
+| 探针 30 秒内没有回答 | 关掉这个 group:ctx 用 `ErrGroupTimeout` 取消 → 走既有的超时收场路径 |
+| 探针报错(bridge 报错、管道已断、会话已关) | 同上:判定超时 |
+| group 还在 spawn,句柄还没拿到 | **不判定**:探针发不出去,窗口重新计满(bridge 自己的握手有上限,spawn 不会拖过一个窗口) |
+| 两轮之间(turn 结束、re-emit 未开始),句柄已失效 | 同上:不判定 |
+| 探针在飞时 group 的 ctx 被取消(`--abort` / run 收尾) | 这个 group 以"取消"结束,**不算超时** |
+
+探针期间**不持有 watchdog 的锁**:`beat()` 是在 drain 的事件 sink 里调的,锁住会把
+这个 group 的事件流堵住。探针返回后,watchdog 在锁内核对句柄还是不是同一个(句柄
+每换一次,generation 递增):回合已经换了句柄,这次探针问的是上一轮,只重新武装窗口,
+不判定超时。探针在飞的时候 group 出了事件,同样只重新武装。
+
 ### 阈值从哪来
 
 优先级:**flag → config → 内置默认**。内置默认是 `agent.DefaultReviewGroupTimeout`
-= 15 分钟。
+= 30 分钟(与聊天回合自己的停滞检测同一个量级)。
 
 | 来源 | 写法 | 说明 |
 |---|---|---|
-| `--timeout <dur>` / `-t <dur>` | `15m` / `90s` / `1h` | 这次调用生效;`0` 表示关掉阈值 |
+| `--timeout <dur>` / `-t <dur>` | `30m` / `90s` / `1h` | 这次调用生效;`0` 表示关掉阈值 |
 | `review.timeout` | `~/.nightme/config.yaml` 里的 duration 字符串 | 整机生效;`0` 表示关掉阈值 |
-| 内置默认 | 15 分钟 | flag 与 config 都没说时用这个 |
+| 内置默认 | 30 分钟 | flag 与 config 都没说时用这个 |
 
 `--timeout` 的值用 `time.ParseDuration` 解析:解析不了是用法错误,负数是用法错误。
 config 里的值解析不了(或文件读不了)只告警,review 照跑,用内置默认:
 
 ```
-⚠️ review.timeout "soon" is not a duration — using 15m0s
-⚠️ cannot read review.timeout from /home/me/.nightme/config.yaml: … — using 15m0s
+⚠️ review.timeout "soon" is not a duration — using 30m0s
+⚠️ cannot read review.timeout from /home/me/.nightme/config.yaml: … — using 30m0s
 ```
 
 阈值是**每次调用 / 整机**两个粒度,不是全局持久化的:`/review --global` 落的仍然
@@ -941,7 +993,15 @@ review 的语义。
   影响别的 group;
 - 一个自己的 watchdog(`internal/agent/review_timeout.go`):`time.AfterFunc` 计时器
   + 最近一次心跳的时间戳。计时器到点时,如果窗口内有心跳就重新武装(下一次到期
-  落在 `lastBeat + 阈值`),否则用 `ErrGroupTimeout` 取消这个 group 的 ctx。
+  落在 `lastBeat + 阈值`),否则探一次桥:探针有回就重新武装并报"还活着",探针没回
+  才用 `ErrGroupTimeout` 取消这个 group 的 ctx。
+
+**探针要问到 bridge,就得拿到这个 group 的 agent 句柄。** 句柄平时埋在
+`agent.ResumeSession` 内部(`Start` → `SendBlocks` → drain → `Close`),所以有一条
+通道把它递出来:`agent.WithSessionHandle`(`func(*Agent)`)——`ResumeSession` 在
+`s.Start` 成功之后把活的 agent 交给调用方,session 结束时再交回一个 nil。句柄的
+生效期与回合对齐:回合开始时 set,回合结束时 clear。schema re-emit 那一轮
+(`reemitReviewFindings`)重开的是新 session,它拿到的是自己的句柄。
 
 group 的 turn 因此按既有链路收场:ctx 取消 → `drainSessionEvents` 在 `ctx.Done()`
 上返回 → `ResumeSession` 的 `defer a.Close()` → `driver.Close()`(SIGTERM,宽限期
@@ -966,13 +1026,24 @@ group 的 turn 因此按既有链路收场:ctx 取消 → `drainSessionEvents` �
 
 ### 报告
 
-超时是一个 failed group,所以该有的标记都有,另外还多一处:
+**探针有回**(group 还活着,只是没出声)时,chat 收到一条:
+
+```
+⏱️ nightme code reviewer — silent for 30m0s but its bridge still answers; it keeps running
+```
+
+它走 `messages.OutReply`,所以 `/think` 关着也看得见。名字按 `agent.CodeSpan` 处理:
+带 `*` / `_` 的组名要包成 code span。静默时长从该组最后一个事件算起——一个连着被探
+了几轮的 group 报的是它总共沉默了多久,不是一个窗口的长度。
+
+**探针没回**(真的超时)时,超时是一个 failed group,所以该有的标记都有,另外还多
+一处:
 
 | 位置 | 内容 |
 |---|---|
-| run 自己的消息 | `⏱️ 1 of 3 subagents timed out — no heartbeat for 15m0s (nightme code reviewer) → /review -c` |
+| run 自己的消息 | `⏱️ 1 of 3 subagents timed out — no heartbeat for 30m0s (nightme code reviewer) → /review -c` |
 | verdict 行 | 失败块里的一行:组名 + `(timed out)`;块尾照旧有 `💡 hint: run /review --continue …` |
-| 合并文本(inline) | `### Group: pattern <p> — failed: review group "nightme code reviewer" timed out after 15m0s without a heartbeat` |
+| 合并文本(inline) | `### Group: pattern <p> — failed: review group "nightme code reviewer" timed out after 30m0s without a heartbeat` |
 | run 的 outcome data | `timed_out_groups: "<n>"`(成功交付的 run 和失败的 run 都带) |
 
 run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;它在 sink 排空
@@ -998,13 +1069,18 @@ run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;�
 | group 在 `EventAgentReady` 之后超时 | session id 留在 record 里;`--continue` 续那个 session |
 | 续跑里又超时 | 该 group 不算 spent,还能再续 |
 | `--timeout 0` | 这次调用没有静默阈值,行为跟以前一样 |
-| config 里的 `review.timeout` 不是 duration | 告警,用内置默认(15m),review 照跑 |
+| config 里的 `review.timeout` 不是 duration | 告警,用内置默认(30m),review 照跑 |
 | config 文件读不了 | 告警,用内置默认,review 照跑 |
 | `--timeout` 与 `--abort` / `--unset` 同用 | 用法错误,两个 flag 都点名,不跑 review |
 | `--timeout` 与 `--global` 同用 | 允许:runner 照落盘,review 用这个阈值跑 |
-| 一个 group 憋着一次长 LLM 调用,超过阈值没动静 | 该 group 被当成超时关掉。这是设计接受的那个误报;阈值可配就是为了这个 |
+| 一个 group 憋着一次长 LLM 调用,超过阈值没动静 | 桥还在应答 → 不关它,窗口重新计满,chat 收到"还活着"的提示 |
+| 探针的写被 bridge 堵住(CLI 停了读 stdin) | 探针在自己的 goroutine 里跑,30 秒到点就走:这个 group 判成超时,被关掉 |
+| 一个 group 憋着一次长 LLM 调用,桥也不应答了 | 判定超时:关掉这个 group,还能 `--continue` |
+| 探针在飞时用户 `/review --abort` | 探针立刻返回;该 group 以"取消"结束,不记超时,不发超时通知(中止分支先返回) |
+| 探针在飞时 run 的 ctx 被取消(daemon 关闭) | 同上,按取消收场 |
+| group 还在 spawn,句柄还没拿到 | 不判定超时,窗口重新计满 |
+| 探针一直有回,group 一直不结束 | group 一直活着;run 不结束;findings 不交付(全部分组成功才交付);用户用 `/review --abort` 收手。**没有硬上限** |
 | 阈值在 schema re-emit 那一轮到点 | 该 group 记成超时(re-emit 被切 = 活没干完),还能 `--continue`;turn 与 re-emit 都干完、计时器随后才响的 group 照旧算成功,findings 不丢 |
-| 用户中止了一个已经有 group 超时的 run | 发中止通知;不发超时通知(中止分支先返回) |
 | 阈值到点的瞬间 bridge 正好发终态事件 | 谁先谁赢:阈值先到,该 group 记成超时 |
 
 ---
@@ -1016,7 +1092,7 @@ run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;�
 3. **落全局设置**:`-g` 把 runner 写进 `~/.nightme/config.yaml` 的 `review.agent`,`--unset` 删掉它(`--unset` 不跑 review)。写盘发生在查 chat session 之前——全局设置与本 chat 有没有 workspace 无关;写失败只告警(`⚠️ failed to save review.agent: … — reviewing with <name> anyway`),review 照跑。落盘走 node 级写入,config 文件里的注释 / 未建模的 key / 其它 section 原样保留。
 4. 解析 **inject 目标**:当前 chat 的 selected AS(lookup,daemon 重启后自动 spawn)。
 5. 解析 **review runner**(4 级):① `-a` / `--agent` → ② 全局 `review.agent` → ③ 当前 AS 的 agent → ④ 都没有 → `❌ no active agent configured. Run /use <agent> first.`。② 里的名字没在 agent 注册表里时降级到 ③ 并告警(`⚠️ review.agent "x" is not a registered agent — using <session agent>`),config 文件里的陈旧名字不会让 `/review` 变成死命令。查 agent 注册表拿 Starter。
-6. 解析 **静默阈值**:① `-t` / `--timeout` → ② 全局 `review.timeout` → ③ 内置默认 15 分钟(§2.9)。② 里的值不是 duration(或 config 文件读不了)时告警,用 ③ 继续跑。
+6. 解析 **静默阈值**:① `-t` / `--timeout` → ② 全局 `review.timeout` → ③ 内置默认 30 分钟(§2.9)。② 里的值不是 duration(或 config 文件读不了)时告警,用 ③ 继续跑。
 7. 启动 goroutine(chat session ctx 派生,run 本身无超时;run 在 goroutine 之前登记,可被 `--abort` 取消):
    1. 接 sink,把 review 的中间事件(思考 / 工具调用)**流式**进 chat(观察用)。
    2. `Starter.Review` → **统一 dispatcher**:

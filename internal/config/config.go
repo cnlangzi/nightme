@@ -63,7 +63,7 @@ var configWriteMu sync.Mutex
 //	paths: ...
 //	review:                          # /review's global preferences (optional)
 //	  agent: cc                      # the runner /review uses by default
-//	  timeout: 15m                   # the per-subagent silence threshold
+//	  timeout: 30m                   # the per-subagent silence threshold
 //
 // User-configured `agents:` entries override built-in agents with the
 // same name (merge happens at runtime, not parse time).

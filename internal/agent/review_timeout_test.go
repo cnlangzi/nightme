@@ -162,8 +162,13 @@ func TestGroupWatchdog_ASilentButAliveGroupKeepsRunning(t *testing.T) {
 	if stalls[0].Group != "**/*.go" {
 		t.Errorf("the stall names the group %q, want the group's name", stalls[0].Group)
 	}
-	if stalls[0].Silent != 20*time.Millisecond {
-		t.Errorf("the stall reports %s of silence, want 20ms", stalls[0].Silent)
+	if stalls[0].Silent < 20*time.Millisecond {
+		t.Errorf("the stall reports %s of silence, want at least the 20ms window", stalls[0].Silent)
+	}
+	// The silence is measured from the group's last event, so it grows
+	// while the group stays quiet.
+	if stalls[1].Silent <= stalls[0].Silent {
+		t.Errorf("the silence did not grow: %s then %s", stalls[0].Silent, stalls[1].Silent)
 	}
 }
 
@@ -261,6 +266,45 @@ func TestGroupWatchdog_TheProbeDoesNotBlockTheHeartbeat(t *testing.T) {
 		t.Fatal("the heartbeat was blocked by the probe")
 	}
 	close(d.release)
+}
+
+// wedgedDriver is a bridge whose control channel never answers: its
+// Ping blocks, the way a write to a CLI that stopped reading blocks.
+type wedgedDriver struct {
+	release chan struct{}
+}
+
+func (d *wedgedDriver) SendBlocks(context.Context, []ContentBlock) error { return nil }
+func (d *wedgedDriver) SendPermission(string) error                      { return nil }
+func (d *wedgedDriver) Reset(context.Context) error                      { return nil }
+func (d *wedgedDriver) Close() error                                     { return nil }
+func (d *wedgedDriver) Stop(context.Context) error                       { return ErrNotSupported }
+func (d *wedgedDriver) Keepalive(context.Context, func(context.Context) error) error {
+	return nil
+}
+
+func (d *wedgedDriver) Ping(context.Context) error {
+	<-d.release
+	return nil
+}
+
+// TestPing_GivesUpOnAWedgedBridge: a bridge whose control channel is
+// stuck must not hold the probe past its deadline — a pipe write is
+// not context-aware, so the ping has to walk away from it.
+func TestPing_GivesUpOnAWedgedBridge(t *testing.T) {
+	d := &wedgedDriver{release: make(chan struct{})}
+	defer close(d.release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	if err := ping(ctx, probeAgent(d)); err == nil {
+		t.Fatal("the probe reported an answer from a wedged bridge")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("the probe took %s, want it to give up at its deadline", elapsed)
+	}
 }
 
 // TestGroupWatchdog_AnAbortedProbeEndsAtOnce: the probe's deadline

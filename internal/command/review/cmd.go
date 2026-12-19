@@ -689,7 +689,7 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 			// A group that went quiet past its threshold but whose
 			// bridge answered is still running — the chat learns that
 			// it is alive.
-			agent.WithReviewGroupStallObserver(stallObserver(revCtx, emitter, collector, chatID, replyTo, runnerName)),
+			agent.WithReviewGroupStallObserver(stallObserver(revCtx, emitter, chatID, replyTo, runnerName)),
 			// The silence threshold of one group: a subagent that
 			// stops producing anything has its bridge asked whether
 			// it still answers.
@@ -1105,7 +1105,7 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 			// A group that went quiet past its threshold but whose
 			// bridge answered is still running — the chat learns that
 			// it is alive.
-			agent.WithReviewGroupStallObserver(stallObserver(revCtx, emitter, collector, chatID, replyTo, runnerName)),
+			agent.WithReviewGroupStallObserver(stallObserver(revCtx, emitter, chatID, replyTo, runnerName)),
 			// The silence threshold of one group: a resumed subagent
 			// that stops producing anything has its bridge asked
 			// whether it still answers.

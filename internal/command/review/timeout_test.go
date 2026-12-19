@@ -411,7 +411,7 @@ func TestHandle_ReviewReportsTheSilentButAliveGroup(t *testing.T) {
 	hold.Release()
 
 	msg := em.waitForOutReply(t, "silent for 30m0s")
-	for _, want := range []string{"1 of 1 subagents", "`**/*.go`", "still alive"} {
+	for _, want := range []string{"`**/*.go`", "still answers", "keeps running"} {
 		if !strings.Contains(msg.Text, want) {
 			t.Errorf("the notice does not carry %q: %s", want, msg.Text)
 		}

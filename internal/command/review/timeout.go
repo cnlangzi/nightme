@@ -134,34 +134,23 @@ func timeoutOutcomeData(data map[string]string, outcomes []reviewOutcome) map[st
 // threshold and is still alive.
 //
 // The callback runs on the goroutine that drives the group's watchdog,
-// not on the group's own goroutine: a channel that is slow holds that
-// watchdog back, but the group's event stream keeps moving.
-func stallObserver(ctx context.Context, em messages.Emitter, collector *outcomeCollector,
-	chatID, replyTo, runner string,
+// and the line goes out on a goroutine of its own: a channel that is
+// slow must not hold the watchdog up.
+func stallObserver(ctx context.Context, em messages.Emitter, chatID, replyTo, runner string,
 ) func(agent.ReviewGroupStall) {
 	return func(stall agent.ReviewGroupStall) {
-		groups := collector.noteStall(stall.Group)
-		total := collector.planSize()
-		if total < len(groups) {
-			total = len(groups)
-		}
-		sendReviewLine(ctx, em, chatID, replyTo, runner,
-			renderStallLine(groups, total, stall.Silent))
+		go sendReviewLine(ctx, em, chatID, replyTo, runner, renderStallLine(stall))
 	}
 }
 
 // renderStallLine renders the notice a run sends when a group went
-// quiet but its bridge answered: how many of the run's groups are in
-// that state, how long they have been quiet, and which they are.
+// quiet but its bridge answered: which group it is, how long it has
+// been quiet, and that it is still running.
 //
-// The names go through the same code-span rule the timeout notice
+// The name goes through the same code-span rule the timeout notice
 // uses: a glob carries markdown metacharacters, and a glob left bare
 // in the markdown stream turns the text around it bold.
-func renderStallLine(groups []string, total int, silent time.Duration) string {
-	names := make([]string, len(groups))
-	for i, g := range groups {
-		names[i] = agent.CodeSpan(g)
-	}
-	return fmt.Sprintf("⏱️ %d of %d subagents silent for %s but still alive (%s) — they keep running",
-		len(groups), total, silent, strings.Join(names, ", "))
+func renderStallLine(stall agent.ReviewGroupStall) string {
+	return fmt.Sprintf("⏱️ %s — silent for %s but its bridge still answers; it keeps running",
+		agent.CodeSpan(stall.Group), stall.Silent)
 }

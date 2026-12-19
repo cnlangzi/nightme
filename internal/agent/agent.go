@@ -1648,8 +1648,8 @@ type ReviewJob struct {
 type ReviewGroupStall struct {
 	// Group is the group's reader-facing name (see ReviewGroupName).
 	Group string
-	// Silent is how long the group said nothing — the silence window
-	// that fired.
+	// Silent is how long the group has said nothing — measured from
+	// its last event, so it grows while the group stays quiet.
 	Silent time.Duration
 }
 

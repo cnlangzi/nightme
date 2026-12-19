@@ -59,9 +59,9 @@ const permissionAllowOnce = "Allow once"
 // The session is closed before RunSession returns, whether the turn
 // succeeded or failed — no session outlives the call.
 //
-// opts configures per-call behaviour (see RunOnceOption). Today only
-// WithEventSink is defined; the sink observes every event the turn
-// produced and must not block.
+// opts configures per-call behaviour (see RunOnceOption): the sink
+// observes every event the turn produced and must not block, and the
+// session handle hands the live agent to the caller.
 func RunSession(ctx context.Context, s Starter, cfg StartConfig, blocks []ContentBlock, opts ...RunOnceOption) (RunResult, error) {
 	cfg.SessionID = ""
 	return ResumeSession(ctx, s, cfg, blocks, opts...)

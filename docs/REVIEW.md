@@ -924,6 +924,11 @@ omp 的 `text_delta` / `thinking_delta` 只进 buffer,到 `text_end` 或工具�
 答。探针有回 = 桥还活着(在忙);探针没回 = 桥不应答(卡死)。探针 30 秒为限,ctx 从
 这个 group 自己的子 ctx 派生——用户中止时探针立刻返回。
 
+探针跑在自己的 goroutine 里:管道写不是 context-aware 的(claudecode 的 `Ping` 先
+`writeLine` 再等回答,CLI 停了读就会把写堵住),探针不能被它拖住——拖住了这个 group
+就没有看门狗了。被丢下的那个 goroutine 在 bridge 关掉传输时结束(聊天回合自己的
+停滞检测也是这么做的,见 `internal/agentsession`)。
+
 每个 bridge 的探针都是它自己协议里最轻的一句:
 
 | bridge | 探针 |
@@ -942,10 +947,10 @@ omp 的 `text_delta` / `thinking_delta` 只进 buffer,到 `text_end` 或工具�
 
 | 情况 | 行为 |
 |---|---|
-| 探针有回 | **不关这个 group**:静默窗口从探测那一刻起重新计满(再给一个完整窗口),chat 收到一条"该组还活着、只是没出声"的提示 |
+| 探针有回 | **不关这个 group**:静默窗口从探测那一刻起重新计满(再给一个完整窗口),chat 收到一条"该组还活着、只是没出声"的提示(静默时长从**该组最后一个事件**算起,所以它随着 group 一直沉默而变长) |
 | 探针 30 秒内没有回答 | 关掉这个 group:ctx 用 `ErrGroupTimeout` 取消 → 走既有的超时收场路径 |
 | 探针报错(bridge 报错、管道已断、会话已关) | 同上:判定超时 |
-| group 还在 spawn,句柄还没拿到 | **不判定**:探针发不出去,窗口重新计满 |
+| group 还在 spawn,句柄还没拿到 | **不判定**:探针发不出去,窗口重新计满(bridge 自己的握手有上限,spawn 不会拖过一个窗口) |
 | 两轮之间(turn 结束、re-emit 未开始),句柄已失效 | 同上:不判定 |
 | 探针在飞时 group 的 ctx 被取消(`--abort` / run 收尾) | 这个 group 以"取消"结束,**不算超时** |
 
@@ -1024,11 +1029,12 @@ group 的 turn 因此按既有链路收场:ctx 取消 → `drainSessionEvents` �
 **探针有回**(group 还活着,只是没出声)时,chat 收到一条:
 
 ```
-⏱️ 1 of 3 subagents silent for 30m0s but still alive (nightme code reviewer) — they keep running
+⏱️ nightme code reviewer — silent for 30m0s but its bridge still answers; it keeps running
 ```
 
 它走 `messages.OutReply`,所以 `/think` 关着也看得见。名字按 `agent.CodeSpan` 处理:
-带 `*` / `_` 的组名要包成 code span。
+带 `*` / `_` 的组名要包成 code span。静默时长从该组最后一个事件算起——一个连着被探
+了几轮的 group 报的是它总共沉默了多久,不是一个窗口的长度。
 
 **探针没回**(真的超时)时,超时是一个 failed group,所以该有的标记都有,另外还多
 一处:
@@ -1068,6 +1074,7 @@ run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;�
 | `--timeout` 与 `--abort` / `--unset` 同用 | 用法错误,两个 flag 都点名,不跑 review |
 | `--timeout` 与 `--global` 同用 | 允许:runner 照落盘,review 用这个阈值跑 |
 | 一个 group 憋着一次长 LLM 调用,超过阈值没动静 | 桥还在应答 → 不关它,窗口重新计满,chat 收到"还活着"的提示 |
+| 探针的写被 bridge 堵住(CLI 停了读 stdin) | 探针在自己的 goroutine 里跑,30 秒到点就走:这个 group 判成超时,被关掉 |
 | 一个 group 憋着一次长 LLM 调用,桥也不应答了 | 判定超时:关掉这个 group,还能 `--continue` |
 | 探针在飞时用户 `/review --abort` | 探针立刻返回;该 group 以"取消"结束,不记超时,不发超时通知(中止分支先返回) |
 | 探针在飞时 run 的 ctx 被取消(daemon 关闭) | 同上,按取消收场 |

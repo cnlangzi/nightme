@@ -1211,7 +1211,7 @@ review 是 fan-out:每个 rule group 一个独立 agent session(§2.5)。一轮 
   ├─ 本 chat 有 review 在跑? → "a review is already running in this chat",结束
   ├─ record = 查本 chat 的 review record
   │    ├─ 没有 / 上下文不匹配 → "no review to submit",结束
-  │    └─ 已投递 → "the last review was already submitted",结束
+  │    └─ 没有失败的 group(这一轮已经跑完) → "the last review was already submitted",结束
   ├─ 放弃失败的 group:dropFailedGroups(record 的 outcome / findings / contribution)
   ├─ 写回 record(失败的 group 永久消失,不再可续跑)
   ├─ 没有成功的 group → "no findings to submit",不投递
@@ -1219,6 +1219,14 @@ review 是 fan-out:每个 rule group 一个独立 agent session(§2.5)。一轮 
   └─ 投递:成功 group 的合并文档 → 走 chat 层的队列投递(同普通 review,§2.10)
        └─ outcome:abandoned = 被放弃的组数,unfinished = "0"
 ```
+
+`--submit` 是**没跑完的** review 的收尾路:一轮 review 里没有失败的 group 时,它已经
+跑完了 —— findings 在 agent 手里或正在路上,再投一次就是同一份文档交两遍。所以
+"没有失败的 group" 这一条先于放弃与投递:`--submit` 不接手已经跑完的 review。
+
+这也堵住了与普通交付的抢跑:一轮跑完的 review 在"verdict 行发出"与"findings 入队"
+之间有一小段窗口,那段时间里 `--submit` 会抢走同一份文档,让 review 那条消息结算
+成失败(见 §2.11 的边界表)。
 
 放弃用的是既有的 `dropFailedGroups`:它正是"把失败的 group 连同它的 findings 与
 contribution 一起剔除"的现成实现(record.go)。被放弃的 group 连同它的产出一起
@@ -1239,7 +1247,8 @@ agent 会话的一个回合,锚点一样是 `/review` 这条命令的 message id
 ```
 
 verdict 行与 findings 表照旧:组数是**记录里剩下的组数**(放弃之后的那几组不再
-算数),表里是成功 group 的 findings。
+算数),表里是成功 group 的 findings。card 上的身份行只有 runner 的名字:记录里
+没有 run 的 model / session 戳,提交这一轮也没有自己的 run。
 
 settled 结论是那个提交自己的话:`the review's findings were submitted`,有 group
 被放弃时补一句 `— 2 of 6 groups failed and were abandoned`。`Data` 里多一个事实
@@ -1253,7 +1262,8 @@ settled 结论是那个提交自己的话:`the review's findings were submitted`
 | 本 chat 没有 review 记录 | `❌ no review to submit — run /review first` |
 | 记录属于别的上下文(换过对话或工作区) | 同上,旧的丢弃 |
 | 本 chat 有 review 在跑 | `❌ a review is already running in this chat` |
-| 上一次 review 已经交付过 | `ℹ️ the last review was already submitted`,不重复投 |
+| 上一次 review 已经跑完(没有失败的 group) | `ℹ️ the last review was already submitted`,不重复投 |
+| 上一次 review 已经交付过 | 同上 |
 | findings 已经在队列里(那一轮还没结束) | 同上 |
 | 每个 group 都失败 | `❌ no findings to submit — every group failed`;失败的 group 照样被放弃,记录变空,不投递 |
 | 被放弃的 group | 永久离开记录:不再出现在失败块,不再被 `--continue` 捡起 |

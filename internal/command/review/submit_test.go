@@ -340,6 +340,50 @@ func TestHandle_SubmitOutcome(t *testing.T) {
 	}
 }
 
+// TestHandle_SubmitOnAFinishedReviewChangesNothing: a review whose
+// groups all finished is over — its findings are with the agent or on
+// their way, and handing them over again would give the agent the
+// same document twice.
+func TestHandle_SubmitOnAFinishedReviewChangesNothing(t *testing.T) {
+	em := newRecordingEmitter()
+	const chatID = "review-submit-finished-chat"
+	cs, asDriver := newContinueChatSession(t, chatID, "reviewer", t.TempDir(), em)
+	cs.PromptEndBus = nil
+
+	f := NewFactory()
+	// A review whose groups all finished: its findings are waiting to
+	// be handed over.
+	f.record(chatID, "reviewer", reviewContext{cwd: cs.SelectedCwd()}, reviewRun{
+		id: 1,
+		outcomes: []reviewOutcome{
+			{pattern: "group-1", source: "rules", files: []string{"a.go"}, sessionID: "sess-1"},
+		},
+		contributions: []reviewContribution{
+			{source: "rules", pattern: "group-1", text: "the findings of group 1", findings: []agent.ReviewFinding{{
+				Path: "a.go", Line: "1", Severity: agent.SeverityHigh, Content: "the problem in a.go",
+			}}},
+		},
+	})
+
+	out := dispatchContinue(t, f, cs, chatID, "review", "--submit")
+
+	if !strings.Contains(out.Reply, "the last review was already submitted") {
+		t.Errorf("the reply does not say the review was already submitted:\n%s", out.Reply)
+	}
+	if blocks := asDriver.blocks(); len(blocks) != 0 {
+		t.Errorf("the submission delivered %d blocks, want none", len(blocks))
+	}
+	// The findings stay in the record: the review's own delivery hands
+	// them over.
+	rec, ok := f.lookup(chatID)
+	if !ok {
+		t.Fatal("the record is gone")
+	}
+	if len(rec.findings) != 1 {
+		t.Errorf("the record holds %d findings, want the one of the finished review", len(rec.findings))
+	}
+}
+
 // TestHandle_SubmitQueuesTheFindingsWhenTheAgentIsBusy covers R10:
 // the findings wait in the chat's queue instead of being refused, and
 // they reach the agent when the busy turn ends.

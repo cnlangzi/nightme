@@ -88,7 +88,7 @@ type Outcome struct {
 | `conflict` | PR 现在有没有冲突（`"true"` / `"false"`）——`/gtw pr view` 给出 |
 | `merge_state` | 平台中立的合并判定（`mergeable` / `conflicting` / `behind` / `unknown` / `blocked`）——`/gtw pr view` 给出 |
 | `action` | `/gtw assign` 做的是哪一步（`added` / `removed`） |
-| `groups` | review 跑了几组（`/review`） |
+| `groups` | review 跑了几组（`/review`：这次 review 的组集合 —— verdict 数的就是它，findings 也出自它；`--submit` 放弃掉的组不在这个数里，`abandoned` 数它们） |
 | `findings` | review 收集到的 findings 条数（`/review`） |
 | `continued_groups` | 续跑完成了几组（`/review --continue` 只跑没完成的那几组：跑到 agent 的那几组续跑，没跑到的那几组重跑） |
 | `abandoned` | 放弃了几组（`/review --submit`：失败的 group 被永久放弃，它们的 findings 跟着走人；没有 group 被放弃时是 `0`；别的命令没有这个键） |

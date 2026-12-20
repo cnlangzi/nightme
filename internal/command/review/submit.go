@@ -67,22 +67,19 @@ func (f *Factory) handleSubmit(ctx context.Context, rt command.RuntimeServices,
 	// the mark; the delivery releases it when it is done.
 	release := func() { f.finishReview(chatID) }
 
-	rec, ok := f.lookup(chatID)
-	if ok && !rec.context.matches(currentContext(cs)) {
-		// The record belongs to a context: the chat's workspace and
-		// the conversation of its selected agent session. When the chat
-		// moved on since the review ran, the record is another
-		// conversation's — it goes, and there is nothing to submit.
-		f.drop(chatID)
-		ok = false
-	}
+	rec, ok := f.lookupCurrent(chatID, cs)
 	if !ok {
 		release()
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound,
 			"this chat has no review to submit"))
 		return command.Reply(ctx, rt, "❌ no review to submit — run /review first"), nil
 	}
-	if rec.delivered {
+	if !rec.pending() {
+		// The review is over: every group of it finished, so its
+		// findings are with the agent or on their way. The submission
+		// is the way out of a review that is NOT over — handing the
+		// findings over again would give the agent the same document
+		// twice.
 		release()
 		chatsession.ReportOutcome(ctx, command.SuccessOutcome(
 			"the last review was already submitted", nil))
@@ -130,6 +127,20 @@ func (f *Factory) handleSubmit(ctx context.Context, rt command.RuntimeServices,
 	round := rec.generation
 	total := kept + abandoned
 
+	// The facts of the submission: the groups that are left, the ones
+	// that were given up on, and the work that is not left over — the
+	// abandoned groups are gone, so nothing can be picked up any more.
+	//
+	// One map serves both the command's own verdict and the delivery:
+	// the delivery copies it before it adds its own keys, so the two
+	// can never drift apart.
+	data := map[string]string{
+		KeyAgent:      runner,
+		KeyGroups:     strconv.Itoa(kept),
+		KeyUnfinished: "0",
+		KeyAbandoned:  strconv.Itoa(abandoned),
+	}
+
 	// The command's own verdict: the findings were submitted. The
 	// delivery's own verdict comes later — and it wins when the
 	// findings did not make it.
@@ -137,12 +148,7 @@ func (f *Factory) handleSubmit(ctx context.Context, rt command.RuntimeServices,
 		Success:    true,
 		Status:     http.StatusOK,
 		StatusText: submitOutcomeText(abandoned, total),
-		Data: map[string]string{
-			KeyAgent:      runner,
-			KeyGroups:     strconv.Itoa(kept),
-			KeyUnfinished: "0",
-			KeyAbandoned:  strconv.Itoa(abandoned),
-		},
+		Data:       data,
 	})
 
 	go func() {
@@ -165,11 +171,12 @@ func (f *Factory) handleSubmit(ctx context.Context, rt command.RuntimeServices,
 			runner:  runner,
 			round:   round,
 			rec:     rec,
-			data: map[string]string{
-				KeyAgent:     runner,
-				KeyGroups:    strconv.Itoa(kept),
-				KeyAbandoned: strconv.Itoa(abandoned),
-			},
+			// The card carries the runner's name, not the model of the
+			// run that found the findings: the record keeps no run
+			// stamp, and the submission's own notice line carries the
+			// same identity.
+			result: agent.RunResult{},
+			data:   data,
 			notice: submitNotice(abandoned, total, kept),
 		})
 	}()

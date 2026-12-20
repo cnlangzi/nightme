@@ -6,7 +6,6 @@ package review
 // reaches the channel.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -761,7 +760,7 @@ func (e *failingEmitter) Send(_ context.Context, _ messages.OutboundMessage) (st
 // verdict is logged — the verdict is the user's only record of what
 // the review found, so a lost one must not vanish silently.
 func TestSendVerdict_LogsAFailedSend(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(prev)
@@ -790,7 +789,7 @@ func TestSendVerdict_LogsAFailedSend(t *testing.T) {
 // logged the same way — a lost plan line is as invisible as a lost
 // verdict otherwise.
 func TestSendReviewLine_LogsAFailedSend(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(prev)

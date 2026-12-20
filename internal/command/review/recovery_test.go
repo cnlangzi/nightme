@@ -8,7 +8,6 @@ package review
 // plan line of the continuation says what it does with each group.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -258,7 +257,7 @@ func TestRenderPlanLine_MarksTheContinuedGroups(t *testing.T) {
 // logged as it happens — the group's name, the agent, the error and
 // whether the group reached the agent.
 func TestLogFailedGroups_RecordsTheFailure(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(prev)

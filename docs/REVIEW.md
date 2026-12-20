@@ -22,7 +22,7 @@
 | 1 | `/review` 全异步:Handle 立即返回,goroutine 跑 review | dispatch worker / readpump 阻塞,chat 卡死 |
 | 2 | review 走 agent session 路径(独立进程 / 独立 session),独立 context 窗口 | 主 chat 上下文被 review 推理污染(可烧数万 token) |
 | 3 | review session 的 ctx 派生自 chat session ctx,`/close` 自动取消 | orphan review 进程 / session 残留 |
-| 4 | findings **单路分发**:交付时合并全文注入 AS(当 user turn)一次;channel 上 findings 原文只出现一次(thread 里每组一条;`/think` 关着时由主 agent 的回答带出),card 上是 verdict 行与其下的 severity 分组 digest(路径 + 分类) | 主 agent 看不到 findings,或用户在 chat 里读三遍同样的 findings |
+| 4 | findings **单路分发**:交付时合并全文排进 chat 的消息队列,成为 agent 会话的一个回合;channel 上 findings 原文只出现一次(thread 里每组一条;`/think` 关着时由主 agent 的回答带出),card 上是 verdict 行与其下的 severity 分组 digest(路径 + 分类) | 主 agent 看不到 findings,或用户在 chat 里读三遍同样的 findings |
 | 5 | `--agent` **不切 AS**(不同 reviewer,同一 chat) | 切 AS 副作用太大,破坏"多 reviewer 汇聚"工作流 |
 | 6 | fix **对话式**:不自动 apply,用户说"fix critical findings"(沿用 output schema 的 severity 词汇 critical/high/medium/low)主 agent 用原生 Edit | 违反 v1 "纯 review"边界 |
 | 7 | **二选一**:`OcrAvailable() ? ReviewWithOcr : ReviewWithPrompt`,所有 bridge 走 `agent.ReviewDispatch` 同一入口 | review 行为跨 agent 不一致,或不同环境不可复现 |
@@ -35,7 +35,7 @@
 | 14 | `--continue` **只续跑失败的 group**,已完成的 group 不再问一遍 | 重复的 findings 混进输出 |
 | 15 | 每个 group 的 findings **整组一次性交付**(think kind,一条回复一个 group,正文前带 `[N]` 编号);thinking 仍按组攒批(2 KiB / 2 秒)边跑边流 | chat 里几百条碎片,sink 缓冲与 channel 的 PATCH 频率扛不住,findings 被丢;多组并发时碎片互相穿插,读者跟不住任何一组 |
 | 16 | 每个 group 有自己的**静默阈值**(默认 30m):窗口内没有心跳的 group 先被**探一次桥**,桥不应答才被单独关掉并记成超时,别的 group 不受影响;超时不吃掉这个 group 的恢复机会 | 一个卡死的 subagent 把整个 review 拖死:findings 永远不来,group 也不会被记成 failed,`--continue` 无从捡起 |
-| 17 | review **要么整份交付要么不交付**:所有 group 都成功才注入 agent + 出 findings 表;上下文变了也不交付 | 残缺的 review 读起来像完整的一份,agent 按完整 review 作答 |
+| 17 | review **要么整份交付要么不交付**:所有 group 都成功才交给 agent + 出 findings 表;上下文变了也不交付 | 残缺的 review 读起来像完整的一份,agent 按完整 review 作答 |
 | 18 | review 记录带**上下文键**(工作区 + agent 侧 session id),对不上就作废;新一轮的 `/review` 放弃记录里失败的 group | 换了对话或工作区还续跑旧 review,组数跨轮只增不减,失败块点名用户没见过的组 |
 
 ### 1.2 边界
@@ -295,7 +295,7 @@ review 路径没有交互用户,drain 遇到 `EventAgentPermission` 时用**第�
 merge 步骤只有两步:
 
 1. **按组标头拼接**:每组 `### Group: pattern X — files: A, B, C` 头 + 该组原文 markdown。失败组标 `### Group: pattern X — failed: <err>`。
-2. **一次返回**:一次 fan-out 产出一个合成的 RunResult —— **合并文本只进主 agent 的 session,不发 channel**。交付时它经 `FormatReviewMessage` 注入 AS 一次(§2.7):攒了几轮之后注入的是从 record 重建的同一份文本。channel 上看到的是 plan 行 + thread 里每组一条 findings + verdict 行与其下的 digest(§2.5.5),findings 原文只出现一次。
+2. **一次返回**:一次 fan-out 产出一个合成的 RunResult —— **合并文本只进主 agent 的 session,不发 channel**。交付时它经 `FormatReviewMessage` 排进 chat 的消息队列一次(§2.7):攒了几轮之后交出去的是从 record 重建的同一份文本。channel 上看到的是 plan 行 + thread 里每组一条 findings + verdict 行与其下的 digest(§2.5.5),findings 原文只出现一次。
 
 合并文本的**格式只有一份**:`agent.MergeReviewDocument`(段头、段体、`Reviewed N groups.` 首行都在那里)。fan-out 用它拼这一轮的合并文本;命令层在交付时用同一个函数从 record 里**重建**合并文本(§2.7)—— 一轮跑出来的合并文本与攒了几轮之后交付的合并文本必须同形,两处各写一份格式就会各自腐烂。
 
@@ -402,7 +402,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 
 **组的身份**:组的身份是 `source` + pattern —— 两条规则落在同一个 glob 上就是两个组,所以 verdict 点名失败组时按这两个字段配对,不能只看 pattern。组名说的是这组在 review 什么。nightme 自己的两组是固定名(builtin 组 = `nightme code reviewer`,simplify 组 = `Simplify review lens`,取自它 prompt 的标题);ocr 的组用规则的 `source` 与 `pattern`(`system / **/*.rs`)—— 不用规则正文的首行:那描述的是规则的**第一个** category,而组检查的是这条规则的每个 category。组名后面统一跟一段文件摘要:这组覆盖的文件按扩展名统计,多的在前,最多列三个,其余用 `等`;没有扩展名的文件用自己的文件名参与统计。规则集的名字和组名是两件事:组名说"这组在看什么",规则集说"按哪套规则看的"。
 
-**合并文本不进 channel**:合并文本只注入主 agent 的 session —— 它要读全文、要看到失败组的 inline marker、"fix the blockers" 要读它;作为 channel 的一份拷贝,它和 thread 里说的是同一件事。注入的那一轮带一句 frame,内容随 chat 的 `/think` 变:`/think` 开着(thread 里有 findings)就要 verdict 和下一步、不要复述 findings;`/think` 关着(默认,thread 是空的)就要 verdict、下一步,以及每个卡点的 finding 说了什么 —— card 只列位置,不列正文。
+**合并文本不进 channel**:合并文本只进主 agent 的 session —— 它要读全文、要看到失败组的 inline marker、"fix the blockers" 要读它;作为 channel 的一份拷贝,它和 thread 里说的是同一件事。承载它的那一轮带一句 frame,内容随 chat 的 `/think` 变:`/think` 开着(thread 里有 findings)就要 verdict 和下一步、不要复述 findings;`/think` 关着(默认,thread 是空的)就要 verdict、下一步,以及每个卡点的 finding 说了什么 —— card 只列位置,不列正文。
 
 **findings 的攒批与交付**:
 
@@ -416,7 +416,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 - bridge 可能把回复的**尾巴**留在终态事件上(pi / omp 把最后一段放在 result 事件;claudecode / codex 全走 text 事件、result 为空)。尾巴属于该组,先并进该组的批再交付 —— 否则 channel 永远看不到它。**已经流过的尾巴不重复发**:dsh 把最后一条消息同时放在 text 事件和 result 事件上,组已经说过的话不再说一遍(判定:尾巴是该组已发文本的后缀)。
 - 交付出去的一条 = 一个 AgentEvent,**kind 是 think**(findings 走 thread,不是 card),正文前加 `[N] ` 编号(行内,不另起一行)。编号走**文本内部**:outbound 层没有 group 字段,编号必须跟着它命名的正文走。
 
-**findings 的可见性 = think 的可见性**:findings 与提示都走 think kind,所以 chat 的 `/think` 设置决定它们是否送达(`/think` 默认关:findings 与提示都被 gate 丢掉,card 上仍有 plan 行、组清单、verdict 行和 digest(digest 只有位置与分类,没有 findings 正文);findings 正文改由主 agent 的回答带出 —— 注入的 frame 随 `/think` 变;主 agent 那边不受影响 —— 合并文本照常注入)。
+**findings 的可见性 = think 的可见性**:findings 与提示都走 think kind,所以 chat 的 `/think` 设置决定它们是否送达(`/think` 默认关:findings 与提示都被 gate 丢掉,card 上仍有 plan 行、组清单、verdict 行和 digest(digest 只有位置与分类,没有 findings 正文);findings 正文改由主 agent 的回答带出 —— 承载 findings 的那一轮的 frame 随 `/think` 变;主 agent 那边不受影响 —— 合并文本照常交出去)。
 
 ### 2.5.6 边界
 
@@ -474,9 +474,9 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 | **digest 渲染**(按 severity 分组的 markdown 表,接在 verdict 行后面,走同一条消息;每条 finding 一行,只列位置与分类) | `internal/command/review/render.go::reviewDigest` / `::digestTables` / `::digestFindings` / `::sanitizeCell` |
 | **完成的组与失败的组的划分**(verdict 行与 digest 共用,两者的计数与行因此不会打架) | `internal/command/review/record.go::reviewRecord.failedGroups` / `::finishedGroups` |
 | **thread 的收尾提示**(verdict 的 Markdown 版,走 sink 因此受 `/think` 控制) | `internal/command/review/render.go::reviewVerdictHint` / `::sendVerdictHint` |
-| **注入主 agent 的那一轮**(合并全文 + 随 `/think` 变的 frame) | `internal/command/review/render.go::reviewPromptFrame` |
+| **承载 findings 的那一轮**(合并全文 + 随 `/think` 变的 frame) | `internal/command/review/render.go::reviewPromptFrame` |
 | **`/review` 的 review 状态**(按 chat id,只活在 daemon 进程内存里:上下文键、每个 group 的最新状态、累积的 group 清单、每个 group 每轮说了什么、还没交付的 findings) | `internal/command/review/record.go` |
-| **交付**(门槛判定 → verdict 行 + findings 表 → 一次注入;pending 阶段不交付;上下文变了也不交付) | `internal/command/review/deliver.go` |
+| **交付**(门槛判定 → verdict 行 + findings 表 → 排进 chat 的消息队列;pending 阶段不交付;上下文变了也不交付) | `internal/command/review/deliver.go` |
 | **每个 group 的静默阈值**(watchdog / 探针 / 子 ctx / 心跳 sink / 超时错误 / flag 与 config 解析 / 超时报告 / "还活着"报告) | `internal/agent/review_timeout.go` / `internal/command/review/timeout.go` |
 | 单元测试(聚合器 / 攒批 / 解析 / 合并 / 并发 / 配对 / session drain / 静默阈值) | `internal/agent/aggregate_sink_test.go`、`internal/agent/review_coalesce_test.go`、`internal/agent/review_label_test.go`、`internal/agent/review_findings_test.go`、`internal/agent/merge_results_test.go`、`internal/agent/fanout_test.go`、`internal/agent/run_session_test.go`、`internal/agent/review_timeout_test.go`、`internal/agent/review_timeout_fanout_test.go`、`internal/command/review/timeout_test.go` |
 
@@ -485,7 +485,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 - **#1 全异步**:`Handle` 立即返回,goroutine 跑 review,revCtx 派生自 chat session ctx。
 - **#2 / #9 session 隔离**:每个 per-job 是独立 `agent.RunSession`(独立进程 / 独立 session + 独立 context),多 job 间不共享、不累积。
 - **#3 ctx 派生 + /close 取消**:所有 job 共用 `revCtx`(chat session ctx 派生,run 本身无 wall-clock 上限);每个 job 另有一个自己的子 ctx,静默阈值到点只关掉它自己(§2.9)。
-- **#4 单路分发**:交付时 `FormatReviewMessage` 一次产出的合并文本 → 注入 AS(user turn)一次;**不发 channel**。channel 上是 plan 行 + thread 里每组一条 findings + verdict 行与其下的 digest(digest 只列位置与分类)。
+- **#4 单路分发**:交付时 `FormatReviewMessage` 一次产出的合并文本 → 排进 chat 的消息队列,成为 agent 会话的一个回合;**不发 channel**。channel 上是 plan 行 + thread 里每组一条 findings + verdict 行与其下的 digest(digest 只列位置与分类)。
 - **#10 自动并发 + sem + merge 一次返回**:`sem chan struct{}` cap 为 `maxConcurrentReviewJobs = 4`;`wg.Wait()` 同步;`mergeRunResults` 一次产出最终 RunResult。
 - **#11 单 outer lifecycle**:eventAggregator 的三相状态机在 readyCount/doneCount all-wait 时各合成一次 outer Ready / outer Result,per-job lifecycle 不外泄。
 - **#12 per-job ToolStart/End 配对**:eventAggregator 的 `perJob.pendingToolStarts` 按 ID 缓冲 ToolStart,等配对 ToolEnd 时按 Start→End 顺序连续转发。
@@ -600,9 +600,9 @@ session 挂了,这次 review 就**还没完**:那个 group 还能被 `/review --
 完成的 group 不再问一遍(否则 findings 会重复出现在输出里)。
 
 **交付的时机是"所有 group 都成功之后"**:只要有一个 group 没成功,这一轮
-**不交付** —— 不注入 agent、不出 findings 表,card 上只给 plan 行 + 未完成口径的
+**不交付** —— 不交给 agent、不出 findings 表,card 上只给 plan 行 + 未完成口径的
 verdict 行 + 失败块 + 续跑提示。全部 group 都成功,这一整次 review 才**交付一次**:
-一次注入、一张表,表里装下所有 group 的 findings。续跑跑出来的结果与已有的结果
+一次交付、一张表,表里装下所有 group 的 findings。续跑跑出来的结果与已有的结果
 **合并成一份**再交付 —— 合并文本从 record 里重建(§2.5.4),findings 表从 record
 的缓存里重建。
 
@@ -655,7 +655,7 @@ record 按 chat id 记在 factory 的内存里,存着这次 review 的组集合�
 |---|---|
 | 查 record(`--continue`) | 当作没有 record:报 `❌ no review to continue — run /review first`,旧的丢弃 |
 | 写 record(新一轮合并) | 旧的 record 丢弃,本轮的结果作为新 review 的开始 |
-| 交付前 | 不注入 agent,报"上下文变了,findings 没有交付" |
+| 交付前 | 不交给 agent,报"上下文变了,findings 没有交付" |
 
 `/new` 换掉了 agent 的对话上下文,`/cwd` 换掉了工作区 —— 两者都让上下文键对不上。
 上下文键的 session id 是 agent 侧会话的身份,`AgentSession.New` 在 bridge 重置之前
@@ -671,7 +671,7 @@ record 按 chat id 记在 factory 的内存里,存着这次 review 的组集合�
 一次交付里的组数只有一个来源:
 
 - verdict 的 `N subagents` = 这次 review 的组集合大小。
-- 注入正文的 `Reviewed N groups.` = 同一组 group —— 交付时每个 group 都成功,每组
+- 交付正文的 `Reviewed N groups.` = 同一组 group —— 交付时每个 group 都成功,每组
   一段。
 - plan 行的组数 = **这一轮**跑的组数,带 `(this round)` 限定。续跑只跑剩下的组,
   新一轮可能带着上一轮成功的组,三个数不是一回事。
@@ -773,9 +773,9 @@ review 时那一个 —— `source` 与 pattern 一起构成组的身份,所以 
 | 记录的 agent 已经不在注册表里 | `❌ unknown agent "<name>"` |
 | bridge 拒绝 resume(`ErrResumeUnhealthy`) | 该 group 在合并文本里 inline 标 failed |
 | 续跑又失败 | 该 group 的恢复机会已用完:review 仍未到齐,不交付,死组在失败块里点名 |
-| 所有 group 都失败 | 不是硬失败:review 还是 pending,card 给失败块 + 续跑提示,不注入 findings |
+| 所有 group 都失败 | 不是硬失败:review 还是 pending,card 给失败块 + 续跑提示,不把 findings 交给 agent |
 | pending 期间又跑了一次 `/review` | 记录里失败的 group 被放弃,成功的 group 连同 findings 留着;本轮的 group 加入组集合 |
-| review 在跑的时候 `/new` | 交付前的上下文闸拦下:不注入 agent,chat 里说明上下文变了、findings 没有交付 |
+| review 在跑的时候 `/new` | 交付前的上下文闸拦下:不交给 agent,chat 里说明上下文变了、findings 没有交付 |
 | 交付之后又跑 `--continue` | `ℹ️ the last review completed — nothing to continue` |
 | 交付之后又跑 `/review` | 记录是空的:新一轮的 findings 不带上一次的,组数只算它自己的组 |
 | `--continue` 带的 `--agent` 是另一个 agent | 接管:那几组拿存下来的 prompt 在新 agent 上重放(旧 session 不重开) |
@@ -828,7 +828,8 @@ handle:取消函数、goroutine 结束信号、runner、种类(`review` / `conti
 那个标记管的是 abort 够得着的范围:
 
 - **fan-out 结束**时标记被清掉 —— group 的 session 已经关了,findings 已经在手,
-  没有东西可停;后面的交付(finding 注入 AS)也不该被一个迟到的 abort 取消。
+  没有东西可停。已经入队的投递另有归属:命令 factory 记着每个 chat 还在队列里的
+  投递,abort 把它们从队列里撤掉(§2.10)。
 - **abort 落地**时标记也被清掉 —— 第二次 abort 不该把同一个 run 再报一遍。
 
 abort 停的是**最新的、还能停的那个** run;没有可停的 run 时它答"没有 review 在
@@ -852,11 +853,13 @@ run 照常报失败,不发中止通知。
   group 因此还能被 `--continue` 收尾(到过 agent 的那几组续跑,没到的那几组重跑)——
   这正是"中止"而不是"关 chat"的意义。
 - 被中止的 run 报 `cancelled`,在自己的那条消息上发一条中止通知;不发 verdict 行,
-  也不把合并后的 findings 注入 chat session 的 agent session。
+  也不把合并后的 findings 交给 chat session 的 agent session。
 - 已经跑完的 group 的 findings 已经流进 chat 的 thread(`/think` 开着才看得见),
   但**不进**主 agent 的上下文:`--continue` 只续跑没跑完的 group,不会把已经跑完
   的 group 再问一遍,也就不会替它们把 findings 交给 agent。要让 agent 看到它们,
-  只能让这次 review 正常跑完(它的交付会把 findings 注入 AS)。
+  只能让这次 review 正常跑完(它的交付会把 findings 交给 agent)。
+- 已经入队的投递会被 abort 从 chat 的队列里撤掉:被中止的 review 的 findings 不该
+  在之后照常投出去。撤掉的投递对应的消息 settle 成中止,findings 留在 record 里。
 - abort 命令自己答一条:点名被中止的 runner、它已经跑了多久、这个 chat 还有几个
   run 在跑、run 是否还在收尾。它最多等 5 秒等 run 收完 —— 答完就意味着 agent
   session 已经关了,紧接着发的 `--continue` 不会被"a review is already running in
@@ -868,7 +871,7 @@ run 照常报失败,不发中止通知。
 
 | 场景 | 行为 |
 |---|---|
-| 本 chat 没有 review 在跑 | `ℹ️ no review is running in this chat`;结论 `noop` |
+| 本 chat 没有 review 在跑,队列里也没有待投的 findings | `ℹ️ no review is running in this chat`;结论 `noop` |
 | `--abort` 在没有 workspace / 没有选中 agent 的 chat 里 | 同上 —— 中止两者都不需要 |
 | `--abort` 与 `--continue` / `--agent` / `--global` / `--unset` 同用 | 报错,点名两个 flag;不碰任何 run |
 | fan-out 停在两组之间 | 剩下的组同样被取消;这个 run 的每个 group 都落进 record |
@@ -877,7 +880,8 @@ run 照常报失败,不发中止通知。
 | agent CLI 在 flush 会话状态之前就被杀掉 | bridge 拒绝 resume(`agent.ErrResumeUnhealthy`);该 group 照旧 inline 标 failed |
 | review 跑着的时候 chat 关了 | 父 ctx 被取消,原因是 `context.Canceled` 而不是中止哨兵 —— run 报失败,不发中止通知 |
 | abort 落在 run 已经结束之后 | run 已经不在注册表里 —— `ℹ️ no review is running in this chat` |
-| abort 落在 fan-out 结束之后、交付还没走完 | fan-out 已经没什么可停的了 —— run 不再可中止,`ℹ️ no review is running in this chat`;交付照常走,findings 照常进 AS |
+| abort 落在 fan-out 结束之后、投递已经入队 | run 不再可中止,但队列里的投递被撤掉:findings 不进 agent,消息 settle 成中止 |
+| abort 落在 fan-out 结束之后、投递还没入队 | run 不再可中止,`ℹ️ no review is running in this chat`;交付照常走,findings 照常交给 agent |
 | 同一个 run 上再 abort 一次 | 第一次已经把 run 标记成"停过了" —— 第二次不回执同一个 run(有别的可停 run 就停那个) |
 | abort 的 5 秒等超时(bridge 卡在 close 上) | 回执说 review 还在收尾;run 在后台继续收 |
 | 一个 chat 里有多个 run 在跑 | 只停最新的那个;回执说还有几个在跑 |
@@ -1085,6 +1089,95 @@ run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;�
 
 ---
 
+## 2.10 交付:findings 怎么进 agent 的对话
+
+review 的成果交给 agent 的路径是 **chat 层的消息队列**,不是直连 agent session。
+
+直连那条路(`as.SendBlocks` + 一个 replyTo 覆盖)在 agent 忙的时候会被拒:agent
+session 手上已经有一个回合在跑,再塞一个进去就会被拒(`a turn is still in
+flight`)。被拒的成果只留在 review 的 record 里 —— 而 record 只活在 daemon 进程
+内存里,daemon 重启即失,chat 换工作区或换 agent session 也作废,`/review
+--continue` 也捡不回来(它只续跑失败的 group)。于是这一轮 review 算出来的
+findings 永远进不了 agent。
+
+队列那条路是 chat 本来就在用的路:普通消息进来时 agent 忙就留在队列里,等上一
+个回合结束再出队。findings 走同一条路,agent 忙就排队等着,不忙就立刻成为 agent
+的一个回合。
+
+### 队列里的一条消息
+
+findings 排进队列时是一条 `chatsession.Message`:
+
+| 字段 | 取值 |
+|---|---|
+| `ID` | `/review` 这条命令的 message id(也是这一轮的 reply 锚点) |
+| `ChatID` | chat id |
+| `Blocks` | 合并后的 findings 全文(`FormatReviewMessage` 的前缀 + frame) |
+| `Kind` | `MessageKindQueue` —— 屏障 |
+| `ReceivedAt` | 入队时刻 |
+
+`Kind` 是屏障:findings 自己成一轮,不与队列里相邻的普通用户消息合并。普通用户
+消息先走一轮,findings 后面单独一轮,两轮的锚点各归各的。
+
+### 两段式结论
+
+review 的 settled 结论分两段报:
+
+| 阶段 | 何时 | `Success` | `Status` | 话术 | `Data` |
+|---|---|---|---|---|---|
+| 1 | fan-out 结束、findings 入队之后 | `true` | `0` | 空 | `agent`、`groups`、`unfinished`、`findings`、`queued` |
+| 1(未完成时) | fan-out 结束 | `false` | `500` | `"%d of %d groups unfinished"` | 同上 + `pending` |
+| 2 | 承载 findings 的那一轮结束 | `true` | `200` | 自评话术 | `delivered`、`addressed`(另写 `agent`、`findings`) |
+
+阶段 1 的 `Status` 是 `0`,这样两段的先后顺序不影响结果:合并时带非零 `Status`
+的那段胜出。阶段 1 不写 `delivered`,阶段 2 不写 `queued` —— `Data` 是逐键合并、
+后者赢,两段都写的键会被后写的那段盖掉。
+
+### 基线什么时候抓
+
+自评的基线(工作区快照)抓在**交付那一刻**,不是 fan-out 结束时:排队等着的时候
+agent 可能一直在干上一轮的修复,工作树会变;基线抓早了会把上一轮的成果算成这一
+轮的,`addressed` 误判成 true。
+
+抓取规则:
+
+- 入队**之前**先订阅 chat 的 prompt-end 总线 —— 订阅早于入队,才漏不掉与入队
+  竞态的 prompt end。
+- 入队时抓一次基线。
+- 之后每收到一个 `UserMsgID` **不等于**本轮 reply 锚点的 prompt end,就再抓一次
+  基线,覆盖上一次的值。
+- 自评在**自己**的 prompt end(`UserMsgID` 等于 reply 锚点)读当前保存的基线。
+
+本轮对话从开始到它自己的 prompt end 之间不可能有别的 prompt end(那一轮正在
+跑),所以保存的最后一次基线恰好是"本轮开始前"的工作区状态。基线的读写跨两个
+goroutine(交付的 goroutine 与 chat 的事件泵),用互斥保护。
+
+### record 的清空时机
+
+`markDelivered`(清空 record:outcomes / plan / findings / contributions / notes,
+置 `delivered`)在**承载 findings 的那一轮结束**时才做。排队期间队列里还躺着那份
+投递,清早了内容会丢,下一轮也会把这一轮的 findings 再并进来一次。
+
+record 另记着"已入队未投的轮次":一份投递只带它自己那些轮的贡献,已经交出去的
+轮次不再重复交。一轮新的 `/review` 与一次 `--continue` 是两轮同一次交付(续跑
+补齐的 review 一次交完);两轮新的 `/review` 是两次交付,各带各的。
+
+### 边界
+
+| 场景 | 行为 |
+|---|---|
+| agent 会话正忙,本轮 review 完成 | findings 入队等待;不产生注入拒绝;card 上写"findings 已排队";settled 结论等那一轮结束才发 |
+| agent 会话空闲 | findings 立刻成为 agent 的一轮 |
+| 有 group 失败,review 未完成 | 不入队;阶段 1 报失败;消息立刻 settle;`pending` / `unfinished` 事实齐全 |
+| 排队等待期间 chat 的 cwd 改变 | 该轮投递被丢弃(chat 层报 "message dropped before it reached the agent");消息 settle 成失败;record 的上下文校验同时让该轮 record 作废 |
+| 承载 findings 的那一轮以非干净方式结束 | 该回合自己的失败判决生效(失败粘性,settled 结论报失败) |
+| 排队期间 `/review --abort` | 投递从队列撤掉;消息 settle 成中止;findings 留在 record 里,下一次 review 交得出去 |
+| 承载 findings 的那一轮永远不结束 | 消息永远不 settle —— 与今天"注入后那一轮不结束"是同一个风险 |
+| 两轮 review 连续入队 | agent 收到两份文档,各含各自那一轮的 findings,不重复 |
+| 队列里 findings 之前有普通用户消息 | findings 作为屏障独立成一轮,排在用户消息之后投递,锚点仍是 `/review` 的 message id |
+
+---
+
 ## 3. 数据流:从 `/review` 到 findings
 
 1. 用户发 `/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [--abort] [-t|--timeout <dur>]`。
@@ -1099,7 +1192,7 @@ run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;�
       - 所有 bridge 调 `agent.ReviewDispatch` → `OcrAvailable() ? ReviewWithOcr : ReviewWithPrompt`。
       - Agent 自带的 review 子命令(`claude -p code-review` / `codex review` / `cursor-agent -p /review-bugbot`)不在 `Starter.Review` 路径里触发——用户直接在 chat 发 slash command,nightme 透传给底层 agent。
    3. **本轮结果并进 record**:每个 group 的最新状态、每个成功 group 的输出、还没交付的 findings 都攒进这个 chat 的 record(§2.7)。
-   4. **交付判定**:record 里所有 group 都成功了吗?有没成功的 —— 这一轮**不交付**:card 上给 plan 行 + 未完成口径的 verdict 行(`⚠️ review · 1 of 2 subagents done · 1 finding so far`)+ 失败块 + 续跑提示,**不注入、不出 findings 表**。都成功 —— **交付一次**:`FormatReviewMessage` 包前缀(workspace + runner 标注,让主 agent 知道"这是谁跑的 review";run 级备注——比如这次补写了 `refs/remotes/origin/HEAD`——也进前缀),合并文本从 record 重建,注入 AS 当 user turn(主 agent 能"fix critical findings"),**不发 channel**。channel 上看到的是 plan 行 + thread 里每组一条 findings + verdict 行与其下**一张** findings 表(§2.5.5)。交付前还有一道**上下文闸**:chat 在 review 跑的时候换了对话或工作区,findings 不注入 —— 它们属于另一个上下文(§2.7)。
+   4. **交付判定**:record 里所有 group 都成功了吗?有没成功的 —— 这一轮**不交付**:card 上给 plan 行 + 未完成口径的 verdict 行(`⚠️ review · 1 of 2 subagents done · 1 finding so far`)+ 失败块 + 续跑提示,**不交给 agent、不出 findings 表**。都成功 —— **交付一次**:`FormatReviewMessage` 包前缀(workspace + runner 标注,让主 agent 知道"这是谁跑的 review";run 级备注——比如这次补写了 `refs/remotes/origin/HEAD`——也进前缀),合并文本从 record 重建,排进 chat 的消息队列(屏障),成为 agent 会话的一个回合(主 agent 能"fix critical findings"),**不发 channel**。agent 忙时 findings 在队列里等着,不忙时立刻成为一轮(§2.10)。channel 上看到的是 plan 行 + thread 里每组一条 findings + verdict 行与其下**一张** findings 表(§2.5.5)。交付前还有一道**上下文闸**:chat 在 review 跑的时候换了对话或工作区,findings 不交出去 —— 它们属于另一个上下文(§2.7)。
 8. Handle 立即返回 `Consumed=true`。readpump 继续,dispatch worker 释放,用户可继续发消息。findings 异步到达;全局设置的回执(写入确认 / 写失败告警 / 降级告警)随本条命令的 reply 一起发出,先于 findings 到达。
 
 `--continue` 走另一条路:查本 chat 的 review 记录(记录属于别的上下文就当没有)→
@@ -1109,14 +1202,15 @@ run 自己的消息走 `messages.OutReply`,所以 `/think` 关着也看得见;�
 的 workspace 跑 `agent.ContinueReviewJobs` → 本轮结果并进 record → 交付判定与
 `/review` 完全一样:还有 group 没成功就 pending(不交付),否则把**整次 review**
 (先前成功的 group + 这次续跑的 group)一次交付:合并文本从 record 重建、包
-`FormatReviewMessage`、注入 AS;channel 上是这次续跑的 plan 行 + thread 里每组一条
+`FormatReviewMessage`、排进 chat 的消息队列;channel 上是这次续跑的 plan 行 + thread 里每组一条
 findings + verdict 行与其下一张 findings 表(§2.7)。续跑结束后,记录里那些 group 的
 状态换成这次续跑的结果,所以第二次 `--continue` 无事可做。
 
 `--abort` 走第三条路:查本 chat 正在跑的、还能停的 run → 取消最新那个 run 的 ctx
 (带中止哨兵)→ 那个 run 的 fan-out 解开,它的 agent session 被关掉 → 被中止的 run 报
-`cancelled`、在自己的消息上发一条中止通知、不发 verdict 也不注入 findings;它写下的
-record 让停掉的 group 还能 `--continue`(§2.8)。
+`cancelled`、在自己的消息上发一条中止通知、不发 verdict 也不把 findings 交给 agent;
+已经入队的投递从 chat 的队列里撤掉;它写下的 record 让停掉的 group 还能
+`--continue`(§2.8)。
 
 ---
 
@@ -1127,10 +1221,10 @@ record 让停掉的 group 还能 `--continue`(§2.8)。
 - **prompt 走管道**:group prompt 经 session 的协议管道送达 agent,不占 argv(见 §2.5 传输层)。管道无长度上限,大 changeset 的 group prompt 不会撑爆 spawn 参数。
 - **run 本身没有超时**:review 没有 wall-clock 上限——它跑到用户中止或 chat session 的 ctx 被取消(daemon 关闭)为止。大 changeset 的 review 本来就可能跑很久,与其被一个固定的帽子截断,不如让用户自己决定什么时候停(`/review --abort`,见 §2.8)。每个 group 另有静默阈值(§2.9):卡死的 subagent 会被单独关掉,不会把整个 run 拖死。
 - **ctx 派生**:goroutine 用 chat session 的 ctx 当 parent。chat 的 ctx 被取消(daemon 关闭走 `ResetContext`)→ 所有 review session 关闭 → goroutine 退出。无 orphan。run 的 ctx 是 `context.WithCancelCause(cs.Context())`:用户中止装的是哨兵原因(§2.8),ctx 被取消装的是父 ctx 的原因,两者在 `context.Cause` 上分得开。
-- **多 reviewer 并行**:多个 `/review --agent` 并发,各自独立 session,findings 全注入同一 AS。用户体验:多条 review 接连出现,然后一次"fix"。
+- **多 reviewer 并行**:多个 `/review --agent` 并发,各自独立 session,findings 全交给同一个 AS(各自排进 chat 的消息队列)。用户体验:多条 review 接连出现,然后一次"fix"。
 - **续跑同样是 session 隔离**:resume 打开的是 agent 侧同一个 session(新进程 + 老 session id),agent 的上下文延续,主 chat 上下文依旧不被污染。
 - **sink vs deliverable**:sink 是观察用(流式中间事件),`FormatReviewMessage` 文本是给主 agent 的输入。两者不冲突:findings 在 channel 上只出现一次(thread 里每组一条),合并全文只在主 agent 的上下文里。
-- **一轮 run 不是一次交付**:一轮 run 结束只是把结果攒进 record;交付发生在"所有 group 都成功"的那一刻,一次注入、一张表。pending 阶段 channel 上只有 verdict 行与失败块,没有 findings 表 —— 表是这次 review 的完整报告,半张表会被当成结论。
+- **一轮 run 不是一次交付**:一轮 run 结束只是把结果攒进 record;交付发生在"所有 group 都成功"的那一刻,一次交付、一张表。pending 阶段 channel 上只有 verdict 行与失败块,没有 findings 表 —— 表是这次 review 的完整报告,半张表会被当成结论。
 
 ---
 
@@ -1156,7 +1250,7 @@ record 让停掉的 group 还能 `--continue`(§2.8)。
 - ❌ 同进程多轮 + `/new` reset 池化(跨调用复用)—— 破坏 session 强隔离不变量(#2),`/new` 是弱隔离(依赖 agent reset 彻底),且 review 非高频收益不抵。省 spawn 只在单次 /review 内(瞬态多轮),不跨调用池化。
 - ❌ v1 开 `--fix` / `--post` flag —— 留 v2(`/review-fix` / `/review-comment`)。
 - ❌ 把 review 的续跑状态落盘 —— 状态只活在 daemon 进程内存里,按 chat id 隔离(§2.7)。
-- ❌ 破坏 `--agent` 不切 AS 的语义 —— ocr 委托模式 findings 仍注入回当前 AS,主 agent 仍能用原生 Edit 工具 fix。
+- ❌ 破坏 `--agent` 不切 AS 的语义 —— ocr 委托模式 findings 仍交给当前 AS,主 agent 仍能用原生 Edit 工具 fix。
 - ❌ 给 review runner 加 repo 级 override / 环境变量 override —— 全局单键已经够用,多一档就多一个 source of truth。
 
 ---

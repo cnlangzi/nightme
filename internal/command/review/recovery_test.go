@@ -213,7 +213,7 @@ func TestReviewVerdict_NamesTheFailedGroupsState(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := newVerdict(testRecord(tc.outcomes, nil, nil), true).line()
+			got := newVerdict(testRecord(tc.outcomes, nil, nil), true, false).line()
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
 					t.Errorf("the verdict does not carry %q: %s", want, got)
@@ -358,7 +358,7 @@ func TestReviewVerdict_NamesTheUnrecoverableGroup(t *testing.T) {
 		{pattern: "**/*.ts", source: "system", sessionID: "sess-ts", err: errors.New("boom")},
 	}
 
-	got := newVerdict(testRecord(outcomes, nil, nil), true).line()
+	got := newVerdict(testRecord(outcomes, nil, nil), true, false).line()
 	if !strings.Contains(got, "- `system / **/*.go` (not recoverable)") {
 		t.Errorf("the verdict does not name the unrecoverable group: %s", got)
 	}

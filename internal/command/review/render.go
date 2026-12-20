@@ -30,7 +30,7 @@ import (
 )
 
 // reviewPromptFrame is the instruction appended to the review text
-// injected into the chat session's agent session.
+// handed to the chat session's agent session.
 //
 // The card's digest lists where the findings are, not what they say,
 // so the finding text reaches the reader in one of two places: the
@@ -131,7 +131,15 @@ type verdict struct {
 	// pending marks a review that is not over yet: a group of it has
 	// not finished, so the counts are a lower bound.
 	pending bool
+	// queued marks a review whose findings are on their way to the
+	// agent: they wait in the chat's message queue for the agent
+	// session to pick them up.
+	queued bool
 }
+
+// queuedNotice tells the reader that the findings are waiting for the
+// agent: the review is over, the agent has not seen the findings yet.
+const queuedNotice = "the review's findings are queued for the agent"
 
 // failedState is what a failed group can still be recovered by.
 type failedState int
@@ -194,8 +202,10 @@ func (g failedGroup) actionable() bool {
 // newVerdict builds the verdict of a review from its record.
 //
 // pending says the review is not over yet: a group of it has not
-// finished, so the counts are a lower bound.
-func newVerdict(rec reviewRecord, pending bool) verdict {
+// finished, so the counts are a lower bound. queued says the findings
+// are on their way to the agent — they wait in the chat's message
+// queue for the agent session.
+func newVerdict(rec reviewRecord, pending, queued bool) verdict {
 	v := verdict{
 		groups:   len(rec.outcomes),
 		done:     rec.finishedGroups(),
@@ -203,6 +213,7 @@ func newVerdict(rec reviewRecord, pending bool) verdict {
 		failed:   rec.failedGroups(),
 		unparsed: rec.unparsedGroups(),
 		pending:  pending,
+		queued:   queued,
 	}
 	for _, f := range rec.findings {
 		v.findings++
@@ -301,8 +312,16 @@ func (v verdict) failureBlock() string {
 // The verdict is a claim about what the run found, so it is marked
 // with ⚠️ whenever it is incomplete: a group failed, or a group's
 // output could not be parsed (the count is then a lower bound).
+//
+// A review whose findings are on their way to the agent says so: the
+// findings are in the chat's message queue, and the agent has not
+// seen them yet.
 func (v verdict) line() string {
-	return v.icon() + " review · " + v.body()
+	line := v.icon() + " review · " + v.body()
+	if v.queued {
+		line += "\n" + queuedNotice
+	}
+	return line
 }
 
 // hint renders the verdict as the thread's end hint — the same
@@ -328,7 +347,7 @@ func groupKey(source, pattern string) string {
 // reviewVerdictHint builds the thread's end hint of a review: the
 // verdict in Markdown.
 func reviewVerdictHint(rec reviewRecord, pending bool) string {
-	return newVerdict(rec, pending).hint()
+	return newVerdict(rec, pending, false).hint()
 }
 
 // failedStateOf names the state a failed group is in: whether it

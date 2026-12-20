@@ -336,7 +336,7 @@ func TestRecord_ContributingOutputsKeepTheLatestWord(t *testing.T) {
 		},
 	})
 
-	outputs := rec.contributingOutputs("", "**/*.go")
+	outputs := rec.contributingOutputs("", "**/*.go", nil)
 	if len(outputs) != 1 || outputs[0].text != "the same output again" {
 		t.Errorf("the contributing outputs are %v, want the latest one alone", outputs)
 	}
@@ -364,7 +364,7 @@ func TestRecord_ContributingOutputsKeepTheUniqueFinding(t *testing.T) {
 		},
 	})
 
-	outputs := rec.contributingOutputs("", "**/*.go")
+	outputs := rec.contributingOutputs("", "**/*.go", nil)
 	if len(outputs) != 2 {
 		t.Fatalf("the contributing outputs are %v, want both", outputs)
 	}

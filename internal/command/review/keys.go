@@ -32,6 +32,11 @@ const (
 	// chat moved on while the review ran. The key is absent once the
 	// findings reached the agent.
 	BoolKeyPending = "pending"
+	// BoolKeyQueued says whether the findings were handed to the
+	// chat's agent session: "true" means they are on their way — they
+	// wait in the chat's message queue for the agent session, and they
+	// become a turn of their own.
+	BoolKeyQueued = "queued"
 	// KeyScope is the scope the runner was written in: global, repo or
 	// default.
 	KeyScope = "scope"

@@ -754,9 +754,9 @@ func TestHandle_ChatCloseIsNotReportedAsAnAbort(t *testing.T) {
 }
 
 // TestHandle_AbortAfterTheFanoutIsANoOp covers the late abort: the
-// review's fan-out is over and its findings are on their way to the
-// agent — an abort must not cancel that delivery and report the
-// completed review as aborted.
+// review's fan-out is over and the bridge already has the findings —
+// an abort must not cancel that delivery and report the completed
+// review as aborted.
 func TestHandle_AbortAfterTheFanoutIsANoOp(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &abortStarter{name: "review-late-abort-agent"}
@@ -766,18 +766,26 @@ func TestHandle_AbortAfterTheFanoutIsANoOp(t *testing.T) {
 	const chatID = "review-late-abort-chat"
 	cs, asDriver := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
 	// The prompt-end bus is off — the test does not drive a real
-	// readpump, so the injected turn never ends on its own.
+	// readpump, so the turn that carries the findings never ends on
+	// its own.
 	cs.PromptEndBus = nil
 
 	// The delivery of the findings waits — the review is past its
 	// fan-out but its turn is still in flight.
 	gate := make(chan struct{})
 	asDriver.gate = gate
+	asDriver.entered = make(chan struct{}, 1)
 
 	f := NewFactory()
 	hold := cs.Hold("msg-1")
 	dispatchWithMessage(t, f, cs, chatID, "msg-1", "review")
 	waitForFanout(t, f, chatID)
+	// The bridge has the findings: the abort cannot take them back.
+	select {
+	case <-asDriver.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the findings never reached the agent")
+	}
 
 	out := dispatchWithMessage(t, f, cs, chatID, "msg-2", "review", "--abort")
 	if !strings.Contains(out.Reply, "no review is running in this chat") {

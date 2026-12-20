@@ -37,9 +37,18 @@ type recordingDriver struct {
 	// gate, when non-nil, holds SendBlocks until the test closes it
 	// — the shape of a delivery that is still in flight.
 	gate chan struct{}
+	// entered, when non-nil, is signalled when SendBlocks is entered
+	// — the shape of a delivery the bridge has already taken.
+	entered chan struct{}
 }
 
 func (d *recordingDriver) SendBlocks(_ context.Context, blocks []agent.ContentBlock) error {
+	if d.entered != nil {
+		select {
+		case d.entered <- struct{}{}:
+		default:
+		}
+	}
 	if d.gate != nil {
 		<-d.gate
 	}

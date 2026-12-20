@@ -320,103 +320,6 @@ func TestStallMonitor_ATurnThatProgressedIsNotStalled(t *testing.T) {
 	}
 }
 
-// TestInjectionRefusal_NamesTheWayOutWhenStalled — the refusal the
-// injection path returns carries a reason the user can act on.
-func TestInjectionRefusal_NamesTheWayOutWhenStalled(t *testing.T) {
-	as, d := stalledSession(t, errors.New("no answer"), 10*time.Millisecond, time.Hour)
-	as.checkStall()
-
-	err := as.SendBlocks(context.Background(), nil, WithReplyTo("u_review"))
-	if !errors.Is(err, ErrInjectionDuringTurn) {
-		t.Fatalf("err = %v, want ErrInjectionDuringTurn", err)
-	}
-	var refused *InjectionRefused
-	if !errors.As(err, &refused) {
-		t.Fatalf("err = %v, want an *InjectionRefused", err)
-	}
-	if !refused.Stalled {
-		t.Fatal("the refusal does not report the stall")
-	}
-	if !strings.Contains(refused.Reason, "/stop") || !strings.Contains(refused.Reason, "/close") {
-		t.Fatalf("the refusal does not name /stop and /close: %q", refused.Reason)
-	}
-	if _, stops, _ := d.counts(); stops != 0 {
-		t.Fatal("the refusal stopped the bridge")
-	}
-}
-
-// TestInjectionRefusal_ATurnThatResumedKeepsTheBusyWording — a
-// failed probe's verdict does not outlive the silence that produced
-// it: once the agent is visibly working again, the refusal goes back
-// to the busy wording. Otherwise the user is told to /stop a turn
-// that is streaming output.
-func TestInjectionRefusal_ATurnThatResumedKeepsTheBusyWording(t *testing.T) {
-	as, _ := stalledSession(t, errors.New("no answer"), 10*time.Millisecond, time.Hour)
-	as.checkStall()
-
-	// The turn resumes making progress.
-	as.asMu.Lock()
-	as.currentPrompt.LastProgressAt = time.Now()
-	as.asMu.Unlock()
-	as.checkStall()
-
-	err := as.SendBlocks(context.Background(), nil, WithReplyTo("u_review"))
-	var refused *InjectionRefused
-	if !errors.As(err, &refused) {
-		t.Fatalf("err = %v, want an *InjectionRefused", err)
-	}
-	if refused.Stalled {
-		t.Fatalf("the refusal still reports the stall: %q", refused.Reason)
-	}
-}
-
-// TestInjectionRefusal_ANewTurnDoesNotInheritTheStall — the stall
-// verdict belongs to the episode of the turn that is in flight. A
-// turn that started after a stalled one ended must not be refused
-// with the previous turn's stall text.
-func TestInjectionRefusal_ANewTurnDoesNotInheritTheStall(t *testing.T) {
-	as, _ := stalledSession(t, errors.New("no answer"), 10*time.Millisecond, time.Hour)
-	as.checkStall()
-
-	// The stalled turn ends; a new one starts and is in flight.
-	as.endPrompt(agent.PromptEndClean)
-	as.SetCurrentPrompt(&Prompt{
-		ID:             "p_new",
-		LastMessageID:  "u_new",
-		LastProgressAt: time.Now(),
-	})
-	as.SetIsReady(false)
-
-	err := as.SendBlocks(context.Background(), nil, WithReplyTo("u_review"))
-	var refused *InjectionRefused
-	if !errors.As(err, &refused) {
-		t.Fatalf("err = %v, want an *InjectionRefused", err)
-	}
-	if refused.Stalled {
-		t.Fatalf("the new turn inherited the previous episode's stall: %q", refused.Reason)
-	}
-}
-
-// TestInjectionRefusal_BusyTurnKeepsTheOldWording — a turn that is
-// merely busy is worth waiting out; the refusal names no command.
-func TestInjectionRefusal_BusyTurnKeepsTheOldWording(t *testing.T) {
-	as := makeBareAgentSession(t, "claude", "/tmp")
-	as.SetCurrentPrompt(&Prompt{ID: "p_busy", LastMessageID: "u_busy"})
-	as.SetIsReady(false)
-
-	err := as.SendBlocks(context.Background(), nil, WithReplyTo("u_review"))
-	var refused *InjectionRefused
-	if !errors.As(err, &refused) {
-		t.Fatalf("err = %v, want an *InjectionRefused", err)
-	}
-	if refused.Stalled {
-		t.Fatal("a busy turn is reported as stalled")
-	}
-	if strings.Contains(refused.Reason, "/stop") {
-		t.Fatalf("the busy refusal names /stop: %q", refused.Reason)
-	}
-}
-
 // TestStallText_IsEnglishAndAscii — the daemon speaks one language
 // to its users, and the notice travels channels that render it
 // verbatim.
@@ -425,7 +328,6 @@ func TestStallText_IsEnglishAndAscii(t *testing.T) {
 		stallNoticeText(47 * time.Minute),
 		stallNoticeText(time.Minute),
 		stallNoticeText(90 * time.Second),
-		(&InjectionRefused{Reason: "a turn is still in flight"}).Error(),
 	} {
 		for _, r := range text {
 			if r > unicode.MaxASCII {

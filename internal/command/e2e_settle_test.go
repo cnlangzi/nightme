@@ -462,10 +462,11 @@ func TestSettle_Review_SettlesOnlyAfterTheInjectedTurnEnds(t *testing.T) {
 	}
 }
 
-// TestSettle_Review_FailedInjection_SettlesAnyway covers the
-// injection failing: no turn will ever run, so the message must
-// settle instead of waiting for a turn that never comes.
-func TestSettle_Review_FailedInjection_SettlesAnyway(t *testing.T) {
+// TestSettle_Review_FindingsWaitInTheQueue covers the bridge
+// refusing the prompt: the findings are not refused, they wait in the
+// chat's queue, and the review's message settles when a turn carries
+// them.
+func TestSettle_Review_FindingsWaitInTheQueue(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("NIGHTME_CONFIG", filepath.Join(dir, "config.yaml"))
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("primary: settle\n"), 0o600); err != nil {
@@ -476,17 +477,47 @@ func TestSettle_Review_FailedInjection_SettlesAnyway(t *testing.T) {
 	agent.Builtins = agent.New()
 	t.Cleanup(func() { agent.Builtins = orig })
 
-	h := newSettleHarness(t, review.NewFactory())
+	h := newSettleHarness(t, review.NewFactory(), queue.NewFactory())
 	agent.Builtins.Register(newSettleAgent(h.bridge, 7778))
 
-	// The injection into the chat's agent fails.
+	// The bridge refuses the prompt.
 	h.bridge.mu.Lock()
 	h.bridge.failSend = true
 	h.bridge.mu.Unlock()
 
 	h.drive(t, "/review", "om_settle_review_fail")
 
-	h.assertOneSettled(t, "om_settle_review_fail", 3*time.Second)
+	// The findings wait in the chat's queue.
+	deadline := time.Now().Add(3 * time.Second)
+	for h.cs.QueueLen() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the findings never reached the chat's queue")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Nothing settles: the findings have not reached the agent yet.
+	if got := h.settled(); len(got) != 0 {
+		t.Fatalf("settled emitted %d times while the findings waited in the queue, want 0", len(got))
+	}
+
+	// The bridge takes the prompt now: the next drain picks the
+	// findings up, and they become a turn of their own.
+	h.bridge.mu.Lock()
+	h.bridge.failSend = false
+	h.bridge.mu.Unlock()
+	h.drive(t, "/queue hello", "om_settle_queued")
+	h.waitTurnStarted(t)
+
+	if got := h.settled(); len(got) != 0 {
+		t.Fatalf("settled emitted %d times before the turn ended, want 0", len(got))
+	}
+	h.openTurnGate()
+
+	got := h.assertOneSettled(t, "om_settle_review_fail", 3*time.Second)
+	if got.Outcome == nil || got.Outcome.Status != http.StatusOK {
+		t.Errorf("settled outcome = %+v, want ok", got.Outcome)
+	}
 }
 
 // TestSettle_StoppedTurn_SettlesAsCancelled covers /stop: the turn

@@ -99,7 +99,7 @@ func TestVerdictLine(t *testing.T) {
 		nil,
 	)
 
-	got := newVerdict(rec, false).line()
+	got := newVerdict(rec, false, false).line()
 	for _, want := range []string{
 		"3 subagents",
 		"4 findings",
@@ -127,7 +127,7 @@ func TestVerdictLine(t *testing.T) {
 		[]reviewContribution{testContribution("**/*.go")},
 		nil,
 	)
-	line := newVerdict(failed, false).line()
+	line := newVerdict(failed, false, false).line()
 	for _, want := range []string{"`**/*.ts`", "💡 hint: run `/review --continue` to continue the failed groups"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("the verdict line does not carry %q: %s", want, line)
@@ -153,7 +153,7 @@ func TestVerdictLine_FailedGroupsAreTheirOwnBlock(t *testing.T) {
 		},
 	)
 
-	got := newVerdict(rec, false).line()
+	got := newVerdict(rec, false, false).line()
 
 	want := "⚠️ review · 2 subagents · 1 finding · 1 high\n\n" +
 		"❌ **1 of 2 subagents failed**\n" +
@@ -178,7 +178,7 @@ func TestVerdictLine_HintStandsOnItsOwn(t *testing.T) {
 		nil,
 	)
 
-	got := newVerdict(rec, true).line()
+	got := newVerdict(rec, true, false).line()
 
 	if !strings.Contains(got, "\n\n💡 hint:") {
 		t.Errorf("the hint is not a paragraph of its own: %s", got)
@@ -197,7 +197,7 @@ func TestVerdictLine_FailureBlockCountsTheGroups(t *testing.T) {
 		nil,
 		nil,
 	)
-	got := newVerdict(two, true).line()
+	got := newVerdict(two, true, false).line()
 	if !strings.Contains(got, "❌ **2 of 2 subagents failed**") {
 		t.Errorf("the block does not count the failed groups: %s", got)
 	}
@@ -207,7 +207,7 @@ func TestVerdictLine_FailureBlockCountsTheGroups(t *testing.T) {
 		nil,
 		nil,
 	)
-	line := newVerdict(one, true).line()
+	line := newVerdict(one, true, false).line()
 	if !strings.Contains(line, "❌ **1 of 1 subagent failed**") {
 		t.Errorf("the block pluralized the single subagent: %s", line)
 	}
@@ -225,7 +225,7 @@ func TestVerdictLine_ListsEveryFailedGroup(t *testing.T) {
 		})
 	}
 
-	got := newVerdict(testRecord(outcomes, nil, nil), true).line()
+	got := newVerdict(testRecord(outcomes, nil, nil), true, false).line()
 	for i := 0; i < 5; i++ {
 		want := fmt.Sprintf("- group-%d\n", i)
 		if !strings.Contains(got, want) {
@@ -262,7 +262,7 @@ func TestVerdictLine_CodeSpansTheGroupName(t *testing.T) {
 				nil,
 				[]agent.ReviewPlanGroup{{Pattern: tc.label, Source: "system", Label: tc.label}},
 			)
-			got := newVerdict(rec, true).line()
+			got := newVerdict(rec, true, false).line()
 			if !strings.Contains(got, tc.want) {
 				t.Errorf("the verdict does not carry %q: %s", tc.want, got)
 			}
@@ -287,7 +287,7 @@ func TestVerdictLine_KeepsTheUnparsedCountOnTheCountsLine(t *testing.T) {
 		nil,
 	)
 
-	got := newVerdict(rec, true).line()
+	got := newVerdict(rec, true, false).line()
 
 	counts, block, ok := strings.Cut(got, "\n\n")
 	if !ok {
@@ -321,7 +321,7 @@ func TestVerdictHint_CarriesTheSameBody(t *testing.T) {
 			{Pattern: "**/*.ts", Source: "system", Label: "system / **/*.ts · Go"},
 		},
 	)
-	v := newVerdict(rec, false)
+	v := newVerdict(rec, false, false)
 
 	hint := v.hint()
 	want := "⚠️ **review done** · 2 subagents · 1 finding · 1 high\n\n" +
@@ -351,7 +351,7 @@ func TestVerdictHint_SaysTheReviewIsPending(t *testing.T) {
 		nil,
 	)
 
-	hint := newVerdict(rec, true).hint()
+	hint := newVerdict(rec, true, false).hint()
 	if !strings.Contains(hint, "**review pending**") {
 		t.Errorf("the end hint does not say the review is pending: %s", hint)
 	}
@@ -359,7 +359,7 @@ func TestVerdictHint_SaysTheReviewIsPending(t *testing.T) {
 		t.Errorf("the end hint claims the review is done: %s", hint)
 	}
 
-	done := newVerdict(rec, false).hint()
+	done := newVerdict(rec, false, false).hint()
 	if !strings.Contains(done, "**review done**") {
 		t.Errorf("the end hint of a delivered review does not say it is done: %s", done)
 	}
@@ -377,7 +377,7 @@ func TestVerdictLine_UnparsedGroups(t *testing.T) {
 		nil,
 	)
 
-	got := newVerdict(rec, false).line()
+	got := newVerdict(rec, false, false).line()
 	if !strings.Contains(got, "1 unparsed subagent") {
 		t.Errorf("the verdict line does not report the unparsed subagent: %s", got)
 	}
@@ -398,7 +398,7 @@ func TestReviewVerdict_FailedGroupsAreNotUnparsed(t *testing.T) {
 		},
 	)
 
-	got := newVerdict(rec, true).line()
+	got := newVerdict(rec, true, false).line()
 	if !strings.Contains(got, "2 subagents") {
 		t.Errorf("the verdict does not count both subagents: %s", got)
 	}
@@ -426,7 +426,7 @@ func TestReviewVerdict_NamesTheFailedGroupByItsIdentity(t *testing.T) {
 		},
 	)
 
-	got := newVerdict(rec, true).line()
+	got := newVerdict(rec, true, false).line()
 	if !strings.Contains(got, "security / **/*.go") {
 		t.Errorf("the verdict does not name the failed group: %s", got)
 	}
@@ -445,7 +445,7 @@ func TestReviewVerdict_FallsBackToTheGroupsName(t *testing.T) {
 		nil,
 	)
 
-	got := newVerdict(rec, true).line()
+	got := newVerdict(rec, true, false).line()
 	if !strings.Contains(got, "system / **/*.go") {
 		t.Errorf("the verdict does not name the failed group: %s", got)
 	}
@@ -688,7 +688,7 @@ func TestSendVerdict_CarriesTheWholeDigest(t *testing.T) {
 
 	em := newRecordingEmitter()
 	sendVerdict(context.Background(), em, "chat", "msg", "codex", agent.RunResult{},
-		newVerdict(rec, false), reviewDigest(rec))
+		newVerdict(rec, false, false), reviewDigest(rec))
 
 	msgs := em.messages()
 	if len(msgs) != 1 {
@@ -730,7 +730,7 @@ func TestSendVerdict_CarriesEveryLocationAndNoProse(t *testing.T) {
 
 	em := newRecordingEmitter()
 	sendVerdict(context.Background(), em, "chat", "msg", "codex", agent.RunResult{},
-		newVerdict(rec, false), reviewDigest(rec))
+		newVerdict(rec, false, false), reviewDigest(rec))
 
 	msgs := em.messages()
 	if len(msgs) != 1 {
@@ -776,7 +776,7 @@ func TestSendVerdict_LogsAFailedSend(t *testing.T) {
 	)
 
 	sendVerdict(context.Background(), &failingEmitter{err: errors.New("channel said no")},
-		"chat", "msg", "codex", agent.RunResult{}, newVerdict(rec, false), reviewDigest(rec))
+		"chat", "msg", "codex", agent.RunResult{}, newVerdict(rec, false, false), reviewDigest(rec))
 
 	if !strings.Contains(logs.String(), "channel said no") {
 		t.Errorf("the failed verdict send was not logged:\n%s", logs.String())
@@ -821,7 +821,7 @@ func TestSendVerdict_CarriesTheDigest(t *testing.T) {
 
 	em := newRecordingEmitter()
 	sendVerdict(context.Background(), em, "chat", "msg", "codex", agent.RunResult{},
-		newVerdict(rec, false), reviewDigest(rec))
+		newVerdict(rec, false, false), reviewDigest(rec))
 
 	msgs := em.messages()
 	if len(msgs) != 1 {
@@ -846,7 +846,7 @@ func TestSendVerdict_CarriesTheDigest(t *testing.T) {
 		nil,
 	)
 	sendVerdict(context.Background(), empty, "chat", "msg", "codex", agent.RunResult{},
-		newVerdict(clean, false), reviewDigest(clean))
+		newVerdict(clean, false, false), reviewDigest(clean))
 
 	msgs = empty.messages()
 	if len(msgs) != 1 {
@@ -878,7 +878,7 @@ func TestSendVerdict_PutsTheFailureBlockBetweenTheCountsAndTheDigest(t *testing.
 
 	em := newRecordingEmitter()
 	sendVerdict(context.Background(), em, "chat", "msg", "codex", agent.RunResult{},
-		newVerdict(rec, false), reviewDigest(rec))
+		newVerdict(rec, false, false), reviewDigest(rec))
 
 	msgs := em.messages()
 	if len(msgs) != 1 {
@@ -1402,7 +1402,7 @@ func TestVerdictLine_UnparsedGroupsAreNotGreen(t *testing.T) {
 		nil,
 	)
 
-	got := newVerdict(rec, false).line()
+	got := newVerdict(rec, false, false).line()
 	if !strings.Contains(got, "⚠️") {
 		t.Errorf("the verdict of an unparsed review is not marked: %s", got)
 	}

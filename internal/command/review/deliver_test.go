@@ -12,7 +12,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -205,6 +204,9 @@ func TestHandle_ReviewWithAFailedGroupDeliversNothing(t *testing.T) {
 	}
 	if strings.Contains(verdict.Text, "| path |") {
 		t.Errorf("the pending card carries a findings table:\\n%s", verdict.Text)
+	}
+	if strings.Contains(verdict.Text, "queued for the agent") {
+		t.Errorf("the pending card says the findings are queued:\\n%s", verdict.Text)
 	}
 
 	// Nothing reached the agent: the review is not over yet.
@@ -421,6 +423,9 @@ func TestHandle_DeliveredReviewHasNothingToContinue(t *testing.T) {
 	// The findings reach the agent: the record holds the delivered
 	// state by then.
 	waitForBlocks(t, asDriver, 1)
+	// The turn the findings went into ends: the review is over, and
+	// the record goes.
+	endPrompt(t, cs, "msg-1")
 
 	rec, ok := f.lookup(chatID)
 	if !ok {
@@ -492,6 +497,9 @@ func TestHandle_DeliveryEmptiesTheRecord(t *testing.T) {
 	if !strings.Contains(first, "of the first round") {
 		t.Fatalf("the first delivery does not carry the first round's output:\n%s", first)
 	}
+	// The turn the findings went into ends: the review is over, and
+	// the record goes.
+	endPrompt(t, cs, "msg-1")
 
 	rec, ok := f.lookup(chatID)
 	if !ok {
@@ -508,7 +516,7 @@ func TestHandle_DeliveryEmptiesTheRecord(t *testing.T) {
 	}
 }
 
-// failingDriver refuses every prompt — the injection into the chat's
+// failingDriver refuses every prompt — the hand-over into the chat's
 // agent fails.
 type failingDriver struct{}
 
@@ -527,10 +535,11 @@ func (d *failingDriver) Keepalive(context.Context, func(context.Context) error) 
 // responsive unless the test says otherwise.
 func (d *failingDriver) Ping(context.Context) error { return nil }
 
-// TestHandle_FailedInjectionReportsNotDelivered: the findings that
-// did not reach the agent are not reported as delivered — and they
-// stay in the record, so the next review command hands them over.
-func TestHandle_FailedInjectionReportsNotDelivered(t *testing.T) {
+// TestHandle_FailedHandOverKeepsTheFindings: the bridge refuses the
+// prompt — the findings stay in the chat's queue, where the next
+// flush retries them, and they stay in the record, where the next
+// review finds them.
+func TestHandle_FailedHandOverKeepsTheFindings(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &reviewFanoutStarter{
 		name:   "review-inject-fail-agent",
@@ -562,13 +571,9 @@ func TestHandle_FailedInjectionReportsNotDelivered(t *testing.T) {
 	f := NewFactory()
 	dispatchContinue(t, f, cs, chatID, "review")
 
-	got := waitOutcome(t, em, 5*time.Second)
-	if got.Data["delivered"] != "false" {
-		t.Errorf("the outcome says delivered=%q, want false", got.Data["delivered"])
-	}
-	if got.Status != http.StatusInternalServerError {
-		t.Errorf("outcome status = %d, want %d", got.Status, http.StatusInternalServerError)
-	}
+	// The findings wait in the chat's queue: the bridge refused the
+	// prompt, so the queue retries it.
+	waitForQueueLen(t, cs, 1)
 
 	// The findings stay in the record: the next review command hands
 	// them over.

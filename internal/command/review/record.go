@@ -568,6 +568,28 @@ func dropFailedGroups(outcomes []reviewOutcome, findings []reviewFinding,
 	return kept, keptFindings, keptContributions
 }
 
+// abandonFailedGroups drops the groups that failed from the chat's
+// record and returns the record that is left, with the number of
+// groups that were dropped.
+//
+// The drop is final: a group that is abandoned is not resumable any
+// more. It is the user's call — they said they want what succeeded.
+func (f *Factory) abandonFailedGroups(chatID string) (reviewRecord, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.records[chatID]
+	if !ok {
+		return reviewRecord{}, 0
+	}
+	outcomes, findings, contributions := dropFailedGroups(rec.outcomes, rec.findings, rec.contributions)
+	abandoned := len(rec.outcomes) - len(outcomes)
+	rec.outcomes = outcomes
+	rec.findings = findings
+	rec.contributions = contributions
+	f.records[chatID] = rec
+	return rec, abandoned
+}
+
 // indexOfGroup returns the position of the group's state in the
 // record, or -1 when the record does not know the group yet.
 func (r reviewRecord) indexOfGroup(source, pattern string) int {
@@ -989,6 +1011,21 @@ func (f *Factory) lookup(chatID string) (reviewRecord, bool) {
 	return rec, ok
 }
 
+// lookupCurrent returns the chat's review record when it belongs to
+// the conversation the chat is in now.
+//
+// A record whose context no longer matches is another conversation's:
+// it goes, and the caller is left with no record — the findings of a
+// review that ran elsewhere are not this chat's to hand over.
+func (f *Factory) lookupCurrent(chatID string, cs *chatsession.ChatSession) (reviewRecord, bool) {
+	rec, ok := f.lookup(chatID)
+	if ok && !rec.context.matches(currentContext(cs)) {
+		f.drop(chatID)
+		return reviewRecord{}, false
+	}
+	return rec, ok
+}
+
 // startReview marks a review as running for the chat. Overlapping
 // reviews are counted, so the marker clears only when the last one
 // finishes.
@@ -1001,7 +1038,8 @@ func (f *Factory) startReview(chatID string) {
 	f.running[chatID]++
 }
 
-// finishReview marks one running review of the chat as finished.
+// finishReview marks one unit of the chat's review work as finished:
+// the chat is busy as long as one is running.
 func (f *Factory) finishReview(chatID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1020,13 +1058,15 @@ func (f *Factory) reviewRunning(chatID string) bool {
 	return f.running[chatID] > 0
 }
 
-// startContinuation marks the chat as running a continuation and
-// reports whether the caller may proceed.
+// startBusy marks the chat as busy and reports whether the caller may
+// proceed.
 //
 // The check and the mark happen under one lock: two concurrent
-// --continue commands must not both pass the busy check and resume
-// the same group sessions.
-func (f *Factory) startContinuation(chatID string) bool {
+// commands that work on the same groups must not both pass the busy
+// check and touch them — a continuation that resumes the failed groups
+// while a submission gives up on them, or a submission that hands the
+// findings over twice.
+func (f *Factory) startBusy(chatID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.running[chatID] > 0 {

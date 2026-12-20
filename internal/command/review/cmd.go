@@ -46,6 +46,13 @@
 //     text "continue". A review has no wall-clock deadline: it runs
 //     until the chat session's context is cancelled (the daemon
 //     shutting down) or the user aborts it.
+//   - `-s / --submit` ends a review that is not over: the groups
+//     that failed leave the record for good, and the findings of the
+//     groups that finished are delivered to the chat's agent through
+//     the chat's message queue — the same path a review's findings
+//     take. It runs no group, so it picks no runner and needs no
+//     timeout. It is the other way out than `--continue`: a group is
+//     either picked up again or given up on, never both.
 //   - `--timeout <dur>` bounds how long a review group may stay
 //     silent. A group whose subagent produces no event for that long
 //     has its bridge asked whether it still answers: a bridge that
@@ -151,6 +158,9 @@ func (f *Factory) Spec() command.Spec {
 /review -c -a codex        # continue with codex taking the failed groups over:
                                  #   the groups are re-run with their stored prompt
 /review --abort            # stop the review running in this chat
+/review -s                 # submit what the last review found: the groups that
+                                 #   failed are given up on, the findings of the
+                                 #   groups that finished are delivered
 /review --timeout 5m       # close a subagent that says nothing for 5 minutes
                                  #   and whose bridge stops answering
                                  #   (0 disables the timeout)`,
@@ -163,7 +173,7 @@ func (f *Factory) Spec() command.Spec {
 // contract for the whole /<cmd> surface.
 var reviewCmdSpec = command.CmdSpec{
 	Name:  "/review",
-	Usage: "/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [--abort] [-t|--timeout <dur>]",
+	Usage: "/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [-s|--submit] [--abort] [-t|--timeout <dur>]",
 	Flags: map[string]command.FlagSpec{
 		"-a":         {Name: "agent", TakesValue: true},
 		"--agent":    {Name: "agent", TakesValue: true},
@@ -172,6 +182,8 @@ var reviewCmdSpec = command.CmdSpec{
 		"--unset":    {Name: "unset"},
 		"-c":         {Name: "continue"},
 		"--continue": {Name: "continue"},
+		"-s":         {Name: "submit"},
+		"--submit":   {Name: "submit"},
 		"--abort":    {Name: "abort"},
 		"-t":         {Name: "timeout", TakesValue: true},
 		"--timeout":  {Name: "timeout", TakesValue: true},
@@ -218,6 +230,14 @@ type Spec struct {
 	// workspace nor a selected agent.
 	Abort bool
 
+	// Submit ends the last review in this chat that is not over: the
+	// groups that failed leave the record for good, and the findings
+	// of the groups that finished are delivered to the chat's agent.
+	//
+	// It runs no group, so it picks no runner and needs no timeout —
+	// the flags that choose them are exclusive with it.
+	Submit bool
+
 	// Timeout is the per-group silence threshold of this invocation:
 	// how long a review group may go without an event before its
 	// bridge is asked whether it still answers. A bridge that answers
@@ -249,6 +269,7 @@ func parseReviewArgs(argv []string) (Spec, error) {
 		Unset:    parsed.Bool("unset"),
 		Continue: parsed.Bool("continue"),
 		Abort:    parsed.Bool("abort"),
+		Submit:   parsed.Bool("submit"),
 	}
 	// An empty agent name is a mistake, not a request for the
 	// default — "not given" and "given as empty" must stay
@@ -285,24 +306,42 @@ func parseReviewArgs(argv []string) (Spec, error) {
 // of this chat back up. It may name the agent that takes it over, so
 // --agent is not in the way — but the flags that persist a runner
 // have nothing to add to a review that is already running.
+//
+// The --submit checks come last: --submit ends the review that is
+// not over. It runs no group, so it picks no runner (--agent) and
+// bounds no run (--timeout); it is the other way out than --continue,
+// so the two are exclusive; and the flags that persist a runner say
+// nothing about a review that already ran.
 func validateReviewFlags(spec Spec) error {
 	switch {
 	case spec.TimeoutSet && spec.Abort:
 		return errors.New("--timeout and --abort are mutually exclusive")
+	case spec.TimeoutSet && spec.Submit:
+		return errors.New("--timeout and --submit are mutually exclusive")
 	case spec.TimeoutSet && spec.Unset:
 		return errors.New("--timeout and --unset are mutually exclusive")
 	case spec.Abort && spec.Continue:
 		return errors.New("--abort and --continue are mutually exclusive")
+	case spec.Abort && spec.Submit:
+		return errors.New("--abort and --submit are mutually exclusive")
 	case spec.Abort && spec.Agent != "":
 		return errors.New("--abort and --agent are mutually exclusive")
 	case spec.Abort && spec.Global:
 		return errors.New("--abort and --global are mutually exclusive")
 	case spec.Abort && spec.Unset:
 		return errors.New("--abort and --unset are mutually exclusive")
+	case spec.Continue && spec.Submit:
+		return errors.New("--continue and --submit are mutually exclusive")
 	case spec.Continue && spec.Global:
 		return errors.New("--continue and --global are mutually exclusive")
 	case spec.Continue && spec.Unset:
 		return errors.New("--continue and --unset are mutually exclusive")
+	case spec.Submit && spec.Global:
+		return errors.New("--submit and --global are mutually exclusive")
+	case spec.Submit && spec.Unset:
+		return errors.New("--submit and --unset are mutually exclusive")
+	case spec.Submit && spec.Agent != "":
+		return errors.New("--submit and --agent are mutually exclusive")
 	case spec.Unset && spec.Agent != "":
 		return errors.New("--unset and --agent are mutually exclusive")
 	case spec.Unset && !spec.Global:
@@ -348,8 +387,9 @@ func resolveRunner(cliAgent, cfgAgent, sessionAgent string) (name string, warn s
 //     `--unset` removes it. The write happens before the chat
 //     session is consulted — the persisted setting is machine-wide
 //     and does not depend on whether this chat has a workspace.
-//  3. Dispatch: `--continue` resumes the last review in this chat,
-//     everything else starts a new one.
+//  3. Dispatch: `--abort` stops the run in flight, `--submit` ends
+//     the review that is not over, `--continue` resumes the last
+//     review in this chat, everything else starts a new one.
 //
 // Returns Consumed=true. The review itself appears asynchronously
 // through the chat session's normal event pipeline (readpump →
@@ -390,6 +430,16 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 	// dispatched before the chat session is consulted.
 	if spec.Abort {
 		return f.handleAbort(ctx, rt, cs, input)
+	}
+
+	// The submission works on the review that is over: the groups
+	// that failed are given up on, the findings of the groups that
+	// finished are delivered. It runs no group, so it needs neither a
+	// runner nor a timeout — the flags that choose them are exclusive
+	// with it, and the global scope says nothing about a review that
+	// already ran.
+	if spec.Submit {
+		return f.handleSubmit(ctx, rt, cs, input)
 	}
 
 	// Apply the global scope before the chat session is consulted.
@@ -940,15 +990,7 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	timeout time.Duration) (*command.SlashOutput, error) {
 	chatID := input.ChatID
 
-	rec, ok := f.lookup(chatID)
-	if ok && !rec.context.matches(currentContext(cs)) {
-		// The record belongs to a context: the chat's workspace and
-		// the conversation of its selected agent session. When the
-		// chat moved on since the review ran, the record is another
-		// conversation's — it goes, and there is nothing to continue.
-		f.drop(chatID)
-		ok = false
-	}
+	rec, ok := f.lookupCurrent(chatID, cs)
 	if !ok {
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound, "this chat has no review to continue"))
 		return replyWith(ctx, rt, notices,
@@ -958,7 +1000,7 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	// The chat is marked busy for the whole continuation: two
 	// concurrent --continue commands must not both resume the same
 	// group sessions. The check and the mark happen under one lock.
-	if !f.startContinuation(chatID) {
+	if !f.startBusy(chatID) {
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusConflict,
 			"a review is already running in this chat"))
 		return replyWith(ctx, rt, notices,

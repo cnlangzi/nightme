@@ -7,6 +7,10 @@ package review
 //
 // A count is a decimal string and a boolean is "true" or "false".
 const (
+	// KeyAbandoned is how many groups a submission gave up on: the
+	// groups that failed and were dropped from the review for good.
+	// Their findings went with them.
+	KeyAbandoned = "abandoned"
 	// BoolKeyAddressed says whether the findings were acted on: the
 	// workspace carries a new commit or a new change since the
 	// findings went out. It is absent when the review found no
@@ -23,7 +27,10 @@ const (
 	KeyElapsed = "elapsed"
 	// KeyFindings is how many findings the review collected.
 	KeyFindings = "findings"
-	// KeyGroups is how many groups the review ran.
+	// KeyGroups is how many groups the review's group set holds: the
+	// groups the verdict counts and the findings come from. A
+	// submission gives up on the groups that failed — KeyAbandoned
+	// counts them, and they are not in this count.
 	KeyGroups = "groups"
 	// KeyKind is which run was cancelled: review or continue.
 	KeyKind = "kind"

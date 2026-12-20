@@ -88,9 +88,9 @@ func (f *Factory) handleAbort(ctx context.Context, rt command.RuntimeServices,
 	// The findings that are already on their way: they leave the
 	// chat's queue, and the message they belong to settles as
 	// aborted.
-	withdrawn := f.abortQueued(cs, input.ChatID)
+	withdrawn, unstoppable := f.abortQueued(cs, input.ChatID)
 
-	if !ok && len(withdrawn) == 0 {
+	if !ok && len(withdrawn) == 0 && len(unstoppable) == 0 {
 		chatsession.ReportOutcome(ctx, command.SuccessOutcome("no review is running in this chat", nil))
 		return command.Reply(ctx, rt, "ℹ️ no review is running in this chat"), nil
 	}
@@ -118,8 +118,19 @@ func (f *Factory) handleAbort(ctx context.Context, rt command.RuntimeServices,
 			data[KeyAgent] = q.runner
 		}
 	}
-	if len(withdrawn) > 0 && ok {
-		summary += fmt.Sprintf(" and withdrew %d queued deliveries", len(withdrawn))
+	for _, q := range unstoppable {
+		lines = append(lines, fmt.Sprintf("⏳ the queued findings are on their way (%s) — they cannot be taken back", q.runner))
+		if _, ok := data[KeyAgent]; !ok {
+			data[KeyAgent] = q.runner
+		}
+	}
+	switch {
+	case ok && len(withdrawn) > 0:
+		summary += " and withdrew " + plural(len(withdrawn), "queued delivery")
+	case len(withdrawn) > 0:
+		summary = "withdrew " + plural(len(withdrawn), "queued delivery")
+	case len(unstoppable) > 0:
+		summary = plural(len(unstoppable), "queued delivery") + " on their way"
 	}
 	chatsession.ReportOutcome(ctx, outcome.Outcome{
 		Success:    true,
@@ -133,18 +144,19 @@ func (f *Factory) handleAbort(ctx context.Context, rt command.RuntimeServices,
 // abortQueued withdraws the deliveries this chat has queued: the
 // findings of an aborted review must not reach the agent later.
 //
+// It returns the deliveries it withdrew and the ones it could not:
+// a delivery the bridge already has is on its way, and no abort can
+// take it back.
+//
 // The message's work is settled here: the delivery will never reach
 // an agent turn, so no prompt-end will end the hold the queue took on
 // it. The findings stay in the review's record — the next review
 // hands them over.
-//
-// A delivery the bridge already has cannot be taken back: the abort
-// leaves it alone.
-func (f *Factory) abortQueued(cs *chatsession.ChatSession, chatID string) []*queuedDelivery {
+func (f *Factory) abortQueued(cs *chatsession.ChatSession, chatID string) (withdrawn, unstoppable []*queuedDelivery) {
 	queued := f.takeQueued(chatID)
-	var withdrawn []*queuedDelivery
 	for _, q := range queued {
 		if !f.abortDelivery(cs, q) {
+			unstoppable = append(unstoppable, q)
 			continue
 		}
 		withdrawn = append(withdrawn, q)
@@ -159,7 +171,7 @@ func (f *Factory) abortQueued(cs *chatsession.ChatSession, chatID string) []*que
 		})
 		q.work.ReleaseAll()
 	}
-	return withdrawn
+	return withdrawn, unstoppable
 }
 
 // abortDelivery stops one delivery and reports whether it stopped:
@@ -169,6 +181,14 @@ func (f *Factory) abortQueued(cs *chatsession.ChatSession, chatID string) []*que
 // A delivery the chat is taking stops only while its message waits in
 // the queue: the bridge already has a message the abort cannot take
 // back.
+//
+// The window between the delivery's push and the chat's drain is
+// covered: the message is in the queue while it waits there, and the
+// abort takes it out before the drain picks it up. The window before
+// the push is not — the chat takes the message and drains it in one
+// step, so an abort that lands there finds nothing to take out and
+// the findings go out. The abort says so instead of claiming it
+// stopped them.
 func (f *Factory) abortDelivery(cs *chatsession.ChatSession, q *queuedDelivery) bool {
 	if f.stageOf(q) == stageNew {
 		// The findings have not gone out yet: the delivery stops here.
@@ -176,8 +196,8 @@ func (f *Factory) abortDelivery(cs *chatsession.ChatSession, q *queuedDelivery) 
 		return true
 	}
 	if cs == nil || !cs.RemoveQueuedMessage(q.msgID) {
-		// The bridge already has the findings: the delivery cannot be
-		// taken back.
+		// The findings are on their way: the delivery cannot be taken
+		// back.
 		return false
 	}
 	f.withdrawQueued(q)

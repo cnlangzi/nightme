@@ -788,8 +788,8 @@ func TestHandle_AbortAfterTheFanoutIsANoOp(t *testing.T) {
 	}
 
 	out := dispatchWithMessage(t, f, cs, chatID, "msg-2", "review", "--abort")
-	if !strings.Contains(out.Reply, "no review is running in this chat") {
-		t.Fatalf("the late abort reported a run: %q", out.Reply)
+	if !strings.Contains(out.Reply, "cannot be taken back") {
+		t.Fatalf("the late abort did not say the findings are on their way: %q", out.Reply)
 	}
 
 	// The review's delivery completes: the findings reach the agent

@@ -385,3 +385,54 @@ func TestHandle_TheBaselineIsTakenWhenTheFindingsGoOut(t *testing.T) {
 	got := waitOutcome(t, em, 5*time.Second)
 	assertAddressed(t, got, "false")
 }
+
+// TestHandle_DroppedFindingsEndTheWatch: the chat drops the queued
+// findings (/close, /new) — the watch ends with them, and their
+// rounds go back into the record, so the next review hands them over.
+func TestHandle_DroppedFindingsEndTheWatch(t *testing.T) {
+	agents := newTestAgents(t)
+	starter := &reviewFanoutStarter{
+		name: "review-dropped-agent",
+		groups: []agent.ReviewPlanGroup{
+			{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}},
+		},
+	}
+	agents.registry.Register(starter)
+
+	em := newRecordingEmitter()
+	const chatID = "review-dropped-chat"
+	cs, _ := newContinueChatSession(t, chatID, starter.name, t.TempDir(), em)
+
+	// The agent is busy: the findings wait in the queue.
+	as := cs.SelectedAgentSession()
+	agentstest.SetCurrentPrompt(as, &agentsession.Prompt{ID: "p_busy", LastMessageID: "u_busy"})
+	agentstest.SetIsReady(as, false)
+
+	f := NewFactory()
+	dispatchContinue(t, f, cs, chatID, "review")
+	waitForQueueLen(t, cs, 1)
+
+	// The chat drops the queue.
+	cs.DropQueue()
+
+	// The delivery left the registry.
+	f.mu.Lock()
+	queued := len(f.queued[chatID])
+	f.mu.Unlock()
+	if queued != 0 {
+		t.Errorf("the delivery stayed in the registry after the drop")
+	}
+
+	// The findings went back into the record: the next review hands
+	// them over.
+	rec, ok := f.lookup(chatID)
+	if !ok {
+		t.Fatal("the review kept no record")
+	}
+	if len(rec.queuedRounds) != 0 {
+		t.Errorf("the record still marks %d rounds as queued", len(rec.queuedRounds))
+	}
+	if len(rec.findings) != 1 {
+		t.Errorf("the record holds %d findings, want the one that was dropped", len(rec.findings))
+	}
+}

@@ -880,7 +880,8 @@ run 照常报失败,不发中止通知。
 | agent CLI 在 flush 会话状态之前就被杀掉 | bridge 拒绝 resume(`agent.ErrResumeUnhealthy`);该 group 照旧 inline 标 failed |
 | review 跑着的时候 chat 关了 | 父 ctx 被取消,原因是 `context.Canceled` 而不是中止哨兵 —— run 报失败,不发中止通知 |
 | abort 落在 run 已经结束之后 | run 已经不在注册表里 —— `ℹ️ no review is running in this chat` |
-| abort 落在 fan-out 结束之后、投递已经入队 | run 不再可中止,但队列里的投递被撤掉:findings 不进 agent,消息 settle 成中止 |
+| abort 落在 fan-out 结束之后、投递还在队列里等着 | run 不再可中止,但队列里的投递被撤掉:findings 不进 agent,消息 settle 成中止 |
+| abort 落在投递已经被 bridge 拿走之后 | 撤不回来了:回执说"findings 已经在路上",交付照常走完 |
 | abort 落在 fan-out 结束之后、投递还没入队 | run 不再可中止,`ℹ️ no review is running in this chat`;交付照常走,findings 照常交给 agent |
 | 同一个 run 上再 abort 一次 | 第一次已经把 run 标记成"停过了" —— 第二次不回执同一个 run(有别的可停 run 就停那个) |
 | abort 的 5 秒等超时(bridge 卡在 close 上) | 回执说 review 还在收尾;run 在后台继续收 |

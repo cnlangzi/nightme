@@ -172,15 +172,22 @@ func (f *Factory) queueDelivery(d reviewDelivery, verdict verdict) {
 	queued := &queuedDelivery{
 		chatID: d.chatID,
 		msgID:  d.replyTo,
-		round:  d.round,
 		runner: d.runner,
 		work:   d.work,
 	}
 	watch := watchDelivery(d.ctx, d.cs, d.replyTo, d.rec.context.cwd, d.runner,
-		len(d.rec.findings), func() {
+		len(d.rec.findings), func(delivered bool) {
+			// The delivery is over: it leaves the registry.
+			f.releaseQueued(queued)
+			if !delivered {
+				// The findings never reached the agent: their rounds
+				// go back into the record, so the next delivery
+				// carries them.
+				f.unqueueRounds(queued)
+				return
+			}
 			// The turn the findings went into is over: the review is
 			// delivered, and the record may go.
-			f.releaseQueued(queued)
 			f.markDelivered(d.chatID, d.round)
 		})
 	queued.verdict = watch
@@ -316,7 +323,14 @@ func (d reviewDelivery) reportMoved() {
 // reportNotQueued reports a delivery that never reached the chat's
 // queue: the findings stay in the record, and the next review command
 // hands them over.
+//
+// The card already said the findings were on their way — the chat
+// says so too, so the user is not left believing the agent is fixing
+// what the review found.
 func (d reviewDelivery) reportNotQueued() {
+	sendReviewLine(d.ctx, d.emitter, d.chatID, d.replyTo, d.runner,
+		"The findings were not delivered to the agent. They stay in the review record — "+
+			"run /review again to hand them over.")
 	data := d.outcomeData(newVerdict(d.rec, false, false))
 	data[BoolKeyDelivered] = "false"
 	data[BoolKeyPending] = "true"
@@ -429,7 +443,7 @@ func (f *Factory) takeDocument(q *queuedDelivery, round uint64) (string, []strin
 	if len(rounds) == 0 {
 		return "", nil, false
 	}
-	doc := rec.deliveryDocument(rounds)
+	doc := rec.document(rounds)
 	for r := range rounds {
 		rec.queuedRounds = append(rec.queuedRounds, r)
 	}

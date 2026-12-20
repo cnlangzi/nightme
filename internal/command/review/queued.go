@@ -37,8 +37,6 @@ type queuedDelivery struct {
 	// msgID is the queue message's id — the /review command's
 	// message id.
 	msgID string
-	// round is the review round the delivery carries.
-	round uint64
 	// runner is the agent that ran the review.
 	runner string
 	// work is the message's work: the delivery's outcome rides on it.

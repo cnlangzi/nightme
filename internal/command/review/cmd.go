@@ -363,10 +363,11 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 	// this invocation), -g/--global (persist that runner),
 	// --unset (remove the persisted runner) and -c/--continue
 	// (resume the last review in this chat). Findings always land
-	// in the current selected AS (via as.SendBlocks in the
-	// goroutine below). Multiple /review commands in parallel run
-	// on different agents and feed back into the same AS, matching
-	// the user's "different reviewers, single chat" workflow.
+	// in the current selected AS: the goroutine below queues them
+	// in the chat, and the chat hands them to the AS as a turn of
+	// their own. Multiple /review commands in parallel run on
+	// different agents and feed back into the same AS, matching the
+	// user's "different reviewers, single chat" workflow.
 	//
 	// parseReviewArgs is the single source of truth for arg
 	// validation (rejects unknown flags + positional names with

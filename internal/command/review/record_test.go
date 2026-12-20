@@ -312,7 +312,7 @@ func TestRecord_MergedDocumentRebuildsTheReview(t *testing.T) {
 		"### Group: pattern **/*.go — files: a.go, b.go\n\n" +
 		"the go findings\n\n" +
 		"### Group: pattern **/*.ts — failed: boom"
-	if got := rec.mergedDocument(); got != want {
+	if got := rec.document(nil); got != want {
 		t.Errorf("the merged document is:\\n%s\\nwant:\\n%s", got, want)
 	}
 }
@@ -404,7 +404,7 @@ func TestFactory_DeliveredRecordIsEmpty(t *testing.T) {
 	if len(rec.findings) != 0 {
 		t.Errorf("the delivered record still holds %d findings, want none", len(rec.findings))
 	}
-	if doc := rec.mergedDocument(); strings.Contains(doc, "the output") {
+	if doc := rec.document(nil); strings.Contains(doc, "the output") {
 		t.Errorf("the delivered output is in the document again:\n%s", doc)
 	}
 

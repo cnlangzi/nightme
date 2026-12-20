@@ -83,15 +83,17 @@ func (c *baselineCell) get() workspaceState {
 type selfVerdict struct {
 	work      *chatsession.Work
 	unsub     func()
+	unsubDrop func()
 	ctx       context.Context
 	workspace string
 	runner    string
 	findings  int
 	once      sync.Once
 	baseline  baselineCell
-	// onSettled runs when the turn that carries the findings ended:
-	// the review is delivered, and its record may go.
-	onSettled func()
+	// onSettled runs when the delivery is over: the turn that carries
+	// the findings ended (delivered), or the findings were dropped
+	// before they reached the agent (not delivered).
+	onSettled func(delivered bool)
 }
 
 // watchDelivery takes a share of the message's work and watches the
@@ -109,7 +111,7 @@ func watchDelivery(
 	cs *chatsession.ChatSession,
 	replyTo, workspace, runner string,
 	findings int,
-	onSettled func(),
+	onSettled func(delivered bool),
 ) *selfVerdict {
 	v := &selfVerdict{
 		// The context keeps the review's values but drops its
@@ -142,7 +144,7 @@ func watchDelivery(
 		v.once.Do(func() {
 			// The turn the findings went into is over: the review is
 			// delivered, and its record may go.
-			v.settle()
+			v.settle(true)
 			if e.Reason != agent.PromptEndClean {
 				// The turn did not end cleanly: the turn's own
 				// result is the verdict, and a workspace that
@@ -156,6 +158,22 @@ func watchDelivery(
 		})
 		return false
 	})
+	// The findings can also leave the queue before they reach the
+	// agent — /close and /new drop them. The watch ends with them:
+	// the delivery never happened, and its rounds go back into the
+	// record.
+	if dropBus := cs.MessageStateBus; dropBus != nil {
+		v.unsubDrop = dropBus.Subscribe(func(e chatsession.MessageStateEvent) bool {
+			if e.UserMsgID != replyTo || e.State != agent.MessageDropped {
+				return false
+			}
+			v.once.Do(func() {
+				v.settle(false)
+				v.releaseNow()
+			})
+			return false
+		})
+	}
 	return v
 }
 
@@ -179,23 +197,26 @@ func (v *selfVerdict) releaseNow() {
 	v.work.Release()
 }
 
-// settle runs the delivery's own teardown: the turn the findings went
-// into is over, and the review's record may go.
+// settle runs the delivery's own teardown: the delivery is over.
 //
-// A delivery that never reached the agent does not settle: its
-// findings stay in the record, and the next review hands them over.
-func (v *selfVerdict) settle() {
+// A delivery that reached the agent settles the review: its record
+// may go. A delivery that did not leaves the record alone — its
+// findings stay there, and the next review hands them over.
+func (v *selfVerdict) settle(delivered bool) {
 	if v.onSettled != nil {
-		v.onSettled()
+		v.onSettled(delivered)
 	}
 }
 
-// unsubscribe drops the bus subscription. The handler holds the
+// unsubscribe drops the bus subscriptions. The handler holds the
 // verdict — and through it the workspace and the message's work — so
 // it must not outlive the verdict.
 func (v *selfVerdict) unsubscribe() {
 	if v.unsub != nil {
 		v.unsub()
+	}
+	if v.unsubDrop != nil {
+		v.unsubDrop()
 	}
 }
 

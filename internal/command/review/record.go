@@ -809,16 +809,12 @@ func carriesOwnFinding(later []reviewContribution, findings []agent.ReviewFindin
 	return false
 }
 
-// mergedDocument renders the review's merged document from the
-// record: one section per group, the group's own output under its
-// header.
-func (r reviewRecord) mergedDocument() string {
-	return agent.MergeReviewDocument(r.sections(nil))
-}
-
-// deliveryDocument renders the document of the named rounds: the
-// sections of the groups whose contributions belong to one of them.
-func (r reviewRecord) deliveryDocument(rounds map[uint64]bool) string {
+// document renders the review's merged document: one section per
+// group, the group's own output under its header.
+//
+// The named rounds pick what belongs in it: a nil set takes every
+// round, otherwise only the contributions of the named rounds do.
+func (r reviewRecord) document(rounds map[uint64]bool) string {
 	return agent.MergeReviewDocument(r.sections(rounds))
 }
 

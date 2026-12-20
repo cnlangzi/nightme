@@ -511,7 +511,7 @@ func TestHandle_DeliveryEmptiesTheRecord(t *testing.T) {
 	if len(rec.contributions) != 0 {
 		t.Errorf("the delivered record still holds %d contributions, want none", len(rec.contributions))
 	}
-	if doc := rec.mergedDocument(); strings.Contains(doc, "of the first round") {
+	if doc := rec.document(nil); strings.Contains(doc, "of the first round") {
 		t.Errorf("the delivered output is in the next document again:\n%s", doc)
 	}
 }

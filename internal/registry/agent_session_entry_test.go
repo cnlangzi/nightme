@@ -122,3 +122,55 @@ func TestAgentSessionFile_OmitsFalseFreshPending(t *testing.T) {
 		t.Errorf("legacy FreshPending = true, want false")
 	}
 }
+
+// TestAgentSessionFile_Update verifies the atomic read-modify-write:
+// the change lands on the stored entry, the file is rewritten, and an
+// unknown id is reported instead of silently doing nothing.
+func TestAgentSessionFile_Update(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent_sessions.json")
+
+	f, err := OpenAgentSessionFile(path)
+	if err != nil {
+		t.Fatalf("OpenAgentSessionFile: %v", err)
+	}
+	if err := f.Upsert(&AgentSessionEntry{
+		ID:            "as_1",
+		ChatSessionID: "cs_1",
+		Agent:         "claude",
+		Cwd:           "/code/A",
+		SessionID:     "old-session",
+	}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	if err := f.Update("as_1", func(e *AgentSessionEntry) {
+		e.SessionID = ""
+		e.FreshPending = true
+	}); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	e, ok := f.Get("as_1")
+	if !ok {
+		t.Fatalf("entry missing after Update")
+	}
+	if e.SessionID != "" {
+		t.Errorf("SessionID = %q, want empty", e.SessionID)
+	}
+	if !e.FreshPending {
+		t.Errorf("FreshPending = false, want true")
+	}
+	// The change must have reached the disk.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !strings.Contains(string(raw), `"freshPending": true`) {
+		t.Errorf("file does not carry freshPending=true:\n%s", raw)
+	}
+
+	if err := f.Update("as_missing", func(*AgentSessionEntry) {}); err == nil {
+		t.Errorf("Update of an unknown id should fail")
+	}
+}

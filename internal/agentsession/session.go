@@ -1030,11 +1030,11 @@ func (as *AgentSession) Spawn(ctx context.Context, spawner Spawner) error {
 //     calling. respawn does NOT close the old handle — it only
 //     reaps the orphan PID as defense-in-depth (in case Close failed
 //     or the runtime crashed and left a child behind).
-//   - respawn does NOT touch as.sessionID, except when the AS
-//     carries the fresh-pending intent: then the stored id is
-//     dropped and the spawn carries no resume id (the caller
-//     decides otherwise — New's fallback clears it; Spawn
-//     preserves it so a future Spawn with cfg.SessionID can resume).
+//   - respawn owns the resume id when the AS carries the fresh-pending
+//     intent: the stored id is dropped and the spawn carries no resume
+//     id, for every caller. Otherwise respawn leaves as.sessionID
+//     alone — the caller decides whether to clear it (New's fallback
+//     does; Spawn preserves it so a future Spawn can resume).
 //
 // On failure respawn marks the session Exited with exitCode=-1 so
 // the next caller sees a consistent state instead of a stale

@@ -42,9 +42,15 @@ func FormatResetResults(results []chatsession.ResetResult) string {
 // renderResetRow is FormatResetResults' per-row branch.
 func renderResetRow(r chatsession.ResetResult) format.RenderedRow {
 	if r.Error != nil {
+		// The failure reason differs per action: a bridge reset that
+		// errored vs. a fresh mark that could not be persisted.
+		reason := "bridge reset"
+		if r.Action == "marked-fresh" {
+			reason = "mark fresh"
+		}
 		return format.RenderedRow{
-			Text: fmt.Sprintf("  ✗ %s @ %s — bridge reset: %v",
-				r.Agent, r.Cwd, r.Error),
+			Text: fmt.Sprintf("  ✗ %s @ %s — %s: %v",
+				r.Agent, r.Cwd, reason, r.Error),
 			Bucket: format.BucketFailure,
 			Agent:  r.Agent,
 			Cwd:    r.Cwd,

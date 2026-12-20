@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/cnlangzi/nightme/internal/agentsession/agentstest"
 	"github.com/cnlangzi/nightme/internal/chatstore"
 	"github.com/cnlangzi/nightme/internal/registry"
 )
@@ -338,6 +339,84 @@ func TestNewActiveAgentSessions_PTYFallbackClearsFreshPending(t *testing.T) {
 	if entry.FreshPending {
 		t.Errorf("persisted FreshPending = true, want false after the fallback respawn")
 	}
+}
+
+// TestNewActiveAgentSessions_HydratedDuringScanIsResetLive covers the
+// race the review flagged: a lookup hydrates the AgentSession from
+// the file while /new is scanning it. The live AgentSession runs on
+// the old conversation and its own persist would drop the fresh
+// intent, so /new has to treat it as a live target.
+func TestNewActiveAgentSessions_HydratedDuringScanIsResetLive(t *testing.T) {
+	cwd := t.TempDir()
+	cs, asFile, entry := newFileOnlyChat(t, "chat-hydrated-during-scan", "cc", cwd)
+
+	// The AgentSession shows up in the pool right after the file scan
+	// — same id, same conversation as the file entry.
+	live := NewAgentSession(entry.ID, cs.ID, "cc", cwd, nil)
+	agentstest.SetHandle(live, (&callRecordingAS{fakeAgentSession: newFakeAgentSession(3)}).buildLive())
+	live.SetSessionID(entry.SessionID)
+	live.SetRunning(1)
+	cs.mu.Lock()
+	cs.pool[agentCwdKey{Agent: "cc", Cwd: cwd}] = live
+	cs.mu.Unlock()
+	cs.WithSpawner(&fakeRestartSpawner{handle: (&callRecordingAS{fakeAgentSession: newFakeAgentSession(3)}).buildLive()})
+
+	matched, _, results, err := cs.NewActiveAgentSessions(context.Background(), "")
+	if err != nil {
+		t.Fatalf("NewActiveAgentSessions: %v", err)
+	}
+	if matched != 1 {
+		t.Fatalf("matched = %d, want 1", matched)
+	}
+	if len(results) != 1 {
+		t.Fatalf("want 1 result, got %d", len(results))
+	}
+	if results[0].Session != live {
+		t.Errorf("the live AgentSession should own the row")
+	}
+	if live.FreshPending() {
+		t.Errorf("live FreshPending = true, want false after the in-place reset")
+	}
+	got, _ := asFile.Get(entry.ID)
+	if got.FreshPending {
+		t.Errorf("persisted FreshPending = true, want false after the in-place reset")
+	}
+}
+
+// TestNewActiveAgentSessions_ConcurrentPersistIsRaceFree exercises the
+// store's write path concurrently with /new: the mark must not touch
+// the entry the store owns in place — the store marshals every entry
+// while writing, so an in-place mutation races with it.
+func TestNewActiveAgentSessions_ConcurrentPersistIsRaceFree(t *testing.T) {
+	cwd := t.TempDir()
+	cs, asFile, _ := newFileOnlyChat(t, "chat-race", "cc", cwd)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_ = asFile.Upsert(&registry.AgentSessionEntry{
+				ID:            "as_other",
+				ChatSessionID: cs.ID,
+				Agent:         "codex",
+				Cwd:           cwd,
+			})
+		}
+	}()
+
+	for i := 0; i < 30; i++ {
+		if _, _, _, err := cs.NewActiveAgentSessions(context.Background(), ""); err != nil {
+			t.Fatalf("NewActiveAgentSessions: %v", err)
+		}
+	}
+	close(stop)
+	<-done
 }
 
 // TestNewThenLookup_SpawnsFreshAfterRestart walks the whole path the

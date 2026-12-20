@@ -96,7 +96,7 @@ type AgentSessionEntry struct {
 }
 
 // AgentSessionFileVersion is the on-disk format version for
-// agent_sessions.json. Load is permissive (unknown fields are
-// silently ignored by default), so older files load as v5 entries
-// with the dropped fields defaulting to zero values.
+// agent_sessions.json. It is a write-only marker: the loader ignores
+// it and is permissive about unknown fields, so an older file loads
+// with the fields it lacks defaulting to zero values.
 const AgentSessionFileVersion = 5

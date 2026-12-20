@@ -37,11 +37,12 @@
 | 16 | 每个 group 有自己的**静默阈值**(默认 30m):窗口内没有心跳的 group 先被**探一次桥**,桥不应答才被单独关掉并记成超时,别的 group 不受影响;超时不吃掉这个 group 的恢复机会 | 一个卡死的 subagent 把整个 review 拖死:findings 永远不来,group 也不会被记成 failed,`--continue` 无从捡起 |
 | 17 | review **要么整份交付要么不交付**:所有 group 都成功才交给 agent + 出 findings 表;上下文变了也不交付 | 残缺的 review 读起来像完整的一份,agent 按完整 review 作答 |
 | 18 | review 记录带**上下文键**(工作区 + agent 侧 session id),对不上就作废;新一轮的 `/review` 放弃记录里失败的 group | 换了对话或工作区还续跑旧 review,组数跨轮只增不减,失败块点名用户没见过的组 |
+| 19 | `--submit` **放弃失败的 group、交付成功的 group**:被放弃的 group 永久离开记录,成功的 group 的 findings 照常交付 | 一轮 review 因为一个配额耗尽的组整体烂在记录里,用户只能重跑整轮 fan-out |
 
 ### 1.2 边界
 
 - **是**:对"当前分支 vs 默认分支"(PR 模式)的代码变更做 review,产出 findings 文本回 chat,主 agent 可对话式 fix。
-- **不是**:不开 `--fix` / `--post`(留 v2 的 `/review-fix` / `/review-comment`);不限定文件 / base(只认 `--agent` / `--global` / `--unset` / `--continue` / `--abort` / `--timeout` 六个 flag,短写 `-a` / `-g` / `-c` / `-t`,不收位置参数);不当 CI gating;不自动改代码。
+- **不是**:不开 `--fix` / `--post`(留 v2 的 `/review-fix` / `/review-comment`);不限定文件 / base(只认 `--agent` / `--global` / `--unset` / `--continue` / `--submit` / `--abort` / `--timeout` 七个 flag,短写 `-a` / `-g` / `-c` / `-s` / `-t`,不收位置参数);不当 CI gating;不自动改代码。
 
 ---
 
@@ -52,12 +53,14 @@ review 由所有 bridge 统一走 `agent.ReviewDispatch`(单一入口):`OcrAvail
 agent 包不再区分 "native / mixed / delegate" 桥——每条桥的 `Starter.Review` 都是同一行 `return agent.ReviewDispatch(ctx, s, cfg, opts...)`。Agent 自带的 review 子命令(`claude -p code-review` / `codex review` / `cursor-agent -p /review-bugbot`)用户直接在 chat 发 slash command,nightme 透传给底层 agent——不再通过 `Starter.Review` 特殊路径触发。
 
 ```text
-/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [--abort] [-t|--timeout <dur>]
+/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [-s|--submit] [--abort] [-t|--timeout <dur>]
    │  解析 flags(共享 lexer),选定 runner;runner ≠ 当前 AS 时,findings 仍回当前 AS
    │  -g / --global:把 runner 落成全局 `review.agent`(~/.nightme/config.yaml)
    │  --unset:删掉全局 `review.agent`,不跑 review
    │  -c / --continue:续跑本 chat 上一次 review 未完成的 group(见 §2.7);
    │                  与 -g / --unset 互斥;带 -a 是接管(换 agent 重跑那几组)
+   │  -s / --submit:放弃失败的 group、交付成功的 group(见 §2.11);
+   │                 与 -c / --abort / -a / -g / --unset / -t 互斥
    │  --abort:停掉本 chat 正在跑的 review(或续跑)(见 §2.8);
    │          与 -a / -g / --unset / -c 互斥
    │  -t / --timeout:<dur> 定每个 group 的静默阈值(见 §2.9);
@@ -1179,10 +1182,90 @@ record 另记着"已入队未投的轮次":一份投递只带它自己那些轮�
 
 ---
 
+## 2.11 放弃失败的 group,交付成功的(`/review --submit`)
+
+review 是 fan-out:每个 rule group 一个独立 agent session(§2.5)。一轮 review 里
+只要有一个 group 失败,这一轮就**还没完** —— findings 不投出去,等着
+`/review --continue` 把失败的 group 捡回来(§2.7)。
+
+但失败的 group 不一定值得再试一次:配额耗尽、握手超时、bridge 挂掉,再试一遍
+多半还是那样(2026-12-19 的日志里就有 `429 token plan entitlement exhausted` 与
+`handshake timeout after 1m0s` 两类)。这时用户只有两条路:续跑(可能再挂),或者
+**重跑整轮 review**(再烧一次 fan-out 的算力)。两条路都不给"就用现在这份"这个
+选项 —— 而成功的 group 的 findings 是好成果,不该因为另外两个 group 挂了就一起
+烂在记录里。
+
+`/review --submit` 是第三条路:**放弃失败的 group,把成功 group 的 findings 投出去。**
+
+它与 `--continue` 互补,两条收尾路互斥:
+
+| flag | 对失败的 group | 结果 |
+|---|---|---|
+| `/review --continue` | 续跑一次(用掉唯一一次恢复机会) | 凑齐所有 group 后一起投 |
+| `/review --submit` | 放弃 | 就用成功 group 的 findings 投 |
+
+### 怎么走
+
+```text
+/review --submit
+  ├─ 本 chat 有 review 在跑? → "a review is already running in this chat",结束
+  ├─ record = 查本 chat 的 review record
+  │    ├─ 没有 / 上下文不匹配 → "no review to submit",结束
+  │    └─ 已投递 → "the last review was already submitted",结束
+  ├─ 放弃失败的 group:dropFailedGroups(record 的 outcome / findings / contribution)
+  ├─ 写回 record(失败的 group 永久消失,不再可续跑)
+  ├─ 没有成功的 group → "no findings to submit",不投递
+  ├─ findings 已经在路上 → "the last review was already submitted",不重复投
+  └─ 投递:成功 group 的合并文档 → 走 chat 层的队列投递(同普通 review,§2.10)
+       └─ outcome:abandoned = 被放弃的组数,unfinished = "0"
+```
+
+放弃用的是既有的 `dropFailedGroups`:它正是"把失败的 group 连同它的 findings 与
+contribution 一起剔除"的现成实现(record.go)。被放弃的 group 连同它的产出一起
+离开这次 review —— 它的 findings 不进合并文本,也不进 findings 表。
+
+**放弃是永久的**:没有"取消放弃"的路。被放弃的 group 不再出现在记录里,
+`/review --continue` 之后只会回 `ℹ️ the last review completed — nothing to
+continue`。
+
+### 投递走同一条路
+
+`--submit` 不新增投递机制:findings 一样排进 chat 的消息队列(屏障),一样成为
+agent 会话的一个回合,锚点一样是 `/review` 这条命令的 message id,agent 忙时一样
+排队等着(§2.10)。card 上多一行提醒,写明放弃了几组、剩下几组的 findings 交了:
+
+```text
+⚠️ 2 of 6 groups failed and were abandoned — the findings of the other 4 were submitted
+```
+
+verdict 行与 findings 表照旧:组数是**记录里剩下的组数**(放弃之后的那几组不再
+算数),表里是成功 group 的 findings。
+
+settled 结论是那个提交自己的话:`the review's findings were submitted`,有 group
+被放弃时补一句 `— 2 of 6 groups failed and were abandoned`。`Data` 里多一个事实
+`abandoned`(被放弃的组数),`unfinished` 是 `0` —— 失败的 group 已经不在记录里,
+没有东西可以再被捡起。
+
+### 边界
+
+| 场景 | 行为 |
+|---|---|
+| 本 chat 没有 review 记录 | `❌ no review to submit — run /review first` |
+| 记录属于别的上下文(换过对话或工作区) | 同上,旧的丢弃 |
+| 本 chat 有 review 在跑 | `❌ a review is already running in this chat` |
+| 上一次 review 已经交付过 | `ℹ️ the last review was already submitted`,不重复投 |
+| findings 已经在队列里(那一轮还没结束) | 同上 |
+| 每个 group 都失败 | `❌ no findings to submit — every group failed`;失败的 group 照样被放弃,记录变空,不投递 |
+| 被放弃的 group | 永久离开记录:不再出现在失败块,不再被 `--continue` 捡起 |
+| agent 会话正忙 | findings 入队等待,不被拒 |
+| `--submit` 与 `--continue` / `--abort` / `--agent` / `--global` / `--unset` / `--timeout` 同时给出 | 互斥错误回复 |
+
+---
+
 ## 3. 数据流:从 `/review` 到 findings
 
-1. 用户发 `/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [--abort] [-t|--timeout <dur>]`。
-2. dispatcher 用共享 lexer(`command.ParseCmdArgs`)解析 args,inline 校验未知 flag、位置参数与非法 flag 组合(`--unset` 需要 `--global`、`--unset` 与 `--agent` 互斥、`--global` 需要 `--agent`、`--continue` 与 `--agent` / `--global` / `--unset` 互斥、`--abort` 与 `--continue` / `--agent` / `--global` / `--unset` 互斥、`--timeout` 与 `--abort` / `--unset` 互斥)。
+1. 用户发 `/review [-a|--agent <name>] [-g|--global] [--unset] [-c|--continue] [-s|--submit] [--abort] [-t|--timeout <dur>]`。
+2. dispatcher 用共享 lexer(`command.ParseCmdArgs`)解析 args,inline 校验未知 flag、位置参数与非法 flag 组合(`--unset` 需要 `--global`、`--unset` 与 `--agent` 互斥、`--global` 需要 `--agent`、`--continue` 与 `--agent` / `--global` / `--unset` 互斥、`--submit` 与 `--continue` / `--abort` / `--agent` / `--global` / `--unset` / `--timeout` 互斥、`--abort` 与 `--continue` / `--agent` / `--global` / `--unset` 互斥、`--timeout` 与 `--abort` / `--unset` 互斥)。
 3. **落全局设置**:`-g` 把 runner 写进 `~/.nightme/config.yaml` 的 `review.agent`,`--unset` 删掉它(`--unset` 不跑 review)。写盘发生在查 chat session 之前——全局设置与本 chat 有没有 workspace 无关;写失败只告警(`⚠️ failed to save review.agent: … — reviewing with <name> anyway`),review 照跑。落盘走 node 级写入,config 文件里的注释 / 未建模的 key / 其它 section 原样保留。
 4. 解析 **inject 目标**:当前 chat 的 selected AS(lookup,daemon 重启后自动 spawn)。
 5. 解析 **review runner**(4 级):① `-a` / `--agent` → ② 全局 `review.agent` → ③ 当前 AS 的 agent → ④ 都没有 → `❌ no active agent configured. Run /use <agent> first.`。② 里的名字没在 agent 注册表里时降级到 ③ 并告警(`⚠️ review.agent "x" is not a registered agent — using <session agent>`),config 文件里的陈旧名字不会让 `/review` 变成死命令。查 agent 注册表拿 Starter。
@@ -1212,6 +1295,13 @@ findings + verdict 行与其下一张 findings 表(§2.7)。续跑结束后,记�
 `cancelled`、在自己的消息上发一条中止通知、不发 verdict 也不把 findings 交给 agent;
 已经入队的投递从 chat 的队列里撤掉;它写下的 record 让停掉的 group 还能
 `--continue`(§2.8)。
+
+`--submit` 走第四条路:本 chat 有 review 在跑就拒绝 → 查本 chat 的 review 记录
+(记录属于别的上下文就当没有;已经交付过就当没有可投的)→ 放弃记录里失败的 group
+(`dropFailedGroups`,永久)→ 把成功 group 的 findings 按普通 review 的那条路交出去:
+合并文本从 record 重建、包 `FormatReviewMessage`、排进 chat 的消息队列,card 上多
+一行"放弃了几组"的提醒(§2.11)。它不跑任何 group:不选 runner、不读全局 runner、
+不需要 timeout。
 
 ---
 

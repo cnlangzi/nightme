@@ -19,6 +19,7 @@
 /review -g --unset       # 删掉持久化的全局 review agent
 /review -c               # 续跑本 chat 上一次 review 里没跑完的 group
 /review -c -a codex      # 续跑,未完成的 group 交给 codex
+/review -s               # 放弃失败的 group,把成功 group 的 findings 交出去
 /review --abort          # 停掉本 chat 里正在跑的 review
 /review --timeout 20m    # 单个 group 的静默上限
 ```

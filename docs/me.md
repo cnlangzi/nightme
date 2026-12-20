@@ -91,7 +91,8 @@ type Outcome struct {
 | `groups` | review 跑了几组（`/review`） |
 | `findings` | review 收集到的 findings 条数（`/review`） |
 | `continued_groups` | 续跑完成了几组（`/review --continue` 只跑没完成的那几组：跑到 agent 的那几组续跑，没跑到的那几组重跑） |
-| `unfinished` | 还能被捡起来的项数（`/review`：`--continue` 捡得起的 group 数 —— 恢复机会用完的不算，捡不动；fan-out 跑过就有，全部跑完时是 `0`；fan-out 之前就失败就没有这个键） |
+| `abandoned` | 放弃了几组（`/review --submit`：失败的 group 被永久放弃，它们的 findings 跟着走人；没有 group 被放弃时是 `0`；别的命令没有这个键） |
+| `unfinished` | 还能被捡起来的项数（`/review`：`--continue` 捡得起的 group 数 —— 恢复机会用完的不算，捡不动；fan-out 跑过就有，全部跑完时是 `0`；fan-out 之前就失败就没有这个键；`--submit` 之后失败的组被放弃了，也是 `0`） |
 | `timed_out_groups` | 有几组因为静默阈值超时（`/review`：探过桥、桥不应答而被关掉的 group 数；没有超时的 run 没有这个键） |
 | `delivered` | `/review` 的 findings 有没有交付给 agent（`"false"` = 这次 review 还没到齐，findings 还在等；`"true"` = 已经交给 agent 会话，承载 findings 的那个回合结束了） |
 | `queued` | `/review` 的 findings 有没有交给 agent 会话排队（`"true"` = findings 在 chat 的消息队列里排队，等 agent 会话；`"false"` = 没交出去；fan-out 之前就失败就没有这个键） |
@@ -195,7 +196,7 @@ settled 不是"命令返回时"发，是"**这条消息引发的工作全部结�
 
 - `cs.QueueUserMessage` —— 排入队列的消息；
 - `cs.SteerUserMessage` —— 被 steer 的文本；
-- `/review` 与 `/review --continue` —— review 本身，以及承载 findings 的那个回合（findings 排进 chat 的消息队列，成为 agent 会话的一个回合）。
+- `/review`、`/review --continue` 与 `/review --submit` —— review 本身，以及承载 findings 的那个回合（findings 排进 chat 的消息队列，成为 agent 会话的一个回合）。
 
 ### 4.3 命令自身的 hold
 
@@ -223,7 +224,7 @@ settled 不是"命令返回时"发，是"**这条消息引发的工作全部结�
 | `/new` | 重置会话上下文（不跑回合） | 命令返回时 |
 | `/stop` | 同步结束当前回合 | 被停止的**那条用户消息** settle 成 `499`；`/stop` 自己结算它停掉的那次停（`200` 或 `4xx` / `5xx`） |
 | `/close` | 同步关闭会话（内部结束当前回合） | 被关闭的那条用户消息 settle 成 `499`；`/close` 自己 settle 成 `Status` 为 `0` 的结论 |
-| `/review` `/review --continue` | review goroutine + 承载 findings 的回合 | 两者都结束 |
+| `/review` `/review --continue` `/review --submit` | review goroutine（`--submit` 不跑 fan-out，只把 findings 排进队列）+ 承载 findings 的回合 | 两者都结束 |
 
 `/stop` 与 `/close` 结束的是**别的** inbound 消息的回合——那条消息拿到 `499`，命令自己的消息独立结算。
 

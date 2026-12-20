@@ -308,10 +308,10 @@ func parseReviewArgs(argv []string) (Spec, error) {
 // have nothing to add to a review that is already running.
 //
 // The --submit checks come last: --submit ends the review that is
-// over. It runs no group, so it picks no runner (--agent) and bounds
-// no run (--timeout); it is the other way out than --continue, so the
-// two are exclusive; and the flags that persist a runner say nothing
-// about a review that already ran.
+// not over. It runs no group, so it picks no runner (--agent) and
+// bounds no run (--timeout); it is the other way out than --continue,
+// so the two are exclusive; and the flags that persist a runner say
+// nothing about a review that already ran.
 func validateReviewFlags(spec Spec) error {
 	switch {
 	case spec.TimeoutSet && spec.Abort:
@@ -388,8 +388,8 @@ func resolveRunner(cliAgent, cfgAgent, sessionAgent string) (name string, warn s
 //     session is consulted — the persisted setting is machine-wide
 //     and does not depend on whether this chat has a workspace.
 //  3. Dispatch: `--abort` stops the run in flight, `--submit` ends
-//     the review that is over, `--continue` resumes the last review
-//     in this chat, everything else starts a new one.
+//     the review that is not over, `--continue` resumes the last
+//     review in this chat, everything else starts a new one.
 //
 // Returns Consumed=true. The review itself appears asynchronously
 // through the chat session's normal event pipeline (readpump →
@@ -990,15 +990,7 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	timeout time.Duration) (*command.SlashOutput, error) {
 	chatID := input.ChatID
 
-	rec, ok := f.lookup(chatID)
-	if ok && !rec.context.matches(currentContext(cs)) {
-		// The record belongs to a context: the chat's workspace and
-		// the conversation of its selected agent session. When the
-		// chat moved on since the review ran, the record is another
-		// conversation's — it goes, and there is nothing to continue.
-		f.drop(chatID)
-		ok = false
-	}
+	rec, ok := f.lookupCurrent(chatID, cs)
 	if !ok {
 		chatsession.ReportOutcome(ctx, command.FailedOutcome(http.StatusNotFound, "this chat has no review to continue"))
 		return replyWith(ctx, rt, notices,

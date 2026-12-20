@@ -1011,6 +1011,21 @@ func (f *Factory) lookup(chatID string) (reviewRecord, bool) {
 	return rec, ok
 }
 
+// lookupCurrent returns the chat's review record when it belongs to
+// the conversation the chat is in now.
+//
+// A record whose context no longer matches is another conversation's:
+// it goes, and the caller is left with no record — the findings of a
+// review that ran elsewhere are not this chat's to hand over.
+func (f *Factory) lookupCurrent(chatID string, cs *chatsession.ChatSession) (reviewRecord, bool) {
+	rec, ok := f.lookup(chatID)
+	if ok && !rec.context.matches(currentContext(cs)) {
+		f.drop(chatID)
+		return reviewRecord{}, false
+	}
+	return rec, ok
+}
+
 // startReview marks a review as running for the chat. Overlapping
 // reviews are counted, so the marker clears only when the last one
 // finishes.

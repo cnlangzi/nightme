@@ -404,20 +404,30 @@ func (q *MessageQueue) Remove(id string) (Message, bool) {
 func (q *MessageQueue) RemovePending(id string) (Message, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	// The pending region starts at inFlightEnd.
+	// The walk starts at the head: the predecessor of the pending head
+	// is the last in-flight item, and only a walk from the head
+	// reaches it.
 	var prev *node
-	for n := q.inFlightEnd; n != nil; prev, n = n, n.next {
+	pending := false
+	for n := q.head; n != nil; prev, n = n, n.next {
+		if n == q.inFlightEnd {
+			// The pending region starts here.
+			pending = true
+		}
 		if n.value.ID != id {
 			continue
 		}
+		if !pending {
+			// The item is in flight: the turn it started still runs.
+			return Message{}, false
+		}
 		if prev == nil {
-			// The pending head goes: the next node is the new one.
-			q.inFlightEnd = n.next
+			q.head = n.next
 		} else {
 			prev.next = n.next
 		}
-		if q.head == n {
-			q.head = n.next
+		if q.inFlightEnd == n {
+			q.inFlightEnd = n.next
 		}
 		if q.tail == n {
 			q.tail = prev

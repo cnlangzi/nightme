@@ -1,7 +1,12 @@
-// Package registry — AgentSessionEntry (v4 schema).
+// Package registry — AgentSessionEntry (v5 schema).
 //
 // See docs/SPEC.md v1.2 §1.2 and docs/feat/F-chat-session.md
 // for the full model.
+//
+// v5 changes (fresh pending):
+//   - FreshPending field added; JSON key "freshPending".
+//   - Load compat: legacy JSON without the key is silently ignored
+//     (FreshPending defaults to false).
 //
 // v3 changes (SessionID rename + compaction removal):
 //   - ResumeID field renamed to SessionID; JSON key "resumeId" → "sessionId".
@@ -55,6 +60,11 @@ import (
 //	                 first init event lands. Stable for the session
 //	                 identity's lifetime; reset only when bridge New()
 //	                 re-emits EventAgentReady with a new model (post-/new).
+//	FreshPending    — true when the next session on this AgentSession
+//	                 must start from zero: the spawn must not carry
+//	                 the resume id. Set by `/new` when the agent is
+//	                 not running (or when the in-place reset failed),
+//	                 cleared once a fresh session has been spawned.
 type AgentSessionEntry struct {
 	ID            string    `json:"id"`
 	ChatSessionID string    `json:"chatSessionId"`
@@ -68,6 +78,7 @@ type AgentSessionEntry struct {
 	LastRunAt     time.Time `json:"lastRunAt"`
 	ExitCode      *int      `json:"exitCode,omitempty"`
 	Model         string    `json:"model,omitempty"`
+	FreshPending  bool      `json:"freshPending,omitempty"`
 
 	// SessionID (already declared above) doubles as the dsh web
 	// sessionId for the dsh bridge. The persisted id is replayed on
@@ -86,6 +97,6 @@ type AgentSessionEntry struct {
 
 // AgentSessionFileVersion is the on-disk format version for
 // agent_sessions.json. Load is permissive (unknown fields are
-// silently ignored by default), so older files load as v4 entries
+// silently ignored by default), so older files load as v5 entries
 // with the dropped fields defaulting to zero values.
-const AgentSessionFileVersion = 4
+const AgentSessionFileVersion = 5

@@ -104,8 +104,9 @@ AgentEvent 出站 footer / AgentBar 必须用 **envelope 里的 `AgentSession`**
 4. 切回同一 key `chatID+cwd+agent` → 同一 `as.ID` + live handle（**进程内**；跨 daemon 重启无 live warm，只能 asFile→Detached→spawn）。
 5. 不向 warm AS 主动发新用户回合；warm 被动事件不丢弃。
 6. AS 身份 `(ChatSessionID, Agent, Cwd)` 不可变；任一变化即新 AS。
-7. daemon 级主动动 warm AS 的路径只有两条：`AgentReaper` 的 idle 回收（只关底层 CLI + 置 exited，不提交回合，不改会话身份）与 gtw 后台回收器回收已合并工作树时的 `Evict(worktree)`（销毁该 cwd 上的会话身份）。
-8. **Evict / Kill(cwd) 以 asPool 为准**，不能只扫 `cs.pool`。
+7. AS 的"下次必须 fresh"意图（asFile 里的 `freshPending`）与 `sessionId` 同生命周期：同一行落盘，daemon 重启后随 hydrate 一起回来；spawn 成功消费它，spawn 失败保留它。
+8. daemon 级主动动 warm AS 的路径只有两条：`AgentReaper` 的 idle 回收（只关底层 CLI + 置 exited，不提交回合，不改会话身份）与 gtw 后台回收器回收已合并工作树时的 `Evict(worktree)`（销毁该 cwd 上的会话身份）。
+9. **Evict / Kill(cwd) 以 asPool 为准**，不能只扫 `cs.pool`。
 
 ---
 
@@ -216,6 +217,8 @@ func (p *AgentSessionPool) ListByChatCwd(chatID, cwd string) []*AgentSession
 2. `asPool.Get(chatID, Clean(cwd), agent)` → 入 `cs.pool` → 按需 spawn。
 3. asFile：按 `ChatSessionID + Clean(Cwd) + Agent` 查（`List`+filter 或 helper）→ `FromAgentSessionEntry` → Put → mount → spawn。
 4. `NewAgentSession` → Put + asFile.Upsert → mount → spawn。
+
+spawn 只走 `AgentSession.respawn`：AS 带 `freshPending` 时，spawn 不带 resume id（并清掉 AS 存的 session id），spawn 成功后清标志位并落盘，失败则保留标志位。
 
 ### 7.3 `routeEvent` / PumpEvents / Reaper
 

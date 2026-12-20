@@ -123,6 +123,15 @@ type AgentSession struct {
 	// semantics or has not yet emitted its init event.
 	sessionID string
 
+	// freshPending records that the next session on this AS must
+	// start from zero: the spawn must not carry a resume id. Set by
+	// `/new` when the agent is not running (nothing to reset in
+	// place) or when the in-place reset failed, and cleared once a
+	// fresh session has been spawned. Persisted via Entry so the
+	// intent survives a daemon restart — the session id it guards
+	// lives in the same file.
+	freshPending bool
+
 	// handle is the bridge-level live session (returned by
 	// Spawner.Spawn). nil until Spawn succeeds. Committed to the
 	// caller (readPump) only after SetRunning is called. Type is
@@ -416,6 +425,7 @@ func FromAgentSessionEntry(e *registry.AgentSessionEntry) *AgentSession {
 	as.lastRunAt = e.LastRunAt
 	as.sessionID = e.SessionID
 	as.model = e.Model
+	as.freshPending = e.FreshPending
 	// commit fix-6: any persisted "running" agent is actually dead
 	// after daemon restart (the process handle is in-memory only).
 	// Demote to Detached so the next LookupSelectedAgentSession will
@@ -821,6 +831,23 @@ func (as *AgentSession) SetSessionID(id string) {
 	as.sessionID = id
 }
 
+// FreshPending reports whether the next session on this AS must
+// start from zero (no resume id).
+func (as *AgentSession) FreshPending() bool {
+	as.asMu.RLock()
+	defer as.asMu.RUnlock()
+	return as.freshPending
+}
+
+// SetFreshPending records (or clears) the "next session must start
+// from zero" intent. The caller owns persistence — the chat layer
+// writes the entry back to agent_sessions.json after changing it.
+func (as *AgentSession) SetFreshPending(v bool) {
+	as.asMu.Lock()
+	defer as.asMu.Unlock()
+	as.freshPending = v
+}
+
 // --- F-45: model metadata API ------------------------------------
 
 // SetModel records the agent's selected model (e.g. Claude Code:
@@ -917,6 +944,7 @@ func (as *AgentSession) Entry() *registry.AgentSessionEntry {
 	lastRun := as.lastRunAt
 	resume := as.sessionID
 	model := as.model
+	fresh := as.freshPending
 	var ec *int
 	if as.exitCode != nil {
 		v := *as.exitCode
@@ -937,6 +965,7 @@ func (as *AgentSession) Entry() *registry.AgentSessionEntry {
 		LastRunAt:     lastRun,
 		ExitCode:      ec,
 		Model:         model,
+		FreshPending:  fresh,
 	}
 }
 
@@ -1001,9 +1030,11 @@ func (as *AgentSession) Spawn(ctx context.Context, spawner Spawner) error {
 //     calling. respawn does NOT close the old handle — it only
 //     reaps the orphan PID as defense-in-depth (in case Close failed
 //     or the runtime crashed and left a child behind).
-//   - respawn does NOT touch as.sessionID. The caller decides
-//     whether to clear it (New's fallback does; Spawn preserves it
-//     so a future Spawn with cfg.SessionID can resume).
+//   - respawn does NOT touch as.sessionID, except when the AS
+//     carries the fresh-pending intent: then the stored id is
+//     dropped and the spawn carries no resume id (the caller
+//     decides otherwise — New's fallback clears it; Spawn
+//     preserves it so a future Spawn with cfg.SessionID can resume).
 //
 // On failure respawn marks the session Exited with exitCode=-1 so
 // the next caller sees a consistent state instead of a stale
@@ -1018,10 +1049,19 @@ func (as *AgentSession) respawn(
 	// flight yet). prevStat drives the failure-path semantics: only
 	// demote Running → Exited; preserve Detached (never ran) and
 	// Exited (already exited) so callers can distinguish them.
-	as.asMu.RLock()
+	as.asMu.Lock()
 	oldPID := as.pid
 	prevStat := as.stat
-	as.asMu.RUnlock()
+	// The fresh-pending intent ("the next session must start from
+	// zero") wins over whatever resume id the caller passed in. The
+	// stored id names a conversation the user asked to discard, and
+	// the bridge's Ready event may never arrive to replace it — so
+	// it is dropped here rather than kept around for a later resume.
+	if as.freshPending {
+		sessionID = ""
+		as.sessionID = ""
+	}
+	as.asMu.Unlock()
 
 	// Reap any orphan child from a previous (crashed) runtime before
 	// launching. Even when the caller has already Close()'d the
@@ -1113,6 +1153,11 @@ func (as *AgentSession) respawn(
 		}
 		return nil
 	}
+	// The fresh intent is fulfilled: this session started from zero.
+	// Clearing it here (and persisting below) keeps a stale flag from
+	// making the NEXT respawn drop a session id that is now the
+	// current conversation.
+	as.freshPending = false
 	persist := as.persist
 	as.asMu.Unlock()
 

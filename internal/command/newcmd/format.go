@@ -10,7 +10,7 @@
 //   - empty:               "No agent session in current workspace to reset..."
 //     (handled in cmd.go; FormatResetResults returns a header)
 //   - all reset:           "Reset N session(s):\n  ✓ <name> @ <cwd> — reset in-place\n..."
-//   - all stale:           "Marked N session(s) fresh for next spawn:\n  ✓ ... already exited ..."
+//   - all stale:           "Marked N session(s) fresh for next spawn:\n  ✓ ... marked fresh for next spawn"
 //   - mixed:               "Reset N session(s), M reset in-place, ..."
 //
 // Errors surface per-row (never swallowed). Output capped to 4 KB
@@ -60,7 +60,7 @@ func renderResetRow(r chatsession.ResetResult) format.RenderedRow {
 		}
 	case "marked-fresh":
 		return format.RenderedRow{
-			Text:   fmt.Sprintf("  ✓ %s @ %s — already exited, marked fresh", r.Agent, r.Cwd),
+			Text:   fmt.Sprintf("  ✓ %s @ %s — marked fresh for next spawn", r.Agent, r.Cwd),
 			Bucket: format.BucketSkipped,
 			Agent:  r.Agent,
 			Cwd:    r.Cwd,

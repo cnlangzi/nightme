@@ -8,7 +8,6 @@ package review
 // plan line of the continuation says what it does with each group.
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -213,7 +212,7 @@ func TestReviewVerdict_NamesTheFailedGroupsState(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := newVerdict(testRecord(tc.outcomes, nil, nil), true).line()
+			got := newVerdict(testRecord(tc.outcomes, nil, nil), true, false).line()
 			for _, want := range tc.want {
 				if !strings.Contains(got, want) {
 					t.Errorf("the verdict does not carry %q: %s", want, got)
@@ -258,7 +257,7 @@ func TestRenderPlanLine_MarksTheContinuedGroups(t *testing.T) {
 // logged as it happens — the group's name, the agent, the error and
 // whether the group reached the agent.
 func TestLogFailedGroups_RecordsTheFailure(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 	defer slog.SetDefault(prev)
@@ -358,7 +357,7 @@ func TestReviewVerdict_NamesTheUnrecoverableGroup(t *testing.T) {
 		{pattern: "**/*.ts", source: "system", sessionID: "sess-ts", err: errors.New("boom")},
 	}
 
-	got := newVerdict(testRecord(outcomes, nil, nil), true).line()
+	got := newVerdict(testRecord(outcomes, nil, nil), true, false).line()
 	if !strings.Contains(got, "- `system / **/*.go` (not recoverable)") {
 		t.Errorf("the verdict does not name the unrecoverable group: %s", got)
 	}

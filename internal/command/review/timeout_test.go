@@ -287,7 +287,7 @@ func TestReviewVerdict_MarksTheTimedOutGroup(t *testing.T) {
 			},
 		},
 	}
-	got := newVerdict(testRecord(outcomes, nil, nil), true).line()
+	got := newVerdict(testRecord(outcomes, nil, nil), true, false).line()
 	want := "⚠️ review · 0 of 1 subagent done · 0 findings so far\n\n" +
 		"❌ **1 of 1 subagent failed**\n" +
 		"- `system / **/*.go` (timed out)\n\n" +

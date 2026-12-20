@@ -330,6 +330,64 @@ func TestMessageQueue_RemoveInFlight(t *testing.T) {
 	}
 }
 
+// TestMessageQueue_RemovePendingHeadBehindAnInFlightBatch covers the
+// shape the /review --abort path hits: a drain holds a batch
+// in-flight (the whole turn), and the item to withdraw is the first
+// pending one behind it.
+//
+// The in-flight batch must survive: the turn it started is still
+// running, and a failed submit must be able to rewind it.
+func TestMessageQueue_RemovePendingHeadBehindAnInFlightBatch(t *testing.T) {
+	q := NewMessageQueue(0)
+	mustNoErr(t, q.Push(mqMsg("a", MessageKindNormal)))
+	mustNoErr(t, q.Push(mqMsg("b", MessageKindNormal)))
+	mustNoErr(t, q.Push(mqMsg("findings", MessageKindQueue)))
+
+	// Peek puts [a, b] in-flight; "findings" is the pending head.
+	_ = q.Peek()
+
+	removed, ok := q.RemovePending("findings")
+	if !ok {
+		t.Fatal("RemovePending(findings): not found")
+	}
+	if removed.ID != "findings" {
+		t.Fatalf("RemovePending(findings) returned wrong item: %s", removed.ID)
+	}
+	if got := q.Len(); got != 2 {
+		t.Fatalf("Len after RemovePending: got %d, want 2", got)
+	}
+
+	// The in-flight batch is still there: a failed submit rewinds it.
+	q.Rewind()
+	batch := q.Peek()
+	if !equalIDs(ids(batch), []string{"a", "b"}) {
+		t.Fatalf("Peek after Rewind: got %v, want [a b]", ids(batch))
+	}
+}
+
+// TestMessageQueue_RemovePendingLeavesInFlightAlone covers the item
+// a drain already picked up: it stays in the queue, and the turn it
+// started still runs.
+func TestMessageQueue_RemovePendingLeavesInFlightAlone(t *testing.T) {
+	q := NewMessageQueue(0)
+	mustNoErr(t, q.Push(mqMsg("a", MessageKindNormal)))
+	mustNoErr(t, q.Push(mqMsg("b", MessageKindQueue)))
+
+	// Peek puts "a" in-flight.
+	_ = q.Peek()
+
+	if _, ok := q.RemovePending("a"); ok {
+		t.Fatal("RemovePending(a) removed an in-flight item")
+	}
+	if got := q.Len(); got != 2 {
+		t.Fatalf("Len after RemovePending: got %d, want 2", got)
+	}
+	q.Rewind()
+	if batch := q.Peek(); !equalIDs(ids(batch), []string{"a"}) {
+		t.Fatalf("Peek after Rewind: got %v, want [a]", ids(batch))
+	}
+}
+
 func TestMessageQueue_RemovePendingHead(t *testing.T) {
 	q := NewMessageQueue(0)
 	mustNoErr(t, q.Push(mqMsg("a", MessageKindNormal)))

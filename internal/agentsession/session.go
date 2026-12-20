@@ -249,10 +249,6 @@ type AgentSession struct {
 	// instead of installing a bridge nobody reads.
 	shuttingDown bool
 
-	// currentPromptOverrideUserMsgID is the readpump's UserMsgID
-	// override for the in-flight prompt. See WithReplyTo.
-	currentPromptOverrideUserMsgID string
-
 	// promptErr is the failure the in-flight prompt's result
 	// reported. It rides on the prompt when the prompt ends, so the
 	// layer that settles the message knows what the upstream said —
@@ -293,48 +289,6 @@ type AgentSession struct {
 	// exit.
 	stallStop chan struct{}
 	stallDone chan struct{}
-}
-
-// sendBlocksOpts is the variadic-arguments receiver for
-// AgentSession.SendBlocks.
-type sendBlocksOpts struct {
-	replyTo string
-}
-
-// WithReplyTo makes the readpump stamp messageID as UserMsgID on
-// every AgentEvent emitted in response to the next SendBlocks call,
-// instead of currentPrompt.LastMessageID. Used by /review so the
-// main agent's response to the injected review findings anchors to
-// the /review slash command and folds into its placeholder card.
-func WithReplyTo(messageID string) SendBlocksOption {
-	return func(o *sendBlocksOpts) { o.replyTo = messageID }
-}
-
-// SendBlocksOption is the variadic-arguments type for
-// AgentSession.SendBlocks.
-type SendBlocksOption func(*sendBlocksOpts)
-
-// replyToOverride returns the current override (empty == no
-// override; use prompt.LastMessageID).
-func (as *AgentSession) replyToOverride() string {
-	as.asMu.RLock()
-	defer as.asMu.RUnlock()
-	return as.currentPromptOverrideUserMsgID
-}
-
-// replyToOverrideLocked returns the current override. Caller MUST
-// hold asMu.
-func (as *AgentSession) replyToOverrideLocked() string {
-	return as.currentPromptOverrideUserMsgID
-}
-
-// clearReplyToOverride resets the override. Called from Submit
-// (next user message enters InputBuffer) and endPrompt (current
-// prompt settled); the hint must not survive either transition.
-func (as *AgentSession) clearReplyToOverride() {
-	as.asMu.Lock()
-	as.currentPromptOverrideUserMsgID = ""
-	as.asMu.Unlock()
 }
 
 // newAgentSessionRuntime is the SOLE place that allocates an
@@ -986,44 +940,6 @@ func (as *AgentSession) Entry() *registry.AgentSessionEntry {
 	}
 }
 
-// ErrInjectionDuringTurn is returned by SendBlocks(WithReplyTo)
-// when a real user turn is mid-flight (currentPrompt set, isReady
-// false). The injection would otherwise stamp the user turn's
-// trailing events with the override UserMsgID and fold them into
-// the wrong card. Callers should drop the injection (the main
-// agent will see the prior turn settle before the next user
-// message arrives).
-//
-// The concrete error is an *InjectionRefused, which unwraps to this
-// sentinel: callers that only care that the injection was refused
-// keep matching on it, while callers that surface a reason to the
-// user read it off the refusal.
-var ErrInjectionDuringTurn = errors.New("agentsession: SendBlocks(WithReplyTo) refused: user turn in flight")
-
-// InjectionRefused is the error SendBlocks(WithReplyTo) returns when
-// it refuses an injection because a user turn is in flight.
-//
-// Reason says what the user can do about it — a turn that is merely
-// busy is worth waiting out, a turn that has stopped making progress
-// is worth ending.
-type InjectionRefused struct {
-	// Reason is the user-facing sentence explaining the refusal.
-	Reason string
-
-	// Stalled reports that the in-flight turn had stopped making
-	// progress and the bridge had stopped answering the probe.
-	// A stalled turn is one /stop or /close can end; a busy one is
-	// not.
-	Stalled bool
-}
-
-func (e *InjectionRefused) Error() string {
-	return "agentsession: SendBlocks(WithReplyTo) refused: " + e.Reason
-}
-
-// Unwrap keeps errors.Is(err, ErrInjectionDuringTurn) true.
-func (e *InjectionRefused) Unwrap() error { return ErrInjectionDuringTurn }
-
 // ErrNotRunning is returned by SendBlocks/Close when called
 // before Spawn() succeeds.
 var ErrNotRunning = errors.New("chatsession: AgentSession not running (Spawn not called or failed)")
@@ -1381,7 +1297,6 @@ func (as *AgentSession) Submit(p *Prompt) error {
 	// the rationale (anchor race fix).
 	as.asMu.Lock()
 	as.currentPrompt = p
-	as.currentPromptOverrideUserMsgID = ""
 	// The failure the previous turn reported belongs to that turn:
 	// the new one starts without it.
 	as.promptErr = nil
@@ -1476,91 +1391,14 @@ func (as *AgentSession) respawnFromDeadHandle(ctx context.Context) error {
 // (i.e. wake any in-flight send when the AS is deactivated), callers
 // should pass as.OpContext() — the AS-owned ctx installed by
 // Activate(parent).
-func (as *AgentSession) SendBlocks(ctx context.Context, blocks []agent.ContentBlock, opts ...SendBlocksOption) error {
-	cfg := sendBlocksOpts{}
-	for _, o := range opts {
-		o(&cfg)
-	}
-	if cfg.replyTo != "" {
-		// Refuse the override if a real user turn is in flight.
-		// SendBlocks(WithReplyTo) is for slash-command injections
-		// (/review) where the slash command's message_id is the
-		// anchor the user expects to see in chat. If a prior user
-		// turn is still streaming, setting the override here would
-		// stamp trailing user-turn events with the injection's
-		// replyTo and fold them into the wrong card.
-		//
-		// The chat-layer TryFlush gates user messages on
-		// as.IsReady() before Submit; this guard mirrors that
-		// gate for the injection path so injected and user turns
-		// cannot interleave their anchors.
-		as.asMu.RLock()
-		turnInFlight := as.currentPrompt != nil && !as.isReady.Load()
-		// The stall verdict belongs to the episode of the turn that
-		// is in flight. A turn that started after a stalled one
-		// ended must not inherit the previous turn's verdict — the
-		// monitor has not seen the new prompt yet.
-		stalled := as.stallProbeFailed &&
-			as.currentPrompt != nil &&
-			as.stallPromptID == as.currentPrompt.ID
-		silent := as.stallSilentSince
-		as.asMu.RUnlock()
-		if turnInFlight {
-			return as.injectionRefusal(stalled, silent)
-		}
-	}
+func (as *AgentSession) SendBlocks(ctx context.Context, blocks []agent.ContentBlock) error {
 	as.asMu.RLock()
 	h := as.handle
 	as.asMu.RUnlock()
 	if h == nil {
 		return ErrNotRunning
 	}
-	// WithReplyTo is a real turn: the bridge blocks until the
-	// prompt response, then emits EventAgentDone. Without a
-	// currentPrompt, endPrompt skips and the channel never
-	// receives the completion (the /review card stays running).
-	var injected *Prompt
-	if cfg.replyTo != "" {
-		now := time.Now()
-		injected = &Prompt{
-			ID:             as.NewPromptID(),
-			ChatSessionID:  as.ChatSessionID,
-			AgentSessionID: as.ID,
-			LastMessageID:  cfg.replyTo,
-			Blocks:         blocks,
-			CreatedAt:      now,
-			AckedAt:        now,
-			LastProgressAt: now,
-			Messages:       []Message{{ID: cfg.replyTo, ChatID: as.ChatSessionID}},
-		}
-		as.asMu.Lock()
-		as.currentPromptOverrideUserMsgID = cfg.replyTo
-		as.currentPrompt = injected
-		as.asMu.Unlock()
-		as.isReady.Store(false)
-	}
-	err := h.SendBlocks(ctx, blocks)
-	if err != nil {
-		as.rollbackInjected(injected)
-	}
-	return err
-}
-
-// rollbackInjected drops an injection prompt that never reached
-// endPrompt. A prompt endPrompt already cleared is left alone.
-func (as *AgentSession) rollbackInjected(p *Prompt) {
-	if p == nil {
-		return
-	}
-	as.asMu.Lock()
-	if as.currentPrompt == p {
-		as.currentPrompt = nil
-		as.isReady.Store(true)
-	}
-	if as.currentPromptOverrideUserMsgID == p.LastMessageID {
-		as.currentPromptOverrideUserMsgID = ""
-	}
-	as.asMu.Unlock()
+	return h.SendBlocks(ctx, blocks)
 }
 
 // New delegates to the bridge AgentSession.New(). Returns ErrNotRunning

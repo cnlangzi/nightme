@@ -20,6 +20,11 @@ import (
 // command dispatcher.
 const gitTimeout = 30 * time.Second
 
+// baselineTimeout bounds the read of the workspace's baseline. The
+// read happens right before the findings go out, so a slow git must
+// not hold the findings back.
+const baselineTimeout = 10 * time.Second
+
 // workspaceState is what the workspace held at one moment: the head
 // it was on and the changes its working tree carried.
 type workspaceState struct {
@@ -56,8 +61,8 @@ func readWorkspaceState(ctx context.Context, dir string) (workspaceState, error)
 // and a slow git must not hold the findings back. A workspace that
 // cannot be read yields an unknown state — the verdict then leaves
 // the review's own verdict standing.
-func readBaseline(ctx context.Context, dir string) workspaceState {
-	ctx, cancel := context.WithTimeout(ctx, baselineTimeout)
+func readBaseline(ctx context.Context, dir string, timeout time.Duration) workspaceState {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	state, err := readWorkspaceState(ctx, dir)
 	if err != nil {

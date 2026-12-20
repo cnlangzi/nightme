@@ -22,7 +22,8 @@ import (
 // failure the turn reported rides on the prompt that ends it.
 func TestRememberPromptErr_AFailureOfTheRunningTurnIsCarried(t *testing.T) {
 	as := makeBareAgentSession(t, "claude", "/tmp")
-	p := installInjectedPrompt(as, "om_review")
+	p := &Prompt{ID: "p_turn", LastMessageID: "u_turn"}
+	as.SetCurrentPrompt(p)
 
 	as.rememberPromptErr(errors.New("the turn died"))
 	as.EndPrompt(agent.PromptEndClean)

@@ -239,6 +239,10 @@ type reviewFinding struct {
 // reviewContribution is what one group produced in one run: its own
 // output and the findings that output carried.
 type reviewContribution struct {
+	// round is the review round that produced the contribution. A
+	// delivery carries the contributions of the rounds it has not
+	// carried yet, so the round is what tells them apart.
+	round uint64
 	// source is the rule's source — the area the group came from.
 	source string
 	// pattern is the group's pattern.
@@ -334,6 +338,11 @@ type reviewRecord struct {
 	// branch repair, for instance. They belong to the document the
 	// agent reads, so they wait here until the delivery.
 	notes []string
+	// queuedRounds are the rounds whose document is on its way to the
+	// agent: it sits in the chat's message queue, or in the turn
+	// that carries it. A later delivery must not carry those rounds
+	// again — the agent has them already.
+	queuedRounds []uint64
 	// delivered reports whether the findings of this record have
 	// been delivered to the chat's agent.
 	delivered bool
@@ -511,6 +520,9 @@ func (r *reviewRecord) merge(run reviewRun) {
 		r.generation = run.id
 	}
 	for _, c := range run.contributions {
+		// The contribution belongs to the round that produced it: a
+		// delivery carries the rounds it has not carried yet.
+		c.round = run.id
 		findings = addFindings(findings, groupKey(c.source, c.pattern), c.findings)
 		contributions = append(contributions, c)
 	}
@@ -754,10 +766,16 @@ type groupRef struct {
 // outputs do not have: an output that only repeats what the agent
 // already heard would double the agent's input without adding
 // anything.
-func (r reviewRecord) contributingOutputs(source, pattern string) []reviewContribution {
+//
+// A nil rounds set takes every round; otherwise only the contributions
+// of the named rounds belong in the document.
+func (r reviewRecord) contributingOutputs(source, pattern string, rounds map[uint64]bool) []reviewContribution {
 	var outputs []reviewContribution
 	for _, c := range r.contributions {
 		if c.source != source || c.pattern != pattern {
+			continue
+		}
+		if rounds != nil && !rounds[c.round] {
 			continue
 		}
 		outputs = append(outputs, c)
@@ -791,11 +809,43 @@ func carriesOwnFinding(later []reviewContribution, findings []agent.ReviewFindin
 	return false
 }
 
-// mergedDocument renders the review's merged document from the
-// record: one section per group, the group's own output under its
-// header.
-func (r reviewRecord) mergedDocument() string {
-	return agent.MergeReviewDocument(r.sections())
+// document renders the review's merged document: one section per
+// group, the group's own output under its header.
+//
+// The named rounds pick what belongs in it: a nil set takes every
+// round, otherwise only the contributions of the named rounds do.
+func (r reviewRecord) document(rounds map[uint64]bool) string {
+	return agent.MergeReviewDocument(r.sections(rounds))
+}
+
+// deliveryRounds returns the rounds a delivery for the given round
+// carries: the rounds the record holds that are not on their way to
+// the agent yet and are not newer than the delivery's own round.
+//
+// A review and the continuation that finishes it are two rounds of
+// one delivery — the continuation's document carries the whole
+// review. Two reviews are two deliveries: the second one carries
+// only what the first one did not.
+func (r reviewRecord) deliveryRounds(round uint64) map[uint64]bool {
+	rounds := make(map[uint64]bool)
+	for _, c := range r.contributions {
+		if c.round > round || r.roundQueued(c.round) {
+			continue
+		}
+		rounds[c.round] = true
+	}
+	return rounds
+}
+
+// roundQueued reports whether the round's document is already on its
+// way to the agent.
+func (r reviewRecord) roundQueued(round uint64) bool {
+	for _, q := range r.queuedRounds {
+		if q == round {
+			return true
+		}
+	}
+	return false
 }
 
 // sections builds the merged document's sections: one per group that
@@ -803,10 +853,14 @@ func (r reviewRecord) mergedDocument() string {
 //
 // A group that finished carries its outputs; a group that failed
 // carries the error that ended it.
-func (r reviewRecord) sections() []agent.ReviewGroupSection {
+//
+// A nil rounds set takes every round; otherwise only the groups
+// whose contributions belong to one of the named rounds are in the
+// document.
+func (r reviewRecord) sections(rounds map[uint64]bool) []agent.ReviewGroupSection {
 	var sections []agent.ReviewGroupSection
 	for _, g := range r.groupOrder() {
-		outputs := r.contributingOutputs(g.source, g.pattern)
+		outputs := r.contributingOutputs(g.source, g.pattern, rounds)
 		state, known := r.stateOf(g.source, g.pattern)
 		switch {
 		case len(outputs) > 0:

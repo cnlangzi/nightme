@@ -295,33 +295,12 @@ func (as *AgentSession) publishStallNotice(promptID, anchor string, silent time.
 	}
 }
 
-// injectionRefusal renders the refusal the injection path returns
-// when a user turn is in flight.
-//
-// A turn that is merely busy is worth waiting out, so the refusal
-// says so and names nothing. A turn that has stopped making
-// progress AND whose probe went unanswered is worth ending, so the
-// refusal names the two commands that end it.
-func (as *AgentSession) injectionRefusal(stalled bool, silent time.Duration) error {
-	if !stalled {
-		return &InjectionRefused{Reason: "a turn is still in flight"}
-	}
-	return &InjectionRefused{
-		Reason:  "the previous turn " + stallClause(silent) + ". " + stallAdvice,
-		Stalled: true,
-	}
-}
-
 // stallAdvice is what the user can do about a turn that stopped
-// making progress. Both user-facing texts end with it: the notice
-// the monitor publishes and the refusal the injection path returns.
+// making progress.
 const stallAdvice = "Run /stop to end the turn, or /close and send your message again."
 
 // stallClause renders the shared clause: how long the turn has been
 // silent, and that the agent is not answering.
-//
-// The notice and the refusal say the same thing about the turn, so
-// they share the wording.
 func stallClause(silent time.Duration) string {
 	return fmt.Sprintf("has made no progress for %s and the agent is not responding",
 		stallDurationText(silent))

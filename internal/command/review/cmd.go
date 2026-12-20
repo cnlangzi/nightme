@@ -3,8 +3,9 @@
 // /review runs a code review on the agent's session path — one
 // session per rule group (independent context window, isolated from
 // the main chat).
-// The captured findings are injected back into the main chat
-// session as a user message.
+// The captured findings are handed to the main chat session's agent
+// session: they wait in the chat's message queue and become a turn of
+// their own.
 //
 // Architecture (F-review.md v7):
 //   - **Fully async** dispatcher: Handle launches a goroutine
@@ -102,6 +103,9 @@ type Factory struct {
 	records map[string]reviewRecord
 	running map[string]int
 	runs    map[string][]*runHandle
+	// queued holds the deliveries that wait in the chat's message
+	// queue for the agent session — see queued.go.
+	queued map[string][]*queuedDelivery
 	// nextID numbers the review rounds: a round's id says how old it
 	// is, so an older round never overwrites a newer one's state.
 	nextID uint64
@@ -124,6 +128,7 @@ func NewFactory() *Factory {
 		records: make(map[string]reviewRecord),
 		running: make(map[string]int),
 		runs:    make(map[string][]*runHandle),
+		queued:  make(map[string][]*queuedDelivery),
 	}
 }
 
@@ -133,7 +138,7 @@ func (f *Factory) Spec() command.Spec {
 		Name:    "review",
 		Summary: "Review current branch vs default branch (PR mode)",
 		Usage: `/review                  # run review with the current selected agent,
-                                 #   inject findings back to the same chat
+                                 #   hand the findings to the same chat
 /review --agent codex      # run review with codex (or any registered agent),
                                  #   findings still go to the current selected agent
 /review -a codex            # short form of --agent
@@ -188,8 +193,7 @@ type Spec struct {
 	// global scope, then the current selected AS's agent". When
 	// set, the dispatcher looks up agent.Builtins.Get(Agent) and
 	// uses that Starter's session to run the review; findings are
-	// still injected to the current AS (as.SendBlocks) — only the
-	// runner differs.
+	// still handed to the current AS — only the runner differs.
 	Agent string
 
 	// Global asks for Agent to be persisted as the global review
@@ -359,10 +363,11 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 	// this invocation), -g/--global (persist that runner),
 	// --unset (remove the persisted runner) and -c/--continue
 	// (resume the last review in this chat). Findings always land
-	// in the current selected AS (via as.SendBlocks in the
-	// goroutine below). Multiple /review commands in parallel run
-	// on different agents and feed back into the same AS, matching
-	// the user's "different reviewers, single chat" workflow.
+	// in the current selected AS: the goroutine below queues them
+	// in the chat, and the chat hands them to the AS as a turn of
+	// their own. Multiple /review commands in parallel run on
+	// different agents and feed back into the same AS, matching the
+	// user's "different reviewers, single chat" workflow.
 	//
 	// parseReviewArgs is the single source of truth for arg
 	// validation (rejects unknown flags + positional names with
@@ -384,7 +389,7 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 	// needs neither a workspace nor a selected agent — it is
 	// dispatched before the chat session is consulted.
 	if spec.Abort {
-		return f.handleAbort(ctx, rt, input)
+		return f.handleAbort(ctx, rt, cs, input)
 	}
 
 	// Apply the global scope before the chat session is consulted.
@@ -462,8 +467,8 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	cs *chatsession.ChatSession, input command.SlashInput, spec Spec, notices []string,
 	timeout time.Duration) (*command.SlashOutput, error) {
 
-	// Resolve the inject target. /review always injects findings
-	// back into the chat session's active AS (the
+	// Resolve the delivery target. /review always hands the findings
+	// to the chat session's active AS (the
 	// "different reviewers, single chat" workflow). The runner
 	// (--agent) is a separate one-shot spawn — see below.
 	//
@@ -555,7 +560,6 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	chatID := input.ChatID
 	replyTo := input.MessageID
 	workspace := cs.SelectedCwd()
-	sendBlocks := as.SendBlocks // close over SendBlocks for Inject
 	emitter := cs.Emitter()
 
 	// The context this round runs in: the workspace it reviews and
@@ -597,7 +601,7 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	//
 	// v9 distribution: on success, the bridge returns the raw
 	// review text. The goroutine wraps it in FormatReviewMessage
-	// and injects it into the AS as a user turn — the main agent
+	// and hands it to the AS as a turn of its own — the main agent
 	// sees the findings and can act on "fix the blockers"
 	// follow-ups.
 	//
@@ -608,7 +612,7 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	// once.
 	//
 	// On failure (incl. ErrReviewNotSupported), only the channel
-	// gets a reply — no Inject, since there's no findings to act
+	// gets a reply — no delivery, since there's no findings to act
 	// on.
 	//
 	// The chat is marked as running a review while the review is in
@@ -638,8 +642,7 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 
 		// The review's own hold: released when the goroutine
 		// returns, so the message settles only after the review
-		// work AND the injected turn it hands the findings to are
-		// both done.
+		// work AND the turn it hands the findings to are both done.
 		defer work.Release()
 
 		// The chat stops counting as "running a review" once the
@@ -870,20 +873,20 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 			data[KeyGroups] = fmt.Sprintf("%d", groups)
 		}
 		f.deliver(reviewDelivery{
-			ctx:        revCtx,
-			cs:         cs,
-			work:       work,
-			emitter:    emitter,
-			sink:       sink,
-			drain:      drain,
-			chatID:     chatID,
-			replyTo:    replyTo,
-			runner:     runnerName,
-			sendBlocks: sendBlocks,
-			rec:        rec,
-			result:     result,
-			data:       timeoutOutcomeData(data, groupOutcomes),
-			notice:     reviewTimeoutNotice(groupOutcomes, timeout),
+			ctx:     revCtx,
+			cs:      cs,
+			work:    work,
+			emitter: emitter,
+			sink:    sink,
+			drain:   drain,
+			chatID:  chatID,
+			replyTo: replyTo,
+			runner:  runnerName,
+			round:   round,
+			rec:     rec,
+			result:  result,
+			data:    timeoutOutcomeData(data, groupOutcomes),
+			notice:  reviewTimeoutNotice(groupOutcomes, timeout),
 		})
 	}()
 
@@ -891,7 +894,7 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	// continues processing events, the dispatch worker is free, the
 	// user can send more messages. The review findings arrive in
 	// chat asynchronously when the goroutine completes (both
-	// AS-injected and channel-emitted); the notices about the
+	// handed to the AS and channel-emitted); the notices about the
 	// global scope travel with this reply so the user learns about
 	// the persisted setting right away.
 	return replyWith(ctx, rt, notices, ""), nil
@@ -929,8 +932,8 @@ const continueText = "continue"
 // the session belongs to the agent that ran it and cannot be moved.
 //
 // The merged result is delivered exactly like a review's: wrapped
-// with agent.FormatReviewMessage and injected into the chat session's
-// current AS as a user turn. The channel gets the continued groups'
+// with agent.FormatReviewMessage and handed to the chat session's
+// current AS as a turn of its own. The channel gets the continued groups'
 // coalesced stream, framed by the plan line and the verdict line.
 func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices,
 	cs *chatsession.ChatSession, input command.SlashInput, spec Spec, notices []string,
@@ -996,10 +999,11 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 		)), nil
 	}
 
-	// Resolve the inject target — the chat session's active AS.
-	// Unchanged from the review path: the findings land in the
-	// current AS, whatever agent ran the review.
-	as, err := cs.LookupSelectedAgentSession()
+	// Resolve the delivery target — the chat session's active AS. The
+	// findings land in the current AS, whatever agent ran the review.
+	// The lookup also brings the session up: a chat whose agent
+	// session is not running yet has nothing to hand the findings to.
+	_, err = cs.LookupSelectedAgentSession()
 	if err != nil {
 		release()
 		switch {
@@ -1031,7 +1035,6 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 	// grab them by value so the closure doesn't pin SlashInput / agent
 	// references for the whole continuation run.
 	replyTo := input.MessageID
-	sendBlocks := as.SendBlocks // close over SendBlocks for Inject
 	emitter := cs.Emitter()
 
 	// The context this round runs in — the conversation the review
@@ -1208,20 +1211,20 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 			data[KeyContinuedGroups] = fmt.Sprintf("%d", continued)
 		}
 		f.deliver(reviewDelivery{
-			ctx:        revCtx,
-			cs:         cs,
-			work:       work,
-			emitter:    emitter,
-			sink:       sink,
-			drain:      drain,
-			chatID:     chatID,
-			replyTo:    replyTo,
-			runner:     runnerName,
-			sendBlocks: sendBlocks,
-			rec:        merged,
-			result:     result,
-			data:       timeoutOutcomeData(data, groupOutcomes),
-			notice:     reviewTimeoutNotice(groupOutcomes, timeout),
+			ctx:     revCtx,
+			cs:      cs,
+			work:    work,
+			emitter: emitter,
+			sink:    sink,
+			drain:   drain,
+			chatID:  chatID,
+			replyTo: replyTo,
+			runner:  runnerName,
+			round:   round,
+			rec:     merged,
+			result:  result,
+			data:    timeoutOutcomeData(data, groupOutcomes),
+			notice:  reviewTimeoutNotice(groupOutcomes, timeout),
 		})
 	}()
 

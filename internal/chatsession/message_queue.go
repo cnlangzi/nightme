@@ -395,6 +395,50 @@ func (q *MessageQueue) Remove(id string) (Message, bool) {
 	return Message{}, false
 }
 
+// RemovePending removes the item with the given ID from the pending
+// region. It reports whether the item was there.
+//
+// An item a drain has already picked up is in flight: it is left
+// alone, and the turn it started still runs. Use Remove to take an
+// in-flight item out of the list.
+func (q *MessageQueue) RemovePending(id string) (Message, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	// The walk starts at the head: the predecessor of the pending head
+	// is the last in-flight item, and only a walk from the head
+	// reaches it.
+	var prev *node
+	pending := false
+	for n := q.head; n != nil; prev, n = n, n.next {
+		if n == q.inFlightEnd {
+			// The pending region starts here.
+			pending = true
+		}
+		if n.value.ID != id {
+			continue
+		}
+		if !pending {
+			// The item is in flight: the turn it started still runs.
+			return Message{}, false
+		}
+		if prev == nil {
+			q.head = n.next
+		} else {
+			prev.next = n.next
+		}
+		if q.inFlightEnd == n {
+			q.inFlightEnd = n.next
+		}
+		if q.tail == n {
+			q.tail = prev
+		}
+		n.next = nil // help GC
+		q.length--
+		return n.value, true
+	}
+	return Message{}, false
+}
+
 // Clear removes every item — pending and in-flight — and returns
 // them in their original order. The returned slice is freshly
 // allocated; the queue is empty after the call. Used by

@@ -147,18 +147,11 @@ func (as *AgentSession) readpumpLoop(stop <-chan struct{}, done chan struct{}) {
 			// Enrich event with anchor info from currentPrompt.
 			as.asMu.RLock()
 			prompt := as.currentPrompt
-			override := as.replyToOverrideLocked()
 			as.asMu.RUnlock()
 			var userMsgID, promptID string
 			if prompt != nil {
 				userMsgID = prompt.LastMessageID
 				promptID = prompt.ID
-			}
-			// See WithReplyTo: injected events (e.g. /review's
-			// review-text injection) anchor to the override
-			// message_id instead of currentPrompt.LastMessageID.
-			if override != "" {
-				userMsgID = override
 			}
 
 			// CRITICAL: copy ev to heap before taking its address.
@@ -278,29 +271,23 @@ func (as *AgentSession) rememberPromptErr(err error) {
 // `ChatSession.writebackMessageState`.
 //
 // A terminal event still publishes KindPromptEnded when no
-// currentPrompt is installed. /review injects via WithReplyTo
-// and the completion has to reach the channel either way. The
-// reply-to override is the anchor in that case.
+// currentPrompt is installed. The completion has to reach the channel
+// either way.
 func (as *AgentSession) endPrompt(reason agent.PromptEndReason) {
 	as.asMu.Lock()
 	now := time.Now()
 	p := as.currentPrompt
-	userMsgID := as.currentPromptOverrideUserMsgID
+	userMsgID := ""
 	if p != nil {
 		p.EndedAt = now
 		p.EndReason = reason
 		p.Err = as.promptErr
-		if userMsgID == "" {
-			userMsgID = p.LastMessageID
-		} else {
-			p.LastMessageID = userMsgID
-		}
+		userMsgID = p.LastMessageID
 	} else {
 		p = &Prompt{
 			ID:             as.ID + "-end",
 			ChatSessionID:  as.ChatSessionID,
 			AgentSessionID: as.ID,
-			LastMessageID:  userMsgID,
 			EndedAt:        now,
 			EndReason:      reason,
 			Err:            as.promptErr,
@@ -308,15 +295,6 @@ func (as *AgentSession) endPrompt(reason agent.PromptEndReason) {
 	}
 	slog.Info("agentsession: endPrompt", "as_id", as.ID, "prompt_id", p.ID, "user_msg_id", userMsgID, "reason", reason.String())
 	as.currentPrompt = nil
-	// The override is for events emitted during the just-ended
-	// prompt's lifetime. Once the prompt is gone, the readpump
-	// has no currentPrompt to enrich against — clearing here
-	// keeps a stale /review hint from leaking into the next
-	// prompt's first events if Submit races endPrompt (e.g.
-	// Submit clears on the prompt-install path, endPrompt clears
-	// on the prompt-done path; either suffices on its own but
-	// having both keeps the invariant local to either call site).
-	as.currentPromptOverrideUserMsgID = ""
 	as.promptErr = nil
 	as.isReady.Store(true)
 	stop := as.readpumpStop

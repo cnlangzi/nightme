@@ -1756,6 +1756,26 @@ func (cs *ChatSession) QueueLen() int {
 	return cs.queue.Len()
 }
 
+// RemoveQueuedMessage takes the queued message with the given id out
+// of the chat's input queue. It reports whether the message was
+// waiting there.
+//
+// A message that leaves the queue this way never reaches an agent
+// turn, so no prompt-end will end the hold the queue took on it. The
+// caller owns the message's outcome: it reports the reason the
+// message was withdrawn and releases the message's work.
+//
+// A message a drain has already picked up is in flight: it stays in
+// the queue, and the turn it started still runs. A message the bridge
+// already has cannot be taken back.
+func (cs *ChatSession) RemoveQueuedMessage(id string) bool {
+	if cs == nil || cs.queue == nil || id == "" {
+		return false
+	}
+	_, ok := cs.queue.RemovePending(id)
+	return ok
+}
+
 // --- F-54 event bus accessors ---------------------------------------
 //
 // Each ChatSession owns one *services.EventBus[X] per event kind.

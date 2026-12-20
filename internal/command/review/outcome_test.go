@@ -246,7 +246,8 @@ func TestReviewOutcome(t *testing.T) {
 			groups: 3,
 			want:   http.StatusOK,
 			data: map[string]string{
-				"groups": "3", "unfinished": "0", "agent": "reviewer", "delivered": "true",
+				"groups": "3", "unfinished": "0", "agent": "reviewer",
+				"delivered": "true", "queued": "true",
 			},
 		},
 		{
@@ -257,7 +258,7 @@ func TestReviewOutcome(t *testing.T) {
 			wantErr: true,
 			data: map[string]string{
 				"groups": "3", "unfinished": "1", "agent": "reviewer",
-				"delivered": "false", "pending": "true",
+				"delivered": "false", "pending": "true", "queued": "false",
 			},
 		},
 		{
@@ -269,7 +270,7 @@ func TestReviewOutcome(t *testing.T) {
 			wantErr:       true,
 			data: map[string]string{
 				"unfinished": "2", "agent": "reviewer",
-				"delivered": "false", "pending": "true",
+				"delivered": "false", "pending": "true", "queued": "false",
 			},
 		},
 		{
@@ -372,6 +373,7 @@ func TestReviewContinueOutcome(t *testing.T) {
 			"continued_groups": "1",
 			"agent":            "reviewer",
 			"delivered":        "true",
+			"queued":           "true",
 		})
 	})
 
@@ -480,4 +482,56 @@ func TestReviewContinueOutcome(t *testing.T) {
 		got := waitOutcome(t, em, 5*time.Second)
 		assertOutcome(t, got, http.StatusOK, nil)
 	})
+}
+
+// TestReviewOutcome_TwoStagesMergeTheSameWay covers the two-stage
+// outcome of a delivered review: the facts of the queued delivery and
+// the verdict of the turn that carries the findings. Whichever order
+// the two arrive in, the settled outcome says the same thing.
+func TestReviewOutcome_TwoStagesMergeTheSameWay(t *testing.T) {
+	queued := outcome.Outcome{
+		Success: true,
+		Status:  0,
+		Data: map[string]string{
+			KeyAgent: "reviewer", KeyGroups: "2", KeyUnfinished: "0",
+			KeyFindings: "3", BoolKeyQueued: "true",
+		},
+	}
+	verdict := outcome.Outcome{
+		Success:    true,
+		Status:     http.StatusOK,
+		StatusText: "the review's findings were addressed",
+		Data: map[string]string{
+			KeyAgent: "reviewer", KeyFindings: "3",
+			BoolKeyDelivered: "true", BoolKeyAddressed: "true",
+		},
+	}
+	want := map[string]string{
+		KeyAgent: "reviewer", KeyGroups: "2", KeyUnfinished: "0",
+		KeyFindings: "3", BoolKeyQueued: "true",
+		BoolKeyDelivered: "true", BoolKeyAddressed: "true",
+	}
+	cases := []struct {
+		name string
+		a, b outcome.Outcome
+	}{
+		{"the verdict arrives last", queued, verdict},
+		{"the verdict arrives first", verdict, queued},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := outcome.Merge(tc.a, tc.b)
+			if got.Status != http.StatusOK {
+				t.Errorf("outcome status = %d, want %d", got.Status, http.StatusOK)
+			}
+			if got.StatusText != verdict.StatusText {
+				t.Errorf("outcome text = %q, want %q", got.StatusText, verdict.StatusText)
+			}
+			for k, v := range want {
+				if got.Data[k] != v {
+					t.Errorf("outcome data[%q] = %q, want %q", k, got.Data[k], v)
+				}
+			}
+		})
+	}
 }

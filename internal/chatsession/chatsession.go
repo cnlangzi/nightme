@@ -505,8 +505,9 @@ type ResetResult struct {
 	// Session is the underlying AgentSession — populated so the
 	// caller (handleNew in F-45) can perform per-row follow-up
 	// actions such as PersistAgentSession without re-walking the
-	// pool. nil only when targets were empty (matched == 0);
-	// always set otherwise.
+	// pool. nil for rows that only exist in agent_sessions.json
+	// (no in-memory AgentSession was mounted); always set for the
+	// pool-backed rows.
 	Session *AgentSession
 }
 
@@ -2506,12 +2507,25 @@ func (cs *ChatSession) EvictAgentSessionsInCwd(cwd string) (int, []DropResult) {
 //     state is reset (via AgentSession.New → bridge.New).
 //   - Serial execution: AgentSession.New calls are issued one at a
 //     time so stdin / RPC traffic does not interleave.
-//   - Status filter: ONLY StatusRunning entries are candidates.
-//     Exited / Detached entries are skipped SILENTLY (do not count
-//     as matched; do not trigger a lazy spawn just to clear
-//     conversation that does not exist). This was clarified by
-//     product on 2026-08-04: "如果没启动过的agentsession,则不需要
-//     去启动AgentSession.因为它本身就没启动,所以不需要New".
+//   - Status filter: ONLY StatusRunning entries are candidates for
+//     the in-place reset. Exited / Detached entries are marked fresh
+//     (no spawn) — their stale SessionID must not be replayed on the
+//     next spawn. This was clarified by product on 2026-08-04: "如果
+//     没启动过的agentsession,则不需要去启动AgentSession.因为它本身
+//     就没启动,所以不需要New".
+//   - Un-hydrated entries count: an AgentSession that lives only in
+//     agent_sessions.json (the daemon restarted, so the pool is
+//     empty) is a target too. It is marked fresh in the file — the
+//     file entry is NOT hydrated into the pool, so /new does not
+//     enlarge the active working set. A lookup that hydrated the
+//     entry while /new was scanning the file is handled as a live
+//     target instead: its own persist would otherwise drop the
+//     fresh intent.
+//   - Fresh intent: every target ends up with the "next session must
+//     start from zero" intent recorded (freshPending) whenever no
+//     live conversation could be reset in place, and without it
+//     whenever the reset did happen. The flag is persisted next to
+//     the session id it guards.
 //   - InputBuffer cleared: queued user messages are dropped before
 //     the function returns, regardless of how many bridges succeeded.
 //     This matches /close's queue-handling (F-34 §6 Q-N4).
@@ -2520,9 +2534,9 @@ func (cs *ChatSession) EvictAgentSessionsInCwd(cwd string) (int, []DropResult) {
 //     new receipt (Channel-autonomous per v1.3 §2.4).
 //
 // Returns:
-//   - matched: pool entries that passed ALL filters (cwd + agentName +
-//     Status == Running). These are the entries that were attempted.
-//   - reset:   pool entries whose bridge.New succeeded.
+//   - matched: entries that passed ALL filters (cwd + agentName).
+//     These are the entries that were attempted.
+//   - reset:   entries whose conversation was reset or marked fresh.
 //   - firstErr: the first non-nil bridge.New error (other errors are
 //     counted into matched but not reset; callers report them in the
 //     reply via the returned error).
@@ -2535,6 +2549,7 @@ func (cs *ChatSession) NewActiveAgentSessions(ctx context.Context, agentName str
 	}
 	asPool := cs.asPool
 	chatID := cs.ChatID
+	asFile := cs.asFile
 	cs.mu.RUnlock()
 
 	// Snapshot targets from asPool (warm + active) without
@@ -2566,9 +2581,43 @@ func (cs *ChatSession) NewActiveAgentSessions(ctx context.Context, agentName str
 		if _, ok := seen[as.ID]; ok {
 			continue
 		}
+		seen[as.ID] = struct{}{}
 		targets = append(targets, as)
 	}
 	cs.mu.RUnlock()
+
+	// Targets that live only in agent_sessions.json: the daemon
+	// restarted, so the pool is empty and the AS is hydrated lazily
+	// on the next lookup. /new must still reach them — otherwise the
+	// stale session id survives and the next spawn resumes the old
+	// conversation.
+	//
+	// These entries are handled in the file only: they are NOT
+	// hydrated into the pool, so /new does not enlarge the active
+	// working set. The fresh intent travels with the file entry and
+	// is picked up when the AS is hydrated.
+	var fileTargets []*registry.AgentSessionEntry
+	if asFile != nil {
+		wantCwd := filepath.Clean(cwd)
+		for _, entry := range asFile.List() {
+			if entry == nil {
+				continue
+			}
+			if entry.ChatSessionID != cs.ID {
+				continue
+			}
+			if filepath.Clean(entry.Cwd) != wantCwd {
+				continue
+			}
+			if agentName != "" && entry.Agent != agentName {
+				continue
+			}
+			if _, ok := seen[entry.ID]; ok {
+				continue
+			}
+			fileTargets = append(fileTargets, entry)
+		}
+	}
 
 	// The queue is deliberately NOT dropped here. /new resets the
 	// agent's conversation context; queued messages are still owed
@@ -2576,121 +2625,226 @@ func (cs *ChatSession) NewActiveAgentSessions(ctx context.Context, agentName str
 	// TryFlush. (Earlier revisions cleared the queue on /new — see
 	// internal/command/newcmd/cmd.go for the rationale.)
 
-	if len(targets) == 0 {
+	if len(targets) == 0 && len(fileTargets) == 0 {
 		return 0, 0, nil, nil
 	}
 
-	results = make([]ResetResult, 0, len(targets))
+	results = make([]ResetResult, 0, len(targets)+len(fileTargets))
 
-	// 2. Serial reset. Each entry's action branches on its Status:
-	//    - StatusRunning:   in-place reset via bridge.New(ctx)
-	//    - StatusDetached / StatusExited: clear SessionID (no spawn)
-	for _, as := range targets {
+	// 1. File-only entries: no live bridge to reset. Drop the stale
+	//    session id and record the "next session starts from zero"
+	//    intent so the next spawn cannot resume the old conversation.
+	for _, entry := range fileTargets {
 		matched++
 		result := ResetResult{
-			Agent:       as.Agent,
-			Cwd:         as.Cwd,
-			BeforeState: as.Status(),
-			Session:     as,
+			Agent:       entry.Agent,
+			Cwd:         entry.Cwd,
+			BeforeState: entry.Status,
+			Action:      "marked-fresh",
 		}
-
-		if as.Status() != StatusRunning {
-			// F-43 §5.4: dead/detached entry has no live conversation
-			// to reset, but its stale SessionID must NOT be replayed on
-			// the next spawn. Clear SessionID in-memory + persist so the
-			// next LookupSelectedAgentSession spawns fresh.
-			//
-			// NO lazy spawn (F-34 §6 Q-N4 / product clarification
-			// 2026-08-04): spawning just to reset a dead agent would
-			// waste resources and implicitly activate it.
-			as.SetSessionID("")
-			if cs.asFile != nil {
-				// Review finding #B3: previously `_ = ...` swallowed
-				// the write error. If Upsert fails after the in-memory
-				// SessionID clear, the on-disk entry still carries the
-				// stale SessionID, and the next restore on daemon restart
-				// would replay `--resume <dead-id>` — the exact bug
-				// F-43 §5.4 was designed to fix. Surface the error so
-				// the handler can report it (and the handler treats any
-				// per-row error as ✗ rather than ✓).
-				if err := cs.asFile.Upsert(as.Entry()); err != nil {
-					result.Error = err
-				}
-			}
-			result.Action = "marked-fresh"
-			results = append(results, result)
-			reset++
-			continue
-		}
-
-		// Running: in-place reset via bridge.New(ctx).
-		//
-		// Active AgentSession pump coordination (F-34 Phase 3 review):
-		//
-		// The readPump captures as.Events() ONCE before its loop, so
-		// a kill+respawn that swaps the bridge handle would orphan the
-		// pump on the old (now-closed) events chan. Worse, the pump's
-		// closing branch calls as.SetExited(0) which races with our
-		// SetRunning after the swap.
-		//
-		// Pump coordination: capture the selectedAS identity and
-		// current handle under one RLock, then stop the pump (if
-		// this AS is the active one), call as.New, and restart the
-		// pump on the new handle. The handleChanged flag is
-		// needed because kill+respawn swaps the bridge handle (and
-		// its events chan); for in-place reset the chan is
-		// unchanged but the pump goroutine still needs to be
-		// restarted because StopReadPump signaled it to exit.
-		isActive := false
-		var oldHandle *agent.Agent
-		cs.mu.RLock()
-		isActive = (as == cs.selectedAS)
-		if isActive {
-			oldHandle = as.Handle()
-		}
-		cs.mu.RUnlock()
-		// CS-AS 边界重构 Phase 1: no per-CS StopReadPump / StartReadPump
-		// calls. as.New handles in-place reset; the per-AS readpump
-		// follows whatever the bridge does (close on reset, restart on
-		// new process).
-		//
-		// PTY fallback: as.New returns agent.ErrRestartRequired for
-		// bridges that can't do in-place reset (raw PTY). The
-		// kill+respawn path is the chat layer's responsibility now —
-		// AgentSession.New deliberately doesn't take a Spawner, since
-		// 4/5 bridges never need one.
-		err := as.New(ctx)
-		if errors.Is(err, agent.ErrRestartRequired) {
-			err = cs.restartAgentSession(ctx, as)
-		}
-		handleChanged := isActive && (as.Handle() != oldHandle)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			result.Action = "in-place-reset"
+		// The store owns its entries: Update applies the change under
+		// the store's lock, so no reader sees a half-written entry and
+		// no concurrent write is lost.
+		if err := asFile.Update(entry.ID, func(e *registry.AgentSessionEntry) {
+			e.SessionID = ""
+			e.FreshPending = true
+		}); err != nil {
 			result.Error = err
 			results = append(results, result)
 			continue
 		}
-		reset++
-		result.Action = "in-place-reset"
-		results = append(results, result)
-		// Persist after a successful kill+respawn so the registry
-		// stays in sync with the in-memory state. For in-place
-		// resets the bridge will also emit a fresh EventAgentReady which
-		// the runtime's AgentEventBus subscriber captures via
-		// PersistAgentSession; for kill+respawn the new child hasn't
-		// started yet, so this Upsert captures the new PID +
-		// cleared SessionID before any subsequent EventAgentReady arrives
-		// (PTY's new child won't emit init at all, so this is the
-		// ONLY persistence opportunity for that path).
-		if handleChanged && cs.asFile != nil {
-			_ = cs.asFile.Upsert(as.Entry())
+		// A concurrent lookup may have hydrated this AgentSession
+		// while /new was scanning the file: it would keep running on
+		// the old conversation, and its own persist would drop the
+		// fresh intent written above. Handle it as a live target.
+		// A live AS that already carries the intent was hydrated from
+		// the entry just marked — it starts from zero by itself.
+		if live := cs.findAgentSessionByID(entry.ID); live != nil && !live.FreshPending() {
+			liveResult, counted, err := cs.resetAgentSession(ctx, live, asFile)
+			// The file entry was marked fresh above; the live reset
+			// either fulfilled that intent (the flag is cleared) or
+			// re-armed it on the AS — write the AS's state back so
+			// the file and the live AS agree.
+			if asFile != nil {
+				_ = asFile.Upsert(live.Entry())
+			}
+			results = append(results, liveResult)
+			if counted {
+				reset++
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
+		results = append(results, result)
+		reset++
+	}
+
+	// 2. Serial reset of the pool targets.
+	for _, as := range targets {
+		matched++
+		result, counted, err := cs.resetAgentSession(ctx, as, asFile)
+		if counted {
+			reset++
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		results = append(results, result)
 	}
 
 	return matched, reset, results, firstErr
+}
+
+// resetAgentSession applies /new's intent to one live AgentSession.
+//
+// A running agent is reset in place — the bridge opens a new
+// conversation. An agent that is not running has no conversation to
+// reset, so its stale session id is dropped and the "next session
+// starts from zero" intent is recorded instead.
+//
+// Returns the row for the reply, whether the target counts as
+// handled, and the error that stopped an in-place reset (nil when the
+// reset succeeded or was not attempted).
+func (cs *ChatSession) resetAgentSession(ctx context.Context, as *AgentSession, asFile *registry.AgentSessionFile) (ResetResult, bool, error) {
+	result := ResetResult{
+		Agent:       as.Agent,
+		Cwd:         as.Cwd,
+		BeforeState: as.Status(),
+		Session:     as,
+	}
+
+	if as.Status() != StatusRunning {
+		// F-43 §5.4: dead/detached entry has no live conversation
+		// to reset, but its stale SessionID must NOT be replayed on
+		// the next spawn. Clear SessionID in-memory + persist so the
+		// next LookupSelectedAgentSession spawns fresh.
+		//
+		// NO lazy spawn (F-34 §6 Q-N4 / product clarification
+		// 2026-08-04): spawning just to reset a dead agent would
+		// waste resources and implicitly activate it.
+		as.SetSessionID("")
+		// Nothing could be reset in place, so the next session must
+		// start from zero — the flag survives a daemon restart and
+		// keeps the next spawn from resuming.
+		as.SetFreshPending(true)
+		if asFile != nil {
+			// Review finding #B3: previously `_ = ...` swallowed
+			// the write error. If Upsert fails after the in-memory
+			// SessionID clear, the on-disk entry still carries the
+			// stale SessionID, and the next restore on daemon restart
+			// would replay `--resume <dead-id>` — the exact bug
+			// F-43 §5.4 was designed to fix. Surface the error so
+			// the handler can report it (and the handler treats any
+			// per-row error as ✗ rather than ✓).
+			if err := asFile.Upsert(as.Entry()); err != nil {
+				result.Error = err
+			}
+		}
+		result.Action = "marked-fresh"
+		return result, true, nil
+	}
+
+	// Running: in-place reset via bridge.New(ctx).
+	//
+	// Active AgentSession pump coordination (F-34 Phase 3 review):
+	//
+	// The readPump captures as.Events() ONCE before its loop, so
+	// a kill+respawn that swaps the bridge handle would orphan the
+	// pump on the old (now-closed) events chan. Worse, the pump's
+	// closing branch calls as.SetExited(0) which races with our
+	// SetRunning after the swap.
+	//
+	// Pump coordination: capture the selectedAS identity and
+	// current handle under one RLock, then stop the pump (if
+	// this AS is the active one), call as.New, and restart the
+	// pump on the new handle. The handleChanged flag is
+	// needed because kill+respawn swaps the bridge handle (and
+	// its events chan); for in-place reset the chan is
+	// unchanged but the pump goroutine still needs to be
+	// restarted because StopReadPump signaled it to exit.
+	isActive := false
+	var oldHandle *agent.Agent
+	cs.mu.RLock()
+	isActive = (as == cs.selectedAS)
+	if isActive {
+		oldHandle = as.Handle()
+	}
+	cs.mu.RUnlock()
+	// Whether the AS carried the fresh intent before the reset: a
+	// successful reset fulfils it, and the cleared flag has to reach
+	// disk or the next respawn would drop the session id the new
+	// conversation just got.
+	wasFresh := as.FreshPending()
+	// CS-AS 边界重构 Phase 1: no per-CS StopReadPump / StartReadPump
+	// calls. as.New handles in-place reset; the per-AS readpump
+	// follows whatever the bridge does (close on reset, restart on
+	// new process).
+	//
+	// PTY fallback: as.New returns agent.ErrRestartRequired for
+	// bridges that can't do in-place reset (raw PTY). The
+	// kill+respawn path is the chat layer's responsibility now —
+	// AgentSession.New deliberately doesn't take a Spawner, since
+	// 4/5 bridges never need one.
+	err := as.New(ctx)
+	if errors.Is(err, agent.ErrRestartRequired) {
+		err = cs.restartAgentSession(ctx, as)
+	}
+	handleChanged := isActive && (as.Handle() != oldHandle)
+	if err != nil {
+		// The in-place reset failed: the agent is still on the old
+		// conversation. Record the fresh intent so the next spawn
+		// starts from zero even though the bridge kept its session id.
+		as.SetFreshPending(true)
+		if asFile != nil {
+			if perr := asFile.Upsert(as.Entry()); perr != nil {
+				slog.Warn("chatsession: persist fresh intent after failed reset failed",
+					"as_id", as.ID, "err", perr)
+			}
+		}
+		result.Action = "in-place-reset"
+		result.Error = err
+		return result, false, err
+	}
+	result.Action = "in-place-reset"
+	// The conversation was reset in place: the fresh intent is
+	// fulfilled and must not leak into the next respawn (which would
+	// drop the session id the new conversation just got).
+	as.SetFreshPending(false)
+	// Persist after a successful kill+respawn so the registry stays in
+	// sync with the in-memory state. For in-place resets the bridge
+	// will also emit a fresh EventAgentReady which the runtime's
+	// AgentEventBus subscriber captures via PersistAgentSession; for
+	// kill+respawn the new child hasn't started yet, so this Upsert
+	// captures the new PID + cleared SessionID before any subsequent
+	// EventAgentReady arrives (PTY's new child won't emit init at all,
+	// so this is the ONLY persistence opportunity for that path).
+	if (handleChanged || wasFresh) && asFile != nil {
+		_ = asFile.Upsert(as.Entry())
+	}
+	return result, true, nil
+}
+
+// findAgentSessionByID returns the live AgentSession with the given
+// id — the chat's active pool or the global warm pool — or nil.
+func (cs *ChatSession) findAgentSessionByID(id string) *AgentSession {
+	if id == "" {
+		return nil
+	}
+	cs.mu.RLock()
+	for _, as := range cs.pool {
+		if as != nil && as.ID == id {
+			cs.mu.RUnlock()
+			return as
+		}
+	}
+	asPool := cs.asPool
+	cs.mu.RUnlock()
+	if asPool != nil {
+		return asPool.FindByID(id)
+	}
+	return nil
 }
 
 // restartAgentSession is the chat-layer fallback for bridges that

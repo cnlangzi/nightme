@@ -82,6 +82,30 @@ func (f *AgentSessionFile) Get(id string) (*AgentSessionEntry, bool) {
 	return e, ok
 }
 
+// Update applies fn to the entry with the given id and persists the
+// result.
+//
+// The entry is copied under the store's lock, so fn never mutates a
+// struct another goroutine may still be reading, and the
+// read-modify-write cannot interleave with another writer. Use it
+// instead of Get + mutate + Upsert whenever the new value depends on
+// the stored one.
+//
+// Returns an error when the id is unknown.
+func (f *AgentSessionFile) Update(id string, fn func(*AgentSessionEntry)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	e, ok := f.entries[id]
+	if !ok {
+		return fmt.Errorf("agent_sessions: unknown id %q", id)
+	}
+	updated := *e
+	fn(&updated)
+	f.entries[id] = &updated
+	return f.writeLocked()
+}
+
 // GetByChatPool returns all entries whose ChatSessionID matches.
 // Multiple matches expected (per-chat pool of AgentSessions).
 func (f *AgentSessionFile) GetByChatPool(chatSessionID string) []*AgentSessionEntry {

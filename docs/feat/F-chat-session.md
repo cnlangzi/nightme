@@ -1252,6 +1252,7 @@ oc_bbb  claude   22222  running   /code/nightme    5s ago     as-3   sess-ghi
 - **不杀进程**：PTY 模式下 claude 子进程不退出（claude 自己处理 `/clear`）；long-lived 模式下 transport 保持（pi RPC / acp session-over-transport）。
 - **不动 `AgentSession` 池身份**：ID / `(agent, cwd)` / args / CreatedAt 全部保留 —— `/use`、`/cwd` 切回老槽位时仍是同一个 AgentSession，只是底层对话状态被 reset。
 - **不动 `Events()` chan**：readPump 不需要重启，event 流继续。
+- **下一个会话一定 fresh**：`/new` 之后 agent 的下一次会话必须从零开始 —— 无论 agent 在跑、没在跑，还是中间 CLI 死了。这个意图由 AS 上的持久化标志位 `freshPending` 承载（见本文"下次必须 fresh"标志位一节），它活过 daemon 重启。
 
 ---
 
@@ -1730,6 +1731,8 @@ if ev.Kind == agent.EventAgentConnected && ev.Connected != nil && ev.Connected.S
 2. **`/new` 对 dead/detached AgentSession 清 SessionID** —— 当前 `NewActiveAgentSessions` 对 `StatusRunning` 之外的 entry **silently skip**,但 pool entry 里残留的 SessionID 会在下次 spawn 时被透传,导致 `--resume <死 id>` 试图续接一个停止的 session(违背 `/new` 的语义)。
 3. **两个命令的回复文案升级为 per-entry 列表** —— 用户从 "Killed 2 agents" 升级到 "✓ claude @ /A\n✓ codex @ /B",每条 entry 都有明确归属。
 
+`/new` 的"下次 fresh"意图由 AS 上的持久化标志位 `freshPending` 承载(见本文"下次必须 fresh"标志位一节):清 SessionID 只是其中一半 —— daemon 重启后 AS 是惰性 hydrate 的,`/new` 够不到它,只存在于 `agent_sessions.json` 的条目也要被标记。
+
 不变式（受 SPEC §1.3 约束）：
 
 - **slash command 边界**:`/close` 和 `/new` **只与 agent 进程交互**。`selectedCwd` / `selectedAgent` / `currentTurnUserMsgID` / `InputBuffer` 都不属于它们。
@@ -2063,6 +2066,7 @@ if as.Status() != StatusRunning {
     // the user's /new intent. Clear SessionID in-memory + persist
     // so the next LookupSelectedAgentSession spawns fresh.
     as.SetSessionID("")
+    as.SetFreshPending(true)
     if cs.asFile != nil {
         _ = cs.asFile.Upsert(as.Entry())
     }
@@ -2072,7 +2076,20 @@ if as.Status() != StatusRunning {
 }
 ```
 
-### 5.5 `/new` vs `/close` vs `/stop` 对比
+### 5.5 "下次必须 fresh" 标志位
+
+`sessionId` 清空不足以表达"下一次会话必须从零开始"：in-place reset 失败会把旧 id 放回去，迟到的 Ready 事件也会写回新 id，而 daemon 重启后 `/new` 够不到 AS（AS 是惰性 hydrate 的）。所以 AS 上另有一个持久化的标志位 `freshPending`，落在 `agent_sessions.json` 的同一行。
+
+| 情形 | 标志位 |
+|------|--------|
+| 目标不在运行（Detached / Exited），或只存在于 `agent_sessions.json` | 置位 |
+| 目标在运行，in-place reset 成功 | 清除 |
+| 目标在运行，bridge 返回 `ErrRestartRequired`（PTY 走 kill + 重生） | 清除 |
+| 目标在运行，reset 报其他错 | 置位（错误同时报给用户） |
+
+标志位由 `AgentSession.respawn`（唯一的 spawn 入口）消费：标志位在时，spawn 不带 resume id，并清掉 AS 存的 session id；spawn 成功后清标志位并落盘，失败则保留。只存在于文件里的目标不 hydrate 进池 —— `/new` 不扩大主动工作集。
+
+### 5.6 `/new` vs `/close` vs `/stop` 对比
 
 | 维度 | `/stop` | `/close` | `/new` |
 |------|---------|---------|--------|
@@ -2081,9 +2098,9 @@ if as.Status() != StatusRunning {
 | **是否 spawn** | ❌ 永不 spawn | ❌ 永不 spawn | ❌ 永不 spawn |
 | **InputBuffer** | ✅ 保留(用户消息) | ✅ 保留(用户消息) | ❌ 清掉(旧对话的一部分) |
 | **AgentSession pool entry** | 保留(`Handle` 还在) | 保留(`Handle` 失效,sessionID 还在) | 保留 |
-| `agent_sessions.json` | 不动 | entry 保留(下次 spawn 用 `--resume <id>` 续上) | entry.SessionID 清空(entry 保留) |
+| `agent_sessions.json` | 不动 | entry 保留(下次 spawn 用 `--resume <id>` 续上) | entry 保留;sessionId 清空 + `freshPending` 置位 |
 | `currentTurnUserMsgID` | 不动 | 不动 | 不动 |
-| **下次 spawn** | 同 AS,继续 | 同 AS ID,`--resume <id>` 续上 | fresh(无 SessionID) |
+| **下次 spawn** | 同 AS,继续 | 同 AS ID,`--resume <id>` 续上 | fresh(不带 resume id) |
 | **bridge 调用** | `as.Stop(ctx)` | `as.Close()`(graceful) | `as.New(ctx, spawner)`(in-place);dead 分支 0 bridge 调用 |
 | **强杀兜底** | N/A | bridge 内部 2s 后 SIGKILL | N/A |
 
@@ -2145,15 +2162,15 @@ Reset 2 session(s):
 ```
 Reset 3 session(s):
   ✓ claude @ /code/A — reset in-place
-  ✓ codex @ /code/B — already exited, marked fresh for next spawn
-  ✓ pi @ /code/C — already exited, marked fresh for next spawn
+  ✓ codex @ /code/B — marked fresh for next spawn
+  ✓ pi @ /code/C — marked fresh for next spawn
 ```
 
 **全部死**(纯标记 fresh):
 ```
 Marked 2 session(s) fresh for next spawn:
-  ✓ claude @ /code/A — already exited, SessionID cleared
-  ✓ codex @ /code/B — already exited, SessionID cleared
+  ✓ claude @ /code/A — marked fresh for next spawn
+  ✓ codex @ /code/B — marked fresh for next spawn
 ```
 
 **部分失败**(bridge.New 出错):
@@ -2301,7 +2318,7 @@ func buildKillHeader(killed, stale, failed int) string {
 |------|------|
 | pool 空 | `Matched 0 sessions.`(沿用 F-34) |
 | 全部 Running,bridge.New OK | `Reset N session(s):` + 每行 `✓ reset in-place` |
-| 全部 dead | `Marked N session(s) fresh for next spawn:` + 每行 `✓ already exited, SessionID cleared` |
+| 全部 dead | `Marked N session(s) fresh for next spawn:` + 每行 `✓ marked fresh for next spawn` |
 | 混合 | `Reset N session(s):` + mixed |
 | bridge.New报错 | 单行 `✗ ... — bridge reset: <error>`;其他 entry 继续 |
 | InputBuffer 已空 | `Clear()` no-op,handler 仍 assert |

@@ -1026,7 +1026,8 @@ nightme 用 Go 的 goroutine 实现并发，结构如下：
       "createdAt":                "...",
       "lastRunAt":                "...",
       "exitCode":                 null,                // 非空当 status == exited
-      "model":                    "claude-opus-4-5-20250929"  // F-45: 首 EventAgentReady 捕获
+      "model":                    "claude-opus-4-5-20250929",  // F-45: 首 EventAgentReady 捕获
+      "freshPending":             false                // true = 下一次 spawn 不得带 resume id（`/new` 的意图）
     }
   }
 }
@@ -1034,7 +1035,7 @@ nightme 用 Go 的 goroutine 实现并发，结构如下：
 
 **Schema 版本**：
 - `chat_sessions.json` 当前 schema（不含 `chatType` 字段）
-- `agent_sessions.json` 当前 schema（`sessionId` 命名，`compactionCount` 不存在）
+- `agent_sessions.json` 当前 schema（`sessionId` 命名，`compactionCount` 不存在，`freshPending` 表示"下次必须 fresh"）
 
 
 **唯一约束**：

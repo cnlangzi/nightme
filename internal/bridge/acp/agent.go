@@ -1548,8 +1548,8 @@ const probeMethod = "__nightme_probe__"
 // answer also reads the events, so a fully blocked event channel can
 // still delay it.
 //
-// cursor, copilot, opencode and mcode share this driver and inherit
-// the probe unchanged.
+// cursor, copilot, opencode, mcode and kiro share this driver and
+// inherit the probe unchanged.
 func (d *driver) Ping(ctx context.Context) error {
 	if d.rpc == nil {
 		return errors.New("acp: no rpc client")

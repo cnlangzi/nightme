@@ -126,6 +126,17 @@ func DrainSession(ctx context.Context, a *Agent, blocks []ContentBlock, sink fun
 
 // drainSessionEvents is the event loop behind DrainSession.
 //
+// SendBlocks runs on its own goroutine so the loop can read events
+// while the prompt is still in flight. ACP-family bridges block
+// SendBlocks until the turn ends; a drain that waited for the send
+// first would leave permission requests unread, and the auto-allow
+// below would never run.
+//
+// The send channel is passed as a parameter so nilling the loop's
+// copy after the send finishes does not race the goroutine. The
+// goroutine is not joined: ResumeSession's Close tears the bridge
+// down, which unblocks a still-running SendBlocks.
+//
 // A failed turn still reports the session identity it observed: the
 // process is gone, but the conversation lives on the agent's side, so
 // the session id is what lets the caller reopen that conversation
@@ -137,9 +148,8 @@ func drainSessionEvents(ctx context.Context, a *Agent, blocks []ContentBlock, si
 	readySeen := false
 	var streamed []string
 
-	if err := a.SendBlocks(ctx, blocks); err != nil {
-		return failedTurn(sessionID, model), fmt.Errorf("agent %s: send: %w", name, err)
-	}
+	sendCh := make(chan error, 1)
+	go func(ch chan error) { ch <- a.SendBlocks(ctx, blocks) }(sendCh)
 
 	for {
 		select {
@@ -174,8 +184,12 @@ func drainSessionEvents(ctx context.Context, a *Agent, blocks []ContentBlock, si
 				streamed = append(streamed, ev.Text)
 			case EventAgentPermission:
 				if err := autoAllowSessionPermission(a, ev); err != nil {
-					slog.Debug("agent: session auto-allow permission failed",
-						"agent", name, "err", err)
+					reqID := ""
+					if ev.Permission != nil {
+						reqID = ev.Permission.RequestID
+					}
+					slog.Warn("agent: session auto-allow permission failed",
+						"agent", name, "request_id", reqID, "err", err)
 				}
 			case EventAgentResult:
 				if ev.Result == nil {
@@ -214,6 +228,11 @@ func drainSessionEvents(ctx context.Context, a *Agent, blocks []ContentBlock, si
 				return failedTurn(sessionID, model), fmt.Errorf(
 					"agent %s: error event with nil payload%s",
 					name, sessionAuditFields(sessionID, model))
+			}
+		case err := <-sendCh:
+			sendCh = nil
+			if err != nil {
+				return failedTurn(sessionID, model), fmt.Errorf("agent %s: send: %w", name, err)
 			}
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.Canceled) {

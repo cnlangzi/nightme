@@ -9,7 +9,10 @@
 //   - the spawn recipe: `kiro-cli acp --agent-engine v3`,
 //   - the notification-shaped session/cancel the v3 engine accepts,
 //   - the DSML filter that keeps the deepseek models' tool-call
-//     markup out of the user's reply.
+//     markup out of the user's reply,
+//   - the full-access posture: the session config option autopilot
+//     is set to on once the session is open. v3 has no spawn-time
+//     approval flag, and the bridge does not write ~/.kiro/.
 //
 // The bridge injects nothing else: no model, no provider, no
 // credentials, no configuration file. Kiro picks its own model and

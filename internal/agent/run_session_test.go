@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // This file covers the shared session one-shot helper
@@ -29,46 +32,122 @@ type sessionFakeDriver struct {
 
 	sendErr error
 
-	mu     sync.Mutex
-	sent   []ContentBlock
-	closed atomic.Bool
+	// gate, when set, holds SendBlocks until the gate is closed,
+	// the context ends, or Close unblocks it. Events from script
+	// are emitted before the wait so the drain can read them
+	// while the send is still in flight.
+	gate chan struct{}
+
+	// sendReturned is closed when SendBlocks returns.
+	sendReturned chan struct{}
+
+	// afterGate is emitted after the gate opens, before SendBlocks
+	// returns. Used when the terminator must wait for the send.
+	afterGate []AgentEvent
+
+	// holdStream leaves the event channel open after the script.
+	holdStream bool
+
+	// permErr, when set, is returned by SendPermission.
+	permErr error
+
+	mu           sync.Mutex
+	sent         []ContentBlock
+	closed       atomic.Bool
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	gateOnce     sync.Once
+	returnedOnce sync.Once
+	streamOnce   sync.Once
 }
 
 func newSessionFakeDriver(script func(blocks []ContentBlock) []AgentEvent) *sessionFakeDriver {
 	return &sessionFakeDriver{
-		events: make(chan AgentEvent, 16),
-		perm:   make(chan string, 4),
-		script: script,
+		events:   make(chan AgentEvent, 16),
+		perm:     make(chan string, 4),
+		script:   script,
+		closedCh: make(chan struct{}),
 	}
 }
 
-func (d *sessionFakeDriver) SendBlocks(_ context.Context, blocks []ContentBlock) error {
-	if d.sendErr != nil {
+func (d *sessionFakeDriver) SendBlocks(ctx context.Context, blocks []ContentBlock) error {
+	defer d.markSendReturned()
+	if d.sendErr != nil && d.gate == nil {
 		return d.sendErr
 	}
 	d.mu.Lock()
 	d.sent = append(d.sent, blocks...)
 	d.mu.Unlock()
-	go func() {
-		for _, ev := range d.script(blocks) {
-			d.events <- ev
+	if d.script != nil {
+		go d.emit(d.script(blocks), !d.holdStream && len(d.afterGate) == 0)
+	} else if !d.holdStream && d.gate == nil && len(d.afterGate) == 0 {
+		d.closeStream()
+	}
+	if d.gate != nil {
+		select {
+		case <-d.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-d.closedCh:
+			return errors.New("driver closed")
 		}
-		close(d.events)
-	}()
-	return nil
+	}
+	if len(d.afterGate) > 0 {
+		d.emit(d.afterGate, !d.holdStream)
+	}
+	return d.sendErr
+}
+
+func (d *sessionFakeDriver) emit(events []AgentEvent, closeAfter bool) {
+	for _, ev := range events {
+		select {
+		case d.events <- ev:
+		case <-d.closedCh:
+			return
+		}
+	}
+	if closeAfter {
+		d.closeStream()
+	}
+}
+
+func (d *sessionFakeDriver) closeStream() {
+	d.streamOnce.Do(func() { close(d.events) })
+}
+
+func (d *sessionFakeDriver) markSendReturned() {
+	if d.sendReturned == nil {
+		return
+	}
+	d.returnedOnce.Do(func() { close(d.sendReturned) })
+}
+
+func (d *sessionFakeDriver) openGate() {
+	if d.gate == nil {
+		return
+	}
+	d.gateOnce.Do(func() { close(d.gate) })
 }
 
 func (d *sessionFakeDriver) SendPermission(resp string) error {
+	if d.permErr != nil {
+		return d.permErr
+	}
 	select {
 	case d.perm <- resp:
 	default:
 	}
+	d.openGate()
 	return nil
 }
 
 func (d *sessionFakeDriver) Reset(context.Context) error { return nil }
-func (d *sessionFakeDriver) Close() error                { d.closed.Store(true); return nil }
-func (d *sessionFakeDriver) Stop(context.Context) error  { return ErrNotSupported }
+func (d *sessionFakeDriver) Close() error {
+	d.closed.Store(true)
+	d.closeOnce.Do(func() { close(d.closedCh) })
+	return nil
+}
+func (d *sessionFakeDriver) Stop(context.Context) error { return ErrNotSupported }
 func (d *sessionFakeDriver) Keepalive(context.Context, func(context.Context) error) error {
 	return nil
 }
@@ -685,5 +764,416 @@ func TestRunSession_ResultTextAlreadyStreamed(t *testing.T) {
 	}
 	if res.Text != "the findings" {
 		t.Errorf("Text = %q, want %q (the reply must not be counted twice)", res.Text, "the findings")
+	}
+}
+
+// waitSendReturned waits until the fake's SendBlocks has returned.
+func waitSendReturned(t *testing.T, d *sessionFakeDriver) {
+	t.Helper()
+	if d.sendReturned == nil {
+		t.Fatal("sendReturned is nil")
+	}
+	select {
+	case <-d.sendReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SendBlocks did not return")
+	}
+}
+
+func runFakeSession(t *testing.T, d *sessionFakeDriver, ctx context.Context, sink func(AgentEvent)) (RunResult, error) {
+	t.Helper()
+	s := &sessionFakeStarter{name: "fake", newDriver: func(StartConfig) *sessionFakeDriver { return d }}
+	var opts []RunOnceOption
+	if sink != nil {
+		opts = append(opts, WithEventSink(sink))
+	}
+	return RunSession(ctx, s, StartConfig{Workspace: "/ws"},
+		[]ContentBlock{{Type: ContentText, Text: "question"}}, opts...)
+}
+
+// TestDrainSession_PermissionUnblocksBlockingSend: a SendBlocks that
+// waits for the approval to be answered still finishes the turn,
+// and text / tool events reach the sink before the send returns.
+func TestDrainSession_PermissionUnblocksBlockingSend(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-block", "model-x"),
+			{Kind: EventAgentText, Text: "working"},
+			{Kind: EventAgentToolStart, ToolStart: &AgentToolStartEvent{ID: "t1", Name: "Bash"}},
+			{
+				Kind: EventAgentPermission,
+				Permission: &AgentPermissionRequest{
+					RequestID: "acp:1",
+					Tool:      "Bash",
+					Options:   []string{"Allow once", "Reject"},
+					OptionIDs: []string{"allow-once", "reject"},
+				},
+			},
+		}
+	})
+	d.gate = make(chan struct{})
+	d.sendReturned = make(chan struct{})
+	d.holdStream = true
+	d.afterGate = []AgentEvent{{Kind: EventAgentResult, Result: &AgentResultEvent{Text: "done"}}}
+
+	var mu sync.Mutex
+	var sawText, sawTool, sendAlreadyReturned bool
+	res, err := runFakeSession(t, d, context.Background(), func(ev AgentEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Kind != EventAgentText && ev.Kind != EventAgentToolStart {
+			return
+		}
+		select {
+		case <-d.sendReturned:
+			sendAlreadyReturned = true
+		default:
+		}
+		if ev.Kind == EventAgentText {
+			sawText = true
+		}
+		if ev.Kind == EventAgentToolStart {
+			sawTool = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	if res.Text != "working\ndone" && res.Text != "done" && !strings.Contains(res.Text, "done") {
+		t.Errorf("Text = %q, want the finished reply", res.Text)
+	}
+	select {
+	case resp := <-d.perm:
+		if resp != "allow-once" {
+			t.Errorf("permission response = %q, want allow-once", resp)
+		}
+	default:
+		t.Error("permission was never answered")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawText || !sawTool {
+		t.Errorf("sink saw text=%v tool=%v, want both during the turn", sawText, sawTool)
+	}
+	if sendAlreadyReturned {
+		t.Error("text/tool events reached the sink only after SendBlocks returned")
+	}
+}
+
+// TestRunSession_AutoAllowsPermissionEmptyOptionID: an empty first
+// option id falls back to the first option label.
+func TestRunSession_AutoAllowsPermissionEmptyOptionID(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-5", "model-v"),
+			{
+				Kind: EventAgentPermission,
+				Permission: &AgentPermissionRequest{
+					Tool:      "Bash",
+					Options:   []string{"Allow once", "Reject"},
+					OptionIDs: []string{"", "reject"},
+				},
+			},
+			{Kind: EventAgentResult, Result: &AgentResultEvent{Text: "after approval"}},
+		}
+	})
+	if _, err := runFakeSession(t, d, context.Background(), nil); err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	select {
+	case resp := <-d.perm:
+		if resp != "Allow once" {
+			t.Errorf("permission response = %q, want %q", resp, "Allow once")
+		}
+	default:
+		t.Error("permission was never answered")
+	}
+}
+
+// TestDrainSession_StreamClosedWhileSendInFlight: the event stream
+// closing while SendBlocks is still in flight ends the drain with
+// the stream-closed error, and the send goroutine still exits.
+func TestDrainSession_StreamClosedWhileSendInFlight(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-close", "model-x"),
+			{Kind: EventAgentText, Text: "half"},
+		}
+	})
+	d.gate = make(chan struct{})
+	d.sendReturned = make(chan struct{})
+
+	_, err := runFakeSession(t, d, context.Background(), nil)
+	if err == nil {
+		t.Fatal("RunSession should error when the stream closes without a terminator")
+	}
+	if !strings.Contains(err.Error(), "event stream closed before the turn ended") {
+		t.Errorf("err = %v, want 'event stream closed before the turn ended'", err)
+	}
+	waitSendReturned(t, d)
+}
+
+// TestDrainSession_TerminatorWhileSendInFlight: a terminator ends
+// the drain without waiting for SendBlocks; the abandoned send
+// exits once the context ends.
+func TestDrainSession_TerminatorWhileSendInFlight(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-term", "model-x"),
+			{Kind: EventAgentResult, Result: &AgentResultEvent{Text: "done"}},
+		}
+	})
+	d.gate = make(chan struct{})
+	d.sendReturned = make(chan struct{})
+	d.holdStream = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	res, err := runFakeSession(t, d, ctx, nil)
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	if res.Text != "done" {
+		t.Errorf("Text = %q, want done", res.Text)
+	}
+	cancel()
+	waitSendReturned(t, d)
+}
+
+// TestDrainSession_SendFailureKeepsReadySessionID: a send error
+// still reports the session id observed on the Ready event.
+func TestDrainSession_SendFailureKeepsReadySessionID(t *testing.T) {
+	readySeen := make(chan struct{})
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{sessionReadyEvent("sess-ready", "model-x")}
+	})
+	d.gate = make(chan struct{})
+	d.sendReturned = make(chan struct{})
+	d.holdStream = true
+	d.sendErr = errors.New("broken pipe")
+
+	s := &sessionFakeStarter{name: "fake", newDriver: func(StartConfig) *sessionFakeDriver { return d }}
+	done := make(chan struct{})
+	var res RunResult
+	var err error
+	go func() {
+		defer close(done)
+		res, err = RunSession(context.Background(), s, StartConfig{Workspace: "/ws"},
+			[]ContentBlock{{Type: ContentText, Text: "question"}},
+			WithEventSink(func(ev AgentEvent) {
+				if ev.Kind == EventAgentReady {
+					close(readySeen)
+				}
+			}))
+	}()
+	select {
+	case <-readySeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ready never reached the sink")
+	}
+	d.openGate()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunSession hung after SendBlocks failed")
+	}
+	if err == nil {
+		t.Fatal("RunSession should error when SendBlocks fails")
+	}
+	if !errors.Is(err, d.sendErr) {
+		t.Errorf("err = %v, want wrap of %v", err, d.sendErr)
+	}
+	if !strings.Contains(err.Error(), "agent fake: send:") {
+		t.Errorf("err = %v, want 'agent fake: send:'", err)
+	}
+	if res.SessionID != "sess-ready" {
+		t.Errorf("SessionID = %q, want sess-ready", res.SessionID)
+	}
+}
+
+// TestDrainSession_SendFailureWithEventsDoesNotHang: a send error
+// that races events still returns without hanging.
+func TestDrainSession_SendFailureWithEventsDoesNotHang(t *testing.T) {
+	boom := errors.New("broken pipe")
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-race", "model-x"),
+			{Kind: EventAgentText, Text: "partial"},
+		}
+	})
+	d.holdStream = true
+	d.sendErr = boom
+	d.gate = make(chan struct{})
+	close(d.gate)
+	d.sendReturned = make(chan struct{})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := runFakeSession(t, d, context.Background(), nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("RunSession should error")
+		}
+		if !errors.Is(err, boom) && !strings.Contains(err.Error(), "event stream closed before the turn ended") {
+			t.Errorf("err = %v, want the send error or a closed stream", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunSession hung")
+	}
+}
+
+// TestDrainSession_CancelledBeforeDrain: a context cancelled before
+// the drain starts returns the context error and leaves no send
+// goroutine behind.
+func TestDrainSession_CancelledBeforeDrain(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{{Kind: EventAgentText, Text: "waiting"}}
+	})
+	d.gate = make(chan struct{})
+	d.sendReturned = make(chan struct{})
+	d.holdStream = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := runFakeSession(t, d, ctx, nil)
+	if err == nil {
+		t.Fatal("RunSession should error when the context is cancelled")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want wrap of context.Canceled", err)
+	}
+	waitSendReturned(t, d)
+}
+
+// TestDrainSession_SendOKWithoutTerminatorHitsDeadline: SendBlocks
+// returning nil does not end the turn; a missing terminator waits
+// for the context deadline.
+func TestDrainSession_SendOKWithoutTerminatorHitsDeadline(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-deadline", "model-x"),
+			{Kind: EventAgentText, Text: "still going"},
+		}
+	})
+	d.holdStream = true
+	d.sendReturned = make(chan struct{})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := runFakeSession(t, d, ctx, nil)
+	if err == nil {
+		t.Fatal("RunSession should error when the deadline passes")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want wrap of context.DeadlineExceeded", err)
+	}
+}
+
+// TestRunSession_NilPermissionDoesNotPanic: a permission event with
+// no payload is ignored and the turn still finishes.
+func TestRunSession_NilPermissionDoesNotPanic(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-nil", "model-x"),
+			{Kind: EventAgentPermission},
+			{Kind: EventAgentResult, Result: &AgentResultEvent{Text: "ok"}},
+		}
+	})
+	res, err := runFakeSession(t, d, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	if res.Text != "ok" {
+		t.Errorf("Text = %q, want ok", res.Text)
+	}
+	select {
+	case resp := <-d.perm:
+		t.Errorf("nil permission was answered with %q", resp)
+	default:
+	}
+}
+
+// TestRunSession_AutoAllowsEveryPermission: each permission request
+// in the turn is answered with its own first option.
+func TestRunSession_AutoAllowsEveryPermission(t *testing.T) {
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-multi", "model-x"),
+			{
+				Kind: EventAgentPermission,
+				Permission: &AgentPermissionRequest{
+					Options:   []string{"Allow once"},
+					OptionIDs: []string{"allow-once"},
+				},
+			},
+			{
+				Kind: EventAgentPermission,
+				Permission: &AgentPermissionRequest{
+					Options:   []string{"Allow always"},
+					OptionIDs: []string{"allow-always"},
+				},
+			},
+			{Kind: EventAgentResult, Result: &AgentResultEvent{Text: "ok"}},
+		}
+	})
+	if _, err := runFakeSession(t, d, context.Background(), nil); err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	got := make([]string, 0, 2)
+	for i := 0; i < 2; i++ {
+		select {
+		case resp := <-d.perm:
+			got = append(got, resp)
+		case <-time.After(time.Second):
+			t.Fatalf("got %d permission answers, want 2", len(got))
+		}
+	}
+	if got[0] != "allow-once" || got[1] != "allow-always" {
+		t.Errorf("answers = %v, want [allow-once allow-always]", got)
+	}
+}
+
+// TestDrainSession_AutoAllowFailureDoesNotAbortTurn: a rejected
+// auto-allow is logged at Warn and the turn still finishes.
+func TestDrainSession_AutoAllowFailureDoesNotAbortTurn(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	d := newSessionFakeDriver(func([]ContentBlock) []AgentEvent {
+		return []AgentEvent{
+			sessionReadyEvent("sess-warn", "model-x"),
+			{
+				Kind: EventAgentPermission,
+				Permission: &AgentPermissionRequest{
+					RequestID: "acp:9",
+					Options:   []string{"Allow once"},
+				},
+			},
+			{Kind: EventAgentResult, Result: &AgentResultEvent{Text: "ok"}},
+		}
+	})
+	d.permErr = errors.New("bridge refused")
+
+	res, err := runFakeSession(t, d, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("RunSession: %v", err)
+	}
+	if res.Text != "ok" {
+		t.Errorf("Text = %q, want ok", res.Text)
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "level=WARN") {
+		t.Errorf("logs = %q, want a Warn record", logs)
+	}
+	if !strings.Contains(logs, "agent=fake") {
+		t.Errorf("logs = %q, want the agent name", logs)
+	}
+	if !strings.Contains(logs, "request_id=acp:9") {
+		t.Errorf("logs = %q, want the request id", logs)
 	}
 }

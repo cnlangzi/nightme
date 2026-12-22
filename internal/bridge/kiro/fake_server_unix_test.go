@@ -307,8 +307,11 @@ func sentChunks(t *testing.T, logPath string) []string {
 // TestKiro_PermissionOptionsMapToKiroIds: kiro names every option
 // twice — the optionId is the answer it wants back, the name is the
 // label a human reads. The bridge has to carry both.
+//
+// MOCK_ASK forces the permission request: with autopilot on the
+// mock does not ask, and this test is about the option mapping.
 func TestKiro_PermissionOptionsMapToKiroIds(t *testing.T) {
-	a, logPath := newFakeSession(t)
+	a, logPath := newFakeSessionEnv(t, []string{"NIGHTME_KIRO_MOCK_ASK=1"})
 
 	cancel, done := startTurn(t, a)
 	defer finishTurn(t, cancel, done)
@@ -344,7 +347,7 @@ func TestKiro_PermissionOptionsMapToKiroIds(t *testing.T) {
 // bridge's SIGINT fallback does not recognise. The bridge therefore
 // sends the cancel as a notification — a frame with no id.
 func TestKiro_StopSendsCancelAsNotification(t *testing.T) {
-	a, logPath := newFakeSession(t)
+	a, logPath := newFakeSessionEnv(t, []string{"NIGHTME_KIRO_MOCK_ASK=1"})
 
 	cancel, done := startTurn(t, a)
 	defer finishTurn(t, cancel, done)
@@ -378,4 +381,228 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// wireFrames returns the JSON-RPC frames the mock received.
+func wireFrames(t *testing.T, logPath string) []map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read the mock's wire log: %v", err)
+	}
+	var frames []map[string]any
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var frame map[string]any
+		if json.Unmarshal([]byte(line), &frame) != nil {
+			continue
+		}
+		if _, ok := frame["method"]; ok {
+			frames = append(frames, frame)
+		}
+	}
+	return frames
+}
+
+func countMethod(frames []map[string]any, method string) int {
+	n := 0
+	for _, frame := range frames {
+		if frame["method"] == method {
+			n++
+		}
+	}
+	return n
+}
+
+func firstMethodIndex(frames []map[string]any, method string) int {
+	for i, frame := range frames {
+		if frame["method"] == method {
+			return i
+		}
+	}
+	return -1
+}
+
+func mockStarter(t *testing.T) (*Starter, string) {
+	t.Helper()
+	script, err := filepath.Abs(mockScript)
+	if err != nil {
+		t.Fatalf("resolve mock script %q: %v", mockScript, err)
+	}
+	if _, err := os.Stat(script); err != nil {
+		t.Skipf("kiro ACP mock not present at %s: %v", script, err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not on PATH: %v", err)
+	}
+	logPath := filepath.Join(t.TempDir(), "wire.log")
+	return NewStarter("kiro", python, []string{script}), logPath
+}
+
+// TestKiro_AutopilotWritePrecedesPrompt: opening a session writes
+// autopilot=on, and that write lands before the first prompt.
+func TestKiro_AutopilotWritePrecedesPrompt(t *testing.T) {
+	a, logPath := newFakeSession(t)
+
+	cancel, done := startTurn(t, a)
+	defer finishTurn(t, cancel, done)
+	collectTurn(t, a, time.Now().Add(45*time.Second), nil)
+
+	frames := wireFrames(t, logPath)
+	setAt := firstMethodIndex(frames, "session/set_config_option")
+	promptAt := firstMethodIndex(frames, "session/prompt")
+	if setAt < 0 {
+		t.Fatal("the mock never saw session/set_config_option")
+	}
+	if promptAt < 0 {
+		t.Fatal("the mock never saw session/prompt")
+	}
+	if setAt > promptAt {
+		t.Errorf("set_config_option at %d, prompt at %d, want the write first", setAt, promptAt)
+	}
+	params, _ := frames[setAt]["params"].(map[string]any)
+	if params["configId"] != "autopilot" {
+		t.Errorf("configId = %v, want autopilot", params["configId"])
+	}
+	if params["value"] != "on" {
+		t.Errorf("value = %v, want on", params["value"])
+	}
+}
+
+// TestKiro_AutopilotRejectStillOpensSession: a rejected autopilot
+// write is a soft failure — the session still opens, the turn still
+// finishes, and a warn is logged.
+func TestKiro_AutopilotRejectStillOpensSession(t *testing.T) {
+	s, logPath := mockStarter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	res, err := s.RunOnce(ctx, agent.StartConfig{
+		Workspace: t.TempDir(),
+		Env: []string{
+			mockLogEnv + "=" + logPath,
+			"NIGHTME_KIRO_MOCK_REJECT_AUTOPILOT=1",
+		},
+	}, []agent.ContentBlock{{Type: agent.ContentText, Text: "create the file"}})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if !strings.Contains(res.Text, "create the file") {
+		t.Errorf("Text = %q, want the mock reply", res.Text)
+	}
+}
+
+// TestKiro_AutopilotReadbackMismatchWarns: a write that succeeds
+// but whose refreshed currentValue is not on is logged.
+func TestKiro_AutopilotReadbackMismatchWarns(t *testing.T) {
+	a, _ := newFakeSessionEnv(t, []string{"NIGHTME_KIRO_MOCK_STALE_AUTOPILOT=1"})
+	if a == nil {
+		t.Fatal("session did not open after a mismatched autopilot read-back")
+	}
+}
+
+// TestKiro_LoadRewritesAutopilot: reopening a session via
+// session/load writes autopilot again.
+func TestKiro_LoadRewritesAutopilot(t *testing.T) {
+	s, logPath := mockStarter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	env := []string{mockLogEnv + "=" + logPath}
+
+	first, err := s.Start(ctx, agent.StartConfig{Workspace: t.TempDir(), Env: env})
+	if err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	sessionID := ""
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && sessionID == "" {
+		select {
+		case ev, ok := <-first.Events():
+			if !ok {
+				break
+			}
+			if ev.SessionID != "" {
+				sessionID = ev.SessionID
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	_ = first.Close()
+	if sessionID == "" {
+		t.Fatal("first session id is empty")
+	}
+
+	second, err := s.Start(ctx, agent.StartConfig{
+		Workspace: t.TempDir(),
+		SessionID: sessionID,
+		Env:       env,
+	})
+	if err != nil {
+		t.Fatalf("load Start: %v", err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+
+	frames := wireFrames(t, logPath)
+	if countMethod(frames, "session/load") == 0 {
+		t.Fatal("the mock never saw session/load")
+	}
+	if got := countMethod(frames, "session/set_config_option"); got < 2 {
+		t.Errorf("autopilot writes = %d, want 2 (new + load)", got)
+	}
+}
+
+// TestKiro_AutopilotOnAsksNoPermission: with autopilot on, a
+// one-shot turn finishes without a permission request.
+func TestKiro_AutopilotOnAsksNoPermission(t *testing.T) {
+	s, logPath := mockStarter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	var sawPerm bool
+	res, err := s.RunOnce(ctx, agent.StartConfig{
+		Workspace: t.TempDir(),
+		Env:       []string{mockLogEnv + "=" + logPath},
+	}, []agent.ContentBlock{{Type: agent.ContentText, Text: "create the file"}},
+		agent.WithEventSink(func(ev agent.AgentEvent) {
+			if ev.Kind == agent.EventAgentPermission {
+				sawPerm = true
+			}
+		}))
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if sawPerm {
+		t.Error("autopilot=on still asked for permission")
+	}
+	if !strings.Contains(res.Text, "create the file") {
+		t.Errorf("Text = %q, want the mock reply", res.Text)
+	}
+}
+
+// TestKiro_OneShotAutoAllowsWhenMockStillAsks: if the agent asks
+// despite autopilot, the one-shot drain answers accept and the
+// turn finishes — the live hang this change is for.
+func TestKiro_OneShotAutoAllowsWhenMockStillAsks(t *testing.T) {
+	s, logPath := mockStarter(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	res, err := s.RunOnce(ctx, agent.StartConfig{
+		Workspace: t.TempDir(),
+		Env: []string{
+			mockLogEnv + "=" + logPath,
+			"NIGHTME_KIRO_MOCK_ASK=1",
+		},
+	}, []agent.ContentBlock{{Type: agent.ContentText, Text: "create the file"}})
+	if err != nil {
+		t.Fatalf("RunOnce: %v", err)
+	}
+	if !strings.Contains(res.Text, "create the file") {
+		t.Errorf("Text = %q, want the mock reply", res.Text)
+	}
+	waitForLog(t, logPath, `"optionId":"accept"`, time.Now().Add(20*time.Second))
 }

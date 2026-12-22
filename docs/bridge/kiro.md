@@ -31,7 +31,7 @@ Options:
   -v, --verbose...
 ```
 
-v3 引擎的 wire 符合 ACP spec，因此 nightme 侧的协议层**不需要新写** —— 直接复用 `internal/bridge/acp` 的通用 client 端，`internal/bridge/kiro` 只提供 spawn recipe 与两处 agent 特有的行为（见「实现方案」）。
+v3 引擎的 wire 符合 ACP spec，因此 nightme 侧的协议层**不需要新写** —— 直接复用 `internal/bridge/acp` 的通用 client 端，`internal/bridge/kiro` 只提供 spawn recipe 与 agent 特有的行为（见「实现方案」）。
 
 nightme **只传** `--agent-engine v3`：
 
@@ -54,7 +54,7 @@ internal/bridge/
 └── opencode/      # 走 acp/ 的 CLI 包装层（spawn recipe）
 ```
 
-kiro 与 copilot / cursor / mcode / opencode 同属 acp 系：协议处理全部由 generic fallback 负责，包装层只提供 spawn recipe 与自身特有的两处行为。
+kiro 与 copilot / cursor / mcode / opencode 同属 acp 系：协议处理全部由 generic fallback 负责，包装层只提供 spawn recipe 与自身特有的行为。
 
 ### 1.3 安装与版本约束
 
@@ -67,16 +67,14 @@ kiro 与 copilot / cursor / mcode / opencode 同属 acp 系：协议处理全部
 
 ### 1.4 权限姿态
 
-v3 引擎在 ACP 这条路上**没有**自动放行开关：`--trust-all-tools` 与 v3 互斥，CLI 直接拒启。所以每个写操作都走标准 ACP `session/request_permission`，聊天里渲染审批卡。
-
-是否发审批卡由用户自己的 kiro 配置决定 —— session 的 `autopilot` 配置项有两个取值：
+v3 引擎在 ACP 这条路上**没有**自动放行开关：`--trust-all-tools` 与 v3 互斥，CLI 直接拒启。审批是否发出由 session 配置项 `autopilot` 决定：
 
 | 值 | 行为 |
 |---|---|
 | `on` | Agent 直接执行工具，不询问 |
 | `off` | 文件改动前询问，走 `session/request_permission` |
 
-nightme **不写** `~/.kiro/`，**不设置** `autopilot`：用户的配置就是配置（见「注册与配置」）。
+bridge 在 session 打开后发 `session/set_config_option`，把 `autopilot` 写成 `on`。这与 mcode 把 `permissionMode` 写成 `bypassPermissions` 同型：协议请求，不写用户的 `~/.kiro/`。写入失败是软失败：session 落到用户自己的姿态上，agent 仍会问权限；无人值守的一次性路径由共享 drain 应答第一个 option。
 
 ---
 
@@ -185,7 +183,7 @@ kiro 还发大量 `_kiro/*` 通知（`_kiro/mcp/status`、`_kiro/memory/syncStat
 
 nightme 的应答体 `{"outcome":{"outcome":"selected","optionId":…}}` 与 kiro 匹配。
 
-点 "Always allow" 时信任决定由 **kiro 自己**写进 `~/.kiro/settings/permissions.yaml`，不是 nightme 写。
+点 "Always allow" 时信任决定由 **kiro 自己**写进 `~/.kiro/settings/permissions.yaml`，不是 nightme 写。session 处于 `autopilot=on` 时这一帧不会出现。
 
 ### 2.6 `session/resume`
 
@@ -243,6 +241,17 @@ kiro 不发 `usage_update`。用量在 `session_info_update` 的 `_meta.kiro` �
 
 一个 kiro ACP 进程接受一个 client 连接，与 nightme 每 session 一进程的模型一致。
 
+### 2.12 `session/set_config_option`
+
+通用 acp 层已实现该调用：参数是 `{sessionId, configId, value}`（server 对 `optionId` 回 -32602 Invalid params），单次往返超时 15s，响应带着刷新后的 `configOptions` 列表。
+
+kiro 的 full access 写入是：
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"session/set_config_option",
+ "params":{"sessionId":"sess_…","configId":"autopilot","value":"on"}}
+```
+
 ---
 
 ## 3. 实现方案
@@ -251,9 +260,11 @@ kiro 不发 `usage_update`。用量在 `session_info_update` 的 `_meta.kiro` �
 
 ```
 internal/bridge/kiro/
-├── kiro.go        # 包注释、DefaultACPArgs、DSML 过滤器 + 过滤器安装
+├── kiro.go        # 包注释、DefaultACPArgs、DSML 过滤器
+├── permission.go  # autopilot=on 的 full access 写入
 ├── starter.go     # Starter（Info / Detect / Init / Command / Start / RunOnce / Review）
 ├── kiro_test.go   # DSML 过滤器的单元测试
+├── permission_test.go  # autopilot=on 写入、软失败、回读校验
 ├── starter_test.go
 ├── fake_server_unix_test.go   # fake ACP server 行为测试
 └── kiro_real_unix_test.go     # opt-in 真实二进制探针（NIGHTME_REAL_KIRO=1）
@@ -307,7 +318,7 @@ func (s *Starter) acpStarter() *acp.Starter {
 		acp.WithCancelAsNotification(),
 		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
 			d.SetTextFilter(newDSMLFilter().filter)
-			return nil
+			return applyFullAccess(d)
 		}),
 	)
 }
@@ -327,6 +338,12 @@ func (s *Starter) acpStarter() *acp.Starter {
 
 过滤器按会话工作，不跨块记忆状态以外的任何东西。
 
+### 3.5 full access — `autopilot=on`
+
+session hook 在装过滤器之后调用 `applyFullAccess`：发 `session/set_config_option`，`configId="autopilot"`、`value="on"`。hook 在 `bindSession` 里触发，覆盖 `session/new`、`session/load`、`session/resume`，因此 `Start`、`RunOnce`、`Review` 都在第一个 prompt 之前拿到这个姿态。session 被 load 重开时写入再执行一次。
+
+写入成功后从返回的刷新列表读回 `autopilot` 的 `currentValue`；不是 `on` 就记一条 warn。写入被 server 拒绝或写不进去时记一条 warn 并继续，session 落到用户自己的姿态上。
+
 ---
 
 ## 4. 差异清单（与通用 ACP 层的差异）
@@ -339,6 +356,7 @@ func (s *Starter) acpStarter() *acp.Starter {
 | usage | `usage_update` 或 prompt 响应；token 计数 | **credits**，只在 `session_info_update._meta.kiro` 里；不映射成 token 数 |
 | vendor 扩展 | 走 generic fallback | `_kiro/*` 通知（无 `id`）被静默忽略；`available_commands_update` 也被忽略 |
 | 正文 | 原样进缓冲 | deepseek 系的 DSML 块在进缓冲前被截掉（`SetTextFilter` 扩展点）；标记跨 chunk 切开时扣住前缀、下一块再判 |
+| 权限模式 | 无（由各 CLI 的 spawn flag 承担） | `session/set_config_option{configId: "autopilot", value: "on"}`；v3 无 spawn flag；写入失败软降级 |
 
 ---
 
@@ -391,6 +409,8 @@ Not logged in. Set the KIRO_API_KEY environment variable or run `kiro-cli login`
 | `cfg.SessionID` 非空 | 通用 driver 走 `session/load`（kiro 无 `session/resume`）；load 失败返回 `agent.ErrResumeUnhealthy`，**不静默开新会话** |
 | `session/load` 的历史回放 | 回放帧先于 load 响应到达 → 被 `loadingSession` 抑制机制吃掉，聊天层看不到重复消息 |
 | `/stop` 中断进行中的回合 | `session/cancel` 以通知形态发出 → kiro 让回合以 `stopReason:"cancelled"` 收尾 → 通用 driver 发 `EventAgentError`（沿用既有 ACP 语义） |
+| `autopilot` 写入被拒绝或写不进去 | 软失败：记一条 warn，session 照常打开；agent 若仍问权限，聊天路径渲染审批卡，一次性路径由共享 drain 应答第一个 option |
+| `autopilot` 写入成功但回读 `currentValue` 不是 `on` | 记一条 warn（姿态可能没生效） |
 | 用户回答审批卡 | 通用 driver 回 `{"outcome":{"outcome":"selected","optionId":"<optionId>"}}`；optionId 不在选项里也照发（拒绝应答会让 agent 一直挂起），并记一条 warn |
 | 回合被内容过滤拒绝 | kiro 回 `stopReason: "refusal"` → 通用 driver 发 `EventAgentError`（沿用既有语义） |
 | kiro 只报 credits 不报 token | 聊天 footer 不显示 token 用量；只显示 model |
@@ -417,8 +437,9 @@ nightme 的策略是"默认关闭：每个 bridge 知道自家 CLI 的遥测 kno
 |---|---|---|
 | Starter 表面 | `internal/bridge/kiro/starter_test.go` | Info / Detect / Init / Command / Start 需要 workspace / argv 钉住 v3 引擎 |
 | DSML 过滤器 | `internal/bridge/kiro/kiro_test.go` | 标记码点、散文保留、纯标记块丢弃、无标记原样放行、流式分块形态 |
+| full access 写入 | `internal/bridge/kiro/permission_test.go` | `autopilot=on`、写入被拒软失败、回读不符 warn |
 | 正文过滤扩展点 | `internal/bridge/acp/text_filter_test.go` | 装上过滤器后标记不进 `textBuf` / `turnText`；不装过滤器时行为不变；思维流不过滤 |
-| fake ACP server | `internal/bridge/kiro/fake_server_unix_test.go` | 完整 spawn → handshake → prompt → 权限 → cancel 路径：DSML 剥离后投递到事件通道、标记跨 chunk 切开时同样被剥掉、审批 optionId/name 映射、`Stop()` 发出无 `id` 的 `session/cancel` 通知 |
+| fake ACP server | `internal/bridge/kiro/fake_server_unix_test.go` | 完整 spawn → handshake → prompt → cancel 路径：DSML 剥离、`autopilot=on` 写入排在 prompt 之前、写入被拒仍能跑完、load 路径重写一次、autopilot 生效时不问权限、mock 仍问时一次性 drain 应答 `accept`、审批 optionId/name 映射（`NIGHTME_KIRO_MOCK_ASK=1`）、`Stop()` 发出无 `id` 的 `session/cancel` 通知 |
 | 真实二进制 | `internal/bridge/kiro/kiro_real_unix_test.go` | opt-in（`NIGHTME_REAL_KIRO=1`）：liveness probe + 裸 stdio 握手探针 |
 
 fake ACP server 是 `internal/testdata/kiro_acp_mock.py` —— 一个用 `os/exec` 起的子进程，在 PTY 上跑 JSON-RPC over stdio，把每个收到的帧记进日志文件供断言。

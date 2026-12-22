@@ -493,6 +493,121 @@ func TestRunAgentFor_DropOutResult(t *testing.T) {
 	}
 }
 
+// TestRunAgentFor_DropPermissionCard: a one-shot gtw run that sees
+// a permission event must not put an OutChoice card on the channel.
+func TestRunAgentFor_DropPermissionCard(t *testing.T) {
+	starter := &eventEmitterStarter{
+		name: "drop-permission",
+		events: []agent.AgentEvent{
+			{Kind: agent.EventAgentText, Text: "plain chunk"},
+			{
+				Kind: agent.EventAgentPermission,
+				Permission: &agent.AgentPermissionRequest{
+					RequestID: "acp:1",
+					Tool:      "Write File",
+					Options:   []string{"Allow"},
+				},
+			},
+			{Kind: agent.EventAgentResult, Result: &agent.AgentResultEvent{Text: "final"}},
+		},
+		runOnceText: "final",
+	}
+	cs, ch := newSinkTestRig(t, starter)
+
+	_, _, err := runAgentFor(
+		t.Context(), cs, t.TempDir(),
+		"prompt", "chat-test", "msg-test", "", "",
+		messages.OutResult,
+	)
+	if err != nil {
+		t.Fatalf("runAgentFor: %v", err)
+	}
+
+	if !ch.waitForSent(1, 2*time.Second) {
+		t.Fatalf("emitter never received the text chunk; got %d: %+v",
+			len(ch.snapshot()), ch.snapshot())
+	}
+
+	for _, m := range ch.snapshot() {
+		if m.Kind == messages.OutChoice {
+			t.Errorf("OutChoice leaked onto the one-shot channel: %+v", m)
+		}
+	}
+}
+
+// TestRunAgentFor_SettledDoneFlipsHeartbeat covers the /gtw pr /
+// commit path for ACP-family agents (kiro): the turn ends with
+// EventAgentDone{Reason:"settled"} and dropKinds hides OutResult.
+// The receipt heartbeat still has to leave Running.
+func TestRunAgentFor_SettledDoneFlipsHeartbeat(t *testing.T) {
+	starter := &eventEmitterStarter{
+		name: "settled-done",
+		events: []agent.AgentEvent{
+			{Kind: agent.EventAgentText, Text: "plain chunk"},
+			{Kind: agent.EventAgentToolStart, ToolStart: &agent.AgentToolStartEvent{ID: "t1", Name: "Bash", Args: "ls"}},
+			{Kind: agent.EventAgentToolEnd, ToolEnd: &agent.AgentToolEndEvent{ID: "t1", Name: "Bash"}},
+			{Kind: agent.EventAgentDone, Done: &agent.AgentDoneEvent{Reason: "settled"}},
+		},
+		runOnceText: "final fenced body",
+	}
+	cs, ch := newSinkTestRig(t, starter)
+
+	_, _, err := runAgentFor(
+		t.Context(), cs, t.TempDir(),
+		"prompt", "chat-test", "msg-test", "", "",
+		messages.OutResult,
+	)
+	if err != nil {
+		t.Fatalf("runAgentFor: %v", err)
+	}
+
+	snap := cs.Heartbeat().Snapshot("msg-test")
+	if snap.Status != messages.HeartbeatDone {
+		t.Fatalf("Status = %v, want HeartbeatDone (ACP Done must flip the one-shot heartbeat)", snap.Status)
+	}
+
+	var terminal *messages.HeartbeatSnapshot
+	for _, m := range ch.heartbeatMsgs() {
+		if m.Heartbeat != nil && m.Heartbeat.Status != messages.HeartbeatRunning {
+			terminal = m.Heartbeat
+		}
+	}
+	if terminal == nil {
+		t.Fatalf("no terminal OutHeartbeat in %+v", ch.snapshot())
+	}
+	if terminal.Status != messages.HeartbeatDone {
+		t.Errorf("terminal heartbeat Status = %v, want Done", terminal.Status)
+	}
+}
+
+// TestRunAgentFor_ErrorFlipsHeartbeat: a one-shot turn that ends
+// on EventAgentError must flip the receipt heartbeat to Error.
+func TestRunAgentFor_ErrorFlipsHeartbeat(t *testing.T) {
+	starter := &eventEmitterStarter{
+		name: "error-done",
+		events: []agent.AgentEvent{
+			{Kind: agent.EventAgentText, Text: "plain chunk"},
+			{Kind: agent.EventAgentError},
+		},
+		runOnceText: "partial",
+	}
+	cs, _ := newSinkTestRig(t, starter)
+
+	_, _, err := runAgentFor(
+		t.Context(), cs, t.TempDir(),
+		"prompt", "chat-test", "msg-test", "", "",
+		messages.OutResult,
+	)
+	if err != nil {
+		t.Fatalf("runAgentFor: %v", err)
+	}
+
+	snap := cs.Heartbeat().Snapshot("msg-test")
+	if snap.Status != messages.HeartbeatError {
+		t.Fatalf("Status = %v, want HeartbeatError", snap.Status)
+	}
+}
+
 // TestRunAgentFor_NoDropPreservesOutResult is the regression net
 // for the drop feature: omitting dropKinds (the existing /review
 // and one-shot flows) must keep OutResult on the wire. Without

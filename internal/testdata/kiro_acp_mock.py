@@ -4,10 +4,12 @@
 It speaks the same wire as `kiro-cli acp --agent-engine v3`:
 
   - initialize   -> protocolVersion + loadSession capability
-  - session/new  -> a session id + a model config option
+  - session/new  -> a session id + model and autopilot config options
+  - session/set_config_option -> refreshed option list (or -32602)
   - session/prompt -> a reply chunk that carries the deepseek DSML
-    markup, a session/request_permission with kiro's four options,
-    and the end_turn response once the permission is answered
+    markup; a session/request_permission with kiro's four options
+    when autopilot is not on (or NIGHTME_KIRO_MOCK_ASK=1); and the
+    end_turn response once the permission is answered
   - session/cancel -> accepted as a notification (no answer)
 
 Every frame it reads is appended to the log file named by the
@@ -51,6 +53,12 @@ _next_permission_id = [PERMISSION_REQUEST_ID_BASE]
 # fires when the client answers it.
 permission_events = {}
 
+# Session posture. Starts off so a test that never sees the
+# autopilot write still asks; a successful write of "on" turns
+# asking off unless NIGHTME_KIRO_MOCK_ASK=1.
+_autopilot = ["off"]
+_autopilot_lock = threading.Lock()
+
 
 def send(frame):
     sys.stdout.write(json.dumps(frame, ensure_ascii=False) + "\n")
@@ -89,8 +97,52 @@ def reply_chunks():
     return [text[:split], text[split:]]
 
 
+def env_flag(name):
+    return os.environ.get(name, "") == "1"
+
+
+def current_autopilot():
+    with _autopilot_lock:
+        return _autopilot[0]
+
+
+def set_autopilot(value):
+    with _autopilot_lock:
+        _autopilot[0] = value
+
+
+def should_ask():
+    """Whether this turn emits session/request_permission.
+
+    Autopilot on means the agent runs tools without asking. The
+    MOCK_ASK flag forces the ask anyway, so mapping tests and the
+    one-shot drain fallback still have a permission request.
+    """
+    if env_flag("NIGHTME_KIRO_MOCK_ASK"):
+        return True
+    return current_autopilot() != "on"
+
+
+def config_options():
+    return [
+        {
+            "type": "select",
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "currentValue": "auto",
+        },
+        {
+            "type": "select",
+            "id": "autopilot",
+            "name": "Autopilot",
+            "currentValue": current_autopilot(),
+        },
+    ]
+
+
 def run_turn(prompt_id):
-    """Answer one prompt: reply text, ask for permission, end the turn."""
+    """Answer one prompt: reply text, maybe ask for permission, end the turn."""
     for chunk in reply_chunks():
         log_sent_chunk(chunk)
         send({
@@ -105,24 +157,25 @@ def run_turn(prompt_id):
             },
         })
 
-    _next_permission_id[0] += 1
-    permission_id = _next_permission_id[0]
-    answered = threading.Event()
-    permission_events[permission_id] = answered
+    if should_ask():
+        _next_permission_id[0] += 1
+        permission_id = _next_permission_id[0]
+        answered = threading.Event()
+        permission_events[permission_id] = answered
 
-    send({
-        "jsonrpc": "2.0",
-        "id": permission_id,
-        "method": "session/request_permission",
-        "params": {
-            "sessionId": SESSION_ID,
-            "toolCall": {"toolCallId": "tool-1", "status": "pending", "title": "Write File"},
-            "options": PERMISSION_OPTIONS,
-        },
-    })
+        send({
+            "jsonrpc": "2.0",
+            "id": permission_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION_ID,
+                "toolCall": {"toolCallId": "tool-1", "status": "pending", "title": "Write File"},
+                "options": PERMISSION_OPTIONS,
+            },
+        })
 
-    # The turn ends only once the client answered the approval.
-    answered.wait(timeout=30)
+        # The turn ends only once the client answered the approval.
+        answered.wait(timeout=30)
 
     send({
         "jsonrpc": "2.0",
@@ -134,14 +187,32 @@ def run_turn(prompt_id):
 def session_result():
     return {
         "sessionId": SESSION_ID,
-        "configOptions": [{
-            "type": "select",
-            "id": "model",
-            "name": "Model",
-            "category": "model",
-            "currentValue": "auto",
-        }],
+        "configOptions": config_options(),
     }
+
+
+def handle_set_config_option(frame):
+    frame_id = frame.get("id")
+    params = frame.get("params") or {}
+    config_id = params.get("configId", "")
+    value = params.get("value", "")
+
+    if env_flag("NIGHTME_KIRO_MOCK_REJECT_AUTOPILOT"):
+        send({
+            "jsonrpc": "2.0",
+            "id": frame_id,
+            "error": {"code": -32602, "message": "Invalid params: unknown option"},
+        })
+        return
+
+    if config_id == "autopilot" and not env_flag("NIGHTME_KIRO_MOCK_STALE_AUTOPILOT"):
+        set_autopilot(value)
+
+    send({
+        "jsonrpc": "2.0",
+        "id": frame_id,
+        "result": {"configOptions": config_options()},
+    })
 
 
 def main():
@@ -185,6 +256,8 @@ def main():
                 "id": frame_id,
                 "result": session_result(),
             })
+        elif method == "session/set_config_option":
+            handle_set_config_option(frame)
         elif method == "session/prompt":
             turn = threading.Thread(target=run_turn, args=(frame_id,))
             turn.daemon = True

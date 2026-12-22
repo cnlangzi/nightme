@@ -53,11 +53,12 @@
 // terminal OutHeartbeat finish rendering before dispatchCommit
 // returns and the WithTimeout cancel fires.
 //
-// One-shot calls run with full-access permission mode (no
-// Permission event handling), so the drain never has to wait for
-// user response — Translate drops Permission to OutChoice /
-// permission-set cards and the user can act on them, but the
-// bridge's drain does NOT block on ResponseCh.
+// One-shot calls auto-allow permission requests on the session
+// drain. dispatchSinkEvent drops EventAgentPermission so the chat
+// never renders an approval card for a one-shot agent: that agent
+// is not in the chat's AS registry, so the card would carry no AS
+// key and a click would land on the live chat agent's pending
+// request.
 package outbound
 
 import (
@@ -232,6 +233,15 @@ func dispatchSinkEvent(
 	ev agent.AgentEvent,
 	dropKinds []messages.OutboundKind,
 ) {
+	// The one-shot path answers approvals itself (the drain's
+	// auto-allow) and does not render an approval card: a one-shot
+	// agent is not in the chat's AS registry, so the card's request
+	// id cannot carry an AS key (KeyedChoiceRequestID(asID="", …)
+	// returns empty) and a click would land on mgr.SendPermission
+	// for the live chat agent's pending request.
+	if ev.Kind == agent.EventAgentPermission {
+		return
+	}
 	out, ok := Translate(chatID, ev)
 	if !ok {
 		// The one-shot path has no other trace for a dropped event.

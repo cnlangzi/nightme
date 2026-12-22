@@ -493,6 +493,48 @@ func TestRunAgentFor_DropOutResult(t *testing.T) {
 	}
 }
 
+// TestRunAgentFor_DropPermissionCard: a one-shot gtw run that sees
+// a permission event must not put an OutChoice card on the channel.
+func TestRunAgentFor_DropPermissionCard(t *testing.T) {
+	starter := &eventEmitterStarter{
+		name: "drop-permission",
+		events: []agent.AgentEvent{
+			{Kind: agent.EventAgentText, Text: "plain chunk"},
+			{
+				Kind: agent.EventAgentPermission,
+				Permission: &agent.AgentPermissionRequest{
+					RequestID: "acp:1",
+					Tool:      "Write File",
+					Options:   []string{"Allow"},
+				},
+			},
+			{Kind: agent.EventAgentResult, Result: &agent.AgentResultEvent{Text: "final"}},
+		},
+		runOnceText: "final",
+	}
+	cs, ch := newSinkTestRig(t, starter)
+
+	_, _, err := runAgentFor(
+		t.Context(), cs, t.TempDir(),
+		"prompt", "chat-test", "msg-test", "", "",
+		messages.OutResult,
+	)
+	if err != nil {
+		t.Fatalf("runAgentFor: %v", err)
+	}
+
+	if !ch.waitForSent(1, 2*time.Second) {
+		t.Fatalf("emitter never received the text chunk; got %d: %+v",
+			len(ch.snapshot()), ch.snapshot())
+	}
+
+	for _, m := range ch.snapshot() {
+		if m.Kind == messages.OutChoice {
+			t.Errorf("OutChoice leaked onto the one-shot channel: %+v", m)
+		}
+	}
+}
+
 // TestRunAgentFor_NoDropPreservesOutResult is the regression net
 // for the drop feature: omitting dropKinds (the existing /review
 // and one-shot flows) must keep OutResult on the wire. Without

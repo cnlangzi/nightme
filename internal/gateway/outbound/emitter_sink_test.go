@@ -38,3 +38,46 @@ func TestDispatchSinkEvent_LogsDroppedEvent(t *testing.T) {
 			"oc_test", "om_test_1", "pi", agent.AgentEvent{Kind: agent.EventAgentDone}, nil)
 	})
 }
+
+// TestDispatchSinkEvent_DropsPermission: the one-shot path answers
+// approvals itself, so a permission event produces no outbound
+// message. A card here would carry no AS key and a click would
+// land on the live chat agent's pending request.
+func TestDispatchSinkEvent_DropsPermission(t *testing.T) {
+	fc := &fakeChannel{name: "test"}
+	dispatchSinkEvent(context.Background(), fc, nil, nil,
+		"oc_test", "om_test_1", "kiro", agent.AgentEvent{
+			Kind: agent.EventAgentPermission,
+			Permission: &agent.AgentPermissionRequest{
+				RequestID: "acp:1",
+				Tool:      "Write File",
+				Options:   []string{"Allow"},
+			},
+		}, nil)
+	if fc.sendCalls != 0 {
+		t.Errorf("permission event produced %d outbound messages, want 0", fc.sendCalls)
+	}
+}
+
+// TestDispatchSinkEvent_ForwardsTextAndTool: dropping permission
+// cards must not drop the rest of the turn.
+func TestDispatchSinkEvent_ForwardsTextAndTool(t *testing.T) {
+	fc := &fakeChannel{name: "test"}
+	dispatchSinkEvent(context.Background(), fc, nil, nil,
+		"oc_test", "om_test_1", "kiro", agent.AgentEvent{
+			Kind: agent.EventAgentText,
+			Text: "working",
+		}, nil)
+	if fc.sendCalls != 1 {
+		t.Fatalf("text event produced %d outbound messages, want 1", fc.sendCalls)
+	}
+
+	dispatchSinkEvent(context.Background(), fc, nil, nil,
+		"oc_test", "om_test_1", "kiro", agent.AgentEvent{
+			Kind:      agent.EventAgentToolStart,
+			ToolStart: &agent.AgentToolStartEvent{ID: "t1", Name: "Bash"},
+		}, nil)
+	if fc.sendCalls != 2 {
+		t.Errorf("tool event produced %d outbound messages, want 2", fc.sendCalls)
+	}
+}

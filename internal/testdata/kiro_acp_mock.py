@@ -13,7 +13,8 @@ It speaks the same wire as `kiro-cli acp --agent-engine v3`:
 Every frame it reads is appended to the log file named by the
 NIGHTME_KIRO_MOCK_LOG environment variable, so a test can assert on
 the exact wire the bridge produced (the cancel frame's shape, for
-instance).
+instance). Each text chunk it sends is logged under a `sentChunk` key,
+so a test can see how the reply was cut.
 
 Nothing is written to stderr: under a PTY stderr and stdout are the
 same stream, and a stray line would land in the bridge's frame reader.
@@ -56,19 +57,53 @@ def send(frame):
     sys.stdout.flush()
 
 
+# log_handle is the wire log, opened in main().
+log_handle = None
+
+
+def log_sent_chunk(text):
+    """Record a text chunk the mock sent.
+
+    The received-frame log cannot show how the reply was cut, so the
+    sent chunks go into the same file under a distinct key.
+    """
+    if log_handle:
+        log_handle.write(json.dumps({"sentChunk": text}, ensure_ascii=False) + "\n")
+        log_handle.flush()
+
+
+def reply_chunks():
+    """The reply text, split the way the test asks for.
+
+    NIGHTME_KIRO_MOCK_SPLIT is the rune offset the reply is cut at
+    (0 = one chunk). The server chooses where to cut, so a test can
+    put the cut inside the DSML marker.
+    """
+    text = REPLY_PROSE + "\n\n" + REPLY_MARKUP
+    try:
+        split = int(os.environ.get("NIGHTME_KIRO_MOCK_SPLIT", "0"))
+    except ValueError:
+        split = 0
+    if split <= 0 or split >= len(text):
+        return [text]
+    return [text[:split], text[split:]]
+
+
 def run_turn(prompt_id):
     """Answer one prompt: reply text, ask for permission, end the turn."""
-    send({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": SESSION_ID,
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": REPLY_PROSE + "\n\n" + REPLY_MARKUP},
+    for chunk in reply_chunks():
+        log_sent_chunk(chunk)
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": chunk},
+                },
             },
-        },
-    })
+        })
 
     _next_permission_id[0] += 1
     permission_id = _next_permission_id[0]
@@ -110,8 +145,10 @@ def session_result():
 
 
 def main():
+    global log_handle
     log_path = os.environ.get("NIGHTME_KIRO_MOCK_LOG", "")
     log = open(log_path, "a", buffering=1, encoding="utf-8") if log_path else None
+    log_handle = log
 
     while True:
         line = sys.stdin.readline()

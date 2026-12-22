@@ -115,7 +115,6 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: spawn: %w", s.Info().Name, err)
 	}
-	s.attachTextFilter(a)
 	return a, nil
 }
 
@@ -126,9 +125,18 @@ func (s *Starter) Start(ctx context.Context, cfg agent.StartConfig) (*agent.Agen
 // -32603, which the generic bridge's SIGINT fallback would not
 // recognise, so the request shape surfaces as a "stop failed" error
 // instead of a cancelled turn.
+//
+// The session hook installs the DSML filter once the session is open
+// and before the first prompt: the markup can only arrive with a
+// reply, and a reply can only follow a prompt. A session that is
+// reopened (session/load) gets a fresh filter.
 func (s *Starter) acpStarter() *acp.Starter {
 	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
 		acp.WithCancelAsNotification(),
+		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
+			d.SetTextFilter(newDSMLFilter().filter)
+			return nil
+		}),
 	)
 }
 

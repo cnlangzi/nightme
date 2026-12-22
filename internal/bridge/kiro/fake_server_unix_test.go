@@ -39,6 +39,13 @@ const mockScript = "../../testdata/kiro_acp_mock.py"
 // and returns the live agent plus the path of the mock's wire log.
 func newFakeSession(t *testing.T) (*agent.Agent, string) {
 	t.Helper()
+	return newFakeSessionEnv(t, nil)
+}
+
+// newFakeSessionEnv starts a session against the fake ACP server with
+// extra environment entries for the mock.
+func newFakeSessionEnv(t *testing.T, env []string) (*agent.Agent, string) {
+	t.Helper()
 
 	script, err := filepath.Abs(mockScript)
 	if err != nil {
@@ -60,7 +67,7 @@ func newFakeSession(t *testing.T) (*agent.Agent, string) {
 
 	a, err := s.Start(ctx, agent.StartConfig{
 		Workspace: t.TempDir(),
-		Env:       []string{mockLogEnv + "=" + logPath},
+		Env:       append([]string{mockLogEnv + "=" + logPath}, env...),
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -215,6 +222,86 @@ func TestKiro_DSMLMarkupNeverReachesTheChat(t *testing.T) {
 	if raw := drv.TurnText(); strings.Contains(raw, "DSML") {
 		t.Errorf("TurnText() = %q, want the DSML markup stripped", raw)
 	}
+}
+
+// TestKiro_DSMLMarkupSplitAcrossChunksNeverReachesTheChat: the
+// server chooses where to cut a chunk, so the marker can land across
+// a boundary — and then neither half contains it. The filter holds
+// the fragment back and re-checks it against the next chunk.
+func TestKiro_DSMLMarkupSplitAcrossChunksNeverReachesTheChat(t *testing.T) {
+	// The mock's reply is "I'll create the file.\n\n" (24 runes)
+	// followed by the 7-rune marker; cutting at rune 27 lands inside
+	// the marker, between its "D" and its "S".
+	const splitAt = 27
+	a, logPath := newFakeSessionEnv(t, []string{"NIGHTME_KIRO_MOCK_SPLIT=27"})
+
+	cancel, done := startTurn(t, a)
+	defer finishTurn(t, cancel, done)
+
+	events := collectTurn(t, a, time.Now().Add(45*time.Second), func(p *agent.AgentPermissionRequest) {
+		if err := a.SendPermissionFor(p.RequestID, "accept"); err != nil {
+			t.Errorf("SendPermissionFor: %v", err)
+		}
+	})
+	if !events.done {
+		t.Fatalf("the turn never ended; events=%+v", events)
+	}
+
+	reply := strings.Join(events.texts, "")
+	if strings.Contains(reply, "DSML") {
+		t.Errorf("reply = %q, want the DSML markup stripped", reply)
+	}
+	if !strings.Contains(reply, "create the file") {
+		t.Errorf("reply = %q, want the prose kept", reply)
+	}
+
+	// The reply really was cut inside the marker — otherwise the
+	// assertions above would hold for the wrong reason.
+	chunks := sentChunks(t, logPath)
+	if len(chunks) != 2 {
+		t.Fatalf("the mock sent %d chunks, want 2", len(chunks))
+	}
+	// The cut landed inside the marker: the first chunk ends with a
+	// proper prefix of it, and the second chunk carries the rest.
+	markerRunes := []rune(dsmlMarker)
+	cut := 0
+	for n := 1; n < len(markerRunes); n++ {
+		if strings.HasSuffix(chunks[0], string(markerRunes[:n])) &&
+			strings.HasPrefix(chunks[1], string(markerRunes[n:])) {
+			cut = n
+			break
+		}
+	}
+	if cut == 0 {
+		t.Errorf("the chunks %q / %q are not a split of the marker %q",
+			chunks[0], chunks[1], dsmlMarker)
+	}
+}
+
+// sentChunks returns the text chunks the mock sent, in order.
+func sentChunks(t *testing.T, logPath string) []string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read the mock's wire log: %v", err)
+	}
+	var chunks []string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry struct {
+			SentChunk string `json:"sentChunk"`
+		}
+		if json.Unmarshal([]byte(line), &entry) != nil {
+			continue
+		}
+		if entry.SentChunk != "" {
+			chunks = append(chunks, entry.SentChunk)
+		}
+	}
+	return chunks
 }
 
 // TestKiro_PermissionOptionsMapToKiroIds: kiro names every option

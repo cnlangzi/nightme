@@ -60,6 +60,7 @@ kiro 与 copilot / cursor / mcode / opencode 同属 acp 系：协议处理全部
 
 | 项 | 值 |
 |---|---|
+| 安装 | `curl -fsSL https://download.crew.kiro.dev/cli.sh \| bash`（厂商安装脚本，见 [kiro.dev/docs/cli/installation](https://kiro.dev/docs/cli/installation/)） |
 | 可执行文件 | `kiro-cli`（agent 名为 `kiro`，与 `cursor` → `cursor-agent` 同款命名惯例） |
 | 实测版本 | 3.13.0 |
 | 登录 | `kiro-cli login`（用户侧前置条件，nightme 不做登录流程） |
@@ -298,19 +299,21 @@ func (d *driver) SetTextFilter(f TextFilter)
 
 过滤器跑在 `handleSessionUpdate` 的 `agent_message_chunk` 与 `message_chunk` 两个分支里，位置在 `appendTurnText` 与 `appendAndMaybeFlush` **之前**。`agent_thought_chunk`（思维流）不过滤。
 
-kiro 包在 `Start` 返回后把过滤器装到 driver 上（与 cursor / mcode 的 `attachMethodHandler` 同款时机与容错）：
+kiro 包用通用 acp 层已有的 session hook 装过滤器 —— session 打开后、`EventAgentReady` 之前：
 
 ```go
-func (s *Starter) attachTextFilter(a *agent.Agent) {
-	drv, ok := a.Driver().(*acp.DriverHandle)
-	if !ok {
-		slog.Info("[kiro] driver type assert failed; DSML filter disabled",
-			"type", fmt.Sprintf("%T", a.Driver()))
-		return
-	}
-	drv.SetTextFilter(stripDSML)
+func (s *Starter) acpStarter() *acp.Starter {
+	return acp.NewStarter(s.name, s.command, s.args, nil, 0, 0,
+		acp.WithCancelAsNotification(),
+		acp.WithSessionIDHook(func(d *acp.DriverHandle, _ string) error {
+			d.SetTextFilter(newDSMLFilter().filter)
+			return nil
+		}),
+	)
 }
 ```
+
+装 filter 的时机安全 —— 第一个 `agent_message_chunk` 只可能出现在第一次 prompt 之后，而 prompt 一定晚于 session 打开。session 被重开（`session/load`）时装的是一个**全新**的过滤器实例，上一个 session 留下的状态不会跟过来。
 
 过滤规则：
 
@@ -318,7 +321,11 @@ func (s *Starter) attachTextFilter(a *agent.Agent) {
 2. 保留该位置**之前**的文本作为 `keep`
 3. 若 `strings.TrimSpace(keep) == ""`，整块丢弃（返回 `ok=false`）
 
-装 filter 的时机安全 —— 第一个 `agent_message_chunk` 只可能出现在第一次 prompt 之后，而 prompt 一定晚于 `Start` 返回。
+**标记被 chunk 边界切开的情况**：server 自己决定在哪切 chunk，标记可能跨在两块的接缝上 —— 那样任何一块都不含完整标记，整块标记都会漏进聊天。过滤器因此把结尾处**可能是标记前缀**的片段扣下来（`<`、`<｜`、`<｜D` …），下一块到达时与它拼起来再判一次。扣下的片段若最终不是标记，就随下一块一起送达（晚一块，不丢）。
+
+前缀按**整字符**比对：chunk 的正文是 JSON 字符串，永远是合法 UTF-8，切口不会落在全角竖线的三个字节中间。
+
+过滤器按会话工作，不跨块记忆状态以外的任何东西。
 
 ---
 
@@ -331,7 +338,7 @@ func (s *Starter) attachTextFilter(a *agent.Agent) {
 | 引擎 | 与引擎无关 | 显式钉 `--agent-engine v3`；v2 的 wire 是 `_kiro.dev/*` 私有方法 |
 | usage | `usage_update` 或 prompt 响应；token 计数 | **credits**，只在 `session_info_update._meta.kiro` 里；不映射成 token 数 |
 | vendor 扩展 | 走 generic fallback | `_kiro/*` 通知（无 `id`）被静默忽略；`available_commands_update` 也被忽略 |
-| 正文 | 原样进缓冲 | deepseek 系的 DSML 块在进缓冲前被截掉（`SetTextFilter` 扩展点） |
+| 正文 | 原样进缓冲 | deepseek 系的 DSML 块在进缓冲前被截掉（`SetTextFilter` 扩展点）；标记跨 chunk 切开时扣住前缀、下一块再判 |
 
 ---
 
@@ -411,7 +418,7 @@ nightme 的策略是"默认关闭：每个 bridge 知道自家 CLI 的遥测 kno
 | Starter 表面 | `internal/bridge/kiro/starter_test.go` | Info / Detect / Init / Command / Start 需要 workspace / argv 钉住 v3 引擎 |
 | DSML 过滤器 | `internal/bridge/kiro/kiro_test.go` | 标记码点、散文保留、纯标记块丢弃、无标记原样放行、流式分块形态 |
 | 正文过滤扩展点 | `internal/bridge/acp/text_filter_test.go` | 装上过滤器后标记不进 `textBuf` / `turnText`；不装过滤器时行为不变；思维流不过滤 |
-| fake ACP server | `internal/bridge/kiro/fake_server_unix_test.go` | 完整 spawn → handshake → prompt → 权限 → cancel 路径：DSML 剥离后投递到事件通道、审批 optionId/name 映射、`Stop()` 发出无 `id` 的 `session/cancel` 通知 |
+| fake ACP server | `internal/bridge/kiro/fake_server_unix_test.go` | 完整 spawn → handshake → prompt → 权限 → cancel 路径：DSML 剥离后投递到事件通道、标记跨 chunk 切开时同样被剥掉、审批 optionId/name 映射、`Stop()` 发出无 `id` 的 `session/cancel` 通知 |
 | 真实二进制 | `internal/bridge/kiro/kiro_real_unix_test.go` | opt-in（`NIGHTME_REAL_KIRO=1`）：liveness probe + 裸 stdio 握手探针 |
 
 fake ACP server 是 `internal/testdata/kiro_acp_mock.py` —— 一个用 `os/exec` 起的子进程，在 PTY 上跑 JSON-RPC over stdio，把每个收到的帧记进日志文件供断言。

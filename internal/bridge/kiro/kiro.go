@@ -18,12 +18,7 @@
 package kiro
 
 import (
-	"fmt"
-	"log/slog"
 	"strings"
-
-	"github.com/cnlangzi/nightme/internal/agent"
-	"github.com/cnlangzi/nightme/internal/bridge/acp"
 )
 
 // DefaultACPArgs is the argv for the kiro builtin.
@@ -42,38 +37,67 @@ var DefaultACPArgs = []string{"acp", "--agent-engine", "v3"}
 // follows the marker with the call payload itself.
 const dsmlMarker = "<｜DSML｜"
 
-// stripDSML removes the DSML block the deepseek models append to
-// their reply text.
+// dsmlPrefixes are the proper prefixes of the marker, longest first.
+// A reply that ends with one of them may still grow into the marker
+// in the next chunk, so the filter holds that fragment back.
+//
+// The prefixes are whole runes: a chunk's text is a JSON string, so
+// it is always valid UTF-8 and a cut can never land inside the
+// fullwidth vertical line.
+var dsmlPrefixes = []string{"<｜DSML", "<｜DSM", "<｜DS", "<｜D", "<｜", "<"}
+
+// dsmlFilter screens the deepseek models' tool-call markup out of the
+// reply text.
 //
 // The models encode a tool call as DSML and kiro forwards the block
-// verbatim as one agent_message_chunk, so the markup would reach the
-// chat as part of the reply. The block is always a suffix: the prose
-// comes first, the marker after it.
+// verbatim as ordinary reply text, so the markup would reach the chat
+// as part of the reply.
+//
+// The markup is a suffix of the reply's last text chunk: the prose
+// comes first, the marker after it. The server chooses where to cut a
+// chunk, so the filter cannot assume the marker arrives whole — a cut
+// can land inside it, and then neither half contains the marker. The
+// filter therefore holds back a trailing fragment that could still
+// grow into the marker and re-checks it against the next chunk.
 //
 // A chunk that holds nothing but the marker carries no prose, so it
 // is dropped rather than delivered as an empty reply.
-func stripDSML(text string) (string, bool) {
-	keep, _, found := strings.Cut(text, dsmlMarker)
-	if !found {
-		return text, true
-	}
-	if strings.TrimSpace(keep) == "" {
-		return "", false
-	}
-	return keep, true
+//
+// One filter serves one session: the driver applies it on the read
+// pump, and the bridge installs a fresh one whenever the session is
+// (re)opened.
+type dsmlFilter struct {
+	// pending is a trailing fragment that could still grow into the
+	// marker. It is re-checked against the next chunk.
+	pending string
 }
 
-// attachTextFilter installs the DSML filter on the live driver.
-//
-// A driver that is not the acp driver means the bridge was reshaped
-// under us; the session still works, it just shows the DSML markup.
-// Tolerating that beats failing the spawn.
-func (s *Starter) attachTextFilter(a *agent.Agent) {
-	drv, ok := a.Driver().(*acp.DriverHandle)
-	if !ok {
-		slog.Info("[kiro] driver type assert failed; DSML filter disabled",
-			"type", fmt.Sprintf("%T", a.Driver()))
-		return
+// newDSMLFilter returns a filter with no held-back fragment.
+func newDSMLFilter() *dsmlFilter { return &dsmlFilter{} }
+
+// filter is the driver's TextFilter.
+func (f *dsmlFilter) filter(text string) (string, bool) {
+	text = f.pending + text
+	f.pending = ""
+
+	if i := strings.Index(text, dsmlMarker); i >= 0 {
+		keep := text[:i]
+		if strings.TrimSpace(keep) == "" {
+			return "", false
+		}
+		return keep, true
 	}
-	drv.SetTextFilter(stripDSML)
+
+	// No marker yet: hold back a tail that could still grow into one.
+	for _, prefix := range dsmlPrefixes {
+		if strings.HasSuffix(text, prefix) {
+			f.pending = text[len(text)-len(prefix):]
+			text = text[:len(text)-len(prefix)]
+			break
+		}
+	}
+	if text == "" {
+		return "", false
+	}
+	return text, true
 }

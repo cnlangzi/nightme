@@ -471,25 +471,25 @@ buildReceiptCard 的 switch 仍允许它落到后半部分分支(条件已扩为
    - 二次发的 OutHeartbeat 走 `em.Send` 直送 adapter,**不进** handler 的 policy 链,更不会再次触发 `Observe`
 
 2. **`gateway.Translate` 返回 `(zero, false)` 时**
-   - Translate 已经 drop 了的事件(如空文本、malformed ToolStart)不观测
-   - 预期行为:能 Translate 出来的事件才有"真实活动"语义
+   - 空文本、malformed ToolStart 这类 drop 不观测
+   - 一次路径上的 `EventAgentDone` / `EventAgentError` 仍观测:见下两条
 
 3. **`EventAgentDone`**
-   - Translate 返回 false(terminal marker,无 Out 输出),不观测
+   - Translate 返回 false(terminal marker,无 Out 输出)
+   - 长路径:runtime handler 不观测;readpump `endPrompt(PromptEndClean)` 经 PromptEndBus 发出 `OutPromptEnded`,Observe 翻 `HeartbeatDone`
+   - 一次路径:没有 PromptEndBus。`dispatchSinkEvent` 把 Done 映射成 `OutPromptEnded{PromptEndClean}` 再 Observe,ACP 家族(kiro / cursor / copilot / opencode)以 Done 收尾时 receipt 才能离开 Running
    - 心跳头保留作为本轮汇总(receipt 不被销毁,下一次 PATCH 时仍显示)
 
 4. **`EventAgentError`**
-   - gateway.Translate 在 Diagnostic 非 nil 时产出独立的 OutError 卡片;
-     不发时也走 readpump 的 EventAgentError 分支,触发 endPrompt(reason=PromptEndError)
+   - gateway.Translate 在 Diagnostic 非 nil 时产出独立的 OutError 卡片;OutError 本身不翻 heartbeat 终态
+   - 长路径:readpump 的 EventAgentError 分支触发 endPrompt(reason=PromptEndError)
+   - 一次路径:`dispatchSinkEvent` 把 Error 映射成 `OutPromptEnded{PromptEndError}` 再 Observe
    - 错误信号有两条平行通道,共享同一份 verdict (e.Reason):
-     - **heartbeat 通道**:runtime.eventbus 的 PromptEndBus 订阅者读
-       `e.Reason.IsError()` → 构造 `OutboundMessage{Kind: OutPromptEnded, PromptEndReason: &e.Reason}`,
-       Observe 翻终态 → receipt header 切换为 `❌ 💭 N · 🔧 M · ⏱ HH:MM:SS`;
-       user-msg reaction 也切到 ❌
+     - **heartbeat 通道**:`OutPromptEnded` 的 `PromptEndReason.IsError()` → Observe 翻终态 → receipt header 切换为 `❌ 💭 N · 🔧 M · ⏱ HH:MM:SS`;长路径上 user-msg reaction 也切到 ❌
      - **OutError 通道**:gateway.Translate 产出的独立错误卡片,与 heartbeat
        互不重叠;两条信号源都源于同一 EventAgentError,不会双发也不冲突
-   - 错误信号在 receipt 顶部以 ❌ 前缀显示;user-msg reaction 同步 ❌;
-     两条通道共享 `e.Reason` verdict,但走不同的 OutboundMessage 流,
+   - 错误信号在 receipt 顶部以 ❌ 前缀显示;长路径 user-msg reaction 同步 ❌;
+     两条通道共享 verdict,但走不同的 OutboundMessage 流,
      不会互相覆盖也不会双发
 
 5. **Toggle 模式中途切换**
@@ -590,6 +590,8 @@ buildReceiptCard 的 switch 仍允许它落到后半部分分支(条件已扩为
 | `gtw/agent_reply_test.go` | `TestRunAgentFor_HeartbeatObserved` | run-once sink 路径 | 计数准确,terminal OutHeartbeat 在 dropKinds 之前发出 → receipt header 仍 PATCH |
 | `gtw/agent_reply_test.go` | `TestRunAgentFor_DropOutResult` | GTW 典型事件序列 + `dropKinds=[OutResult]` | OutResult 不进 em.Send,但 terminal OutHeartbeat 已发出 |
 | `gtw/agent_reply_test.go` | `TestRunAgentFor_NoDropPreservesOutResult` | 不传 dropKinds,OutResult 直达 channel | terminal OutHeartbeat + OutResult 都到达,顺序为 terminal 在前 |
+| `gtw/agent_reply_test.go` | `TestRunAgentFor_SettledDoneFlipsHeartbeat` | ACP 家族以 `EventAgentDone{settled}` 收尾 + drop OutResult | Status=HeartbeatDone,并发出 terminal OutHeartbeat |
+| `outbound/emitter_sink_test.go` | `TestDispatchSinkEvent_SettledDoneFlipsHeartbeat` | 一次路径单独收到 Done | Status=HeartbeatDone,发出 1 条 terminal OutHeartbeat |
 
 ### 7.3 回归
 

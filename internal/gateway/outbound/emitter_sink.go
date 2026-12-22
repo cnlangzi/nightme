@@ -242,6 +242,18 @@ func dispatchSinkEvent(
 	if ev.Kind == agent.EventAgentPermission {
 		return
 	}
+	// Chat turns flip heartbeat through PromptEndBus after
+	// readpump sees EventAgentDone / EventAgentError. One-shot
+	// has no PromptEndBus: Translate drops Done, and OutError
+	// is not a heartbeat terminal kind, so ACP-family bridges
+	// (kiro / cursor / copilot / opencode) would leave the
+	// receipt on Running after the turn ended.
+	if reason, terminal := sinkPromptEndReason(ev); terminal {
+		observeSinkHeartbeat(ctx, em, cs, chatID, replyTo, messages.OutboundMessage{
+			Kind:            messages.OutPromptEnded,
+			PromptEndReason: &reason,
+		})
+	}
 	out, ok := Translate(chatID, ev)
 	if !ok {
 		// The one-shot path has no other trace for a dropped event.
@@ -291,13 +303,13 @@ func dispatchSinkEvent(
 	// (shared via outbound.DefaultPolicies — moved out of runtime
 	// in this change).
 	//
-	// Order: Translate → Observe (heartbeat) + OutHeartbeat
+	// Order: terminator → OutPromptEnded Observe; then
+	// Translate → Observe (heartbeat) + OutHeartbeat
 	// follow-up emit → Policy gate → em.Send. The Observe-before-
 	// Policy invariant is what makes /think off / /tools off
 	// still increment counters in the receipt header (F-63 §3.2)
 	// — even when the gate drops the rendering, the counter
-	// reflects the agent's real activity. Mirrors the runtime
-	// handler's order exactly (runtime/handler.go).
+	// reflects the agent's real activity.
 	if cs != nil {
 		env := agentsession.AgentEventEnvelope{
 			ChatID:    chatID,
@@ -315,19 +327,7 @@ func dispatchSinkEvent(
 		//    PATCHes to ✅ Done on turn end. Without this the
 		//    GTW receipt would stay "🤖 Working" past the
 		//    actual finish.
-		if hb := cs.Heartbeat(); hb != nil && replyTo != "" {
-			if hb.Observe(replyTo, out) {
-				snap := hb.Snapshot(replyTo)
-				if !snap.Empty() {
-					_, _ = em.Send(ctx, messages.OutboundMessage{
-						ChatID:    chatID,
-						Kind:      messages.OutHeartbeat,
-						ReplyTo:   replyTo,
-						Heartbeat: &snap,
-					})
-				}
-			}
-		}
+		observeSinkHeartbeat(ctx, em, cs, chatID, replyTo, out)
 		// 2. THEN policy gate — may drop the message; the heartbeat
 		//    update above already reached the channel.
 		for _, pol := range DefaultPolicies(chatsession.GitStatusDeps{}, cs, logger) {
@@ -356,6 +356,53 @@ func dispatchSinkEvent(
 			"chat_id", chatID,
 			"err", err.Error())
 	}
+}
+
+// sinkPromptEndReason maps a one-shot terminator onto the same
+// PromptEndReason vocabulary the chat path's readpump uses:
+// EventAgentDone → Clean, EventAgentError → Error.
+func sinkPromptEndReason(ev agent.AgentEvent) (agent.PromptEndReason, bool) {
+	switch ev.Kind {
+	case agent.EventAgentDone:
+		return agent.PromptEndClean, true
+	case agent.EventAgentError:
+		return agent.PromptEndError, true
+	default:
+		return 0, false
+	}
+}
+
+// observeSinkHeartbeat runs HeartbeatTracker.Observe and, when the
+// snapshot changed, emits the follow-up OutHeartbeat. cs == nil or
+// an empty replyTo skips the tracker, matching a one-shot call
+// that has no receipt anchor.
+func observeSinkHeartbeat(
+	ctx context.Context,
+	em messages.Emitter,
+	cs *chatsession.ChatSession,
+	chatID, replyTo string,
+	out messages.OutboundMessage,
+) {
+	if cs == nil || replyTo == "" {
+		return
+	}
+	hb := cs.Heartbeat()
+	if hb == nil {
+		return
+	}
+	if !hb.Observe(replyTo, out) {
+		return
+	}
+	snap := hb.Snapshot(replyTo)
+	if snap.Empty() {
+		return
+	}
+	_, _ = em.Send(ctx, messages.OutboundMessage{
+		ChatID:    chatID,
+		Kind:      messages.OutHeartbeat,
+		ReplyTo:   replyTo,
+		Heartbeat: &snap,
+	})
 }
 
 // isDroppedKind reports whether kind is in the caller's drop set.

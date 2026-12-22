@@ -22,6 +22,7 @@
 | `copilot` | ModeACP | `copilot --acp --stdio` |
 | `omp` | ModeJSONIO | `omp --mode rpc` |
 | `mcode` | ModeACP | `mcode acp` |
+| `kiro` | ModeACP | `kiro-cli acp --agent-engine v3` |
 
 每个 Starter 实现自己的 Mode（ACP / SDK / PTY / JSON-IO），通过 `Info().Mode` 暴露，nightme 在 spawn session 时根据 Mode 选择对应的 bridge backend（见 [bridge/cli-transport.md](../bridge/cli-transport.md)）。注册顺序同时是 primary agent 自动探测的优先级顺序，见 [`../primary-agent-detection.md`](../primary-agent-detection.md)。
 

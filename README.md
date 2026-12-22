@@ -86,6 +86,7 @@ the way.
 | **OpenCode** | Available |
 | **GitHub Copilot CLI** | Available |
 | **MiniMax Code CLI** | Available — run `mcode login` before the first session (see [docs/bridge/mcode.md](./docs/bridge/mcode.md)) |
+| **Kiro CLI** | Available — run `kiro-cli login` before the first session (see [docs/bridge/kiro.md](./docs/bridge/kiro.md)) |
 
 ### Chat Channels
 
@@ -998,7 +999,7 @@ here; the `/me` subcommands — `/me start` · `/me reply` · `/me pause` ·
 | Command | What it does |
 |---|---|
 | `/cwd <path>` | Bind this chat to a workspace. Validates the path; lazy-spawns on the next message. |
-| `/use <agent>` | Switch the active agent (`claude` / `codex` / `dsh` / `opencode` / `copilot` / `omp` / `pi` / `mcode`). The previous one keeps running in the background — its task continues, results still come back, but new messages route to the new active agent. |
+| `/use <agent>` | Switch the active agent (`claude` / `codex` / `dsh` / `opencode` / `copilot` / `omp` / `pi` / `mcode` / `kiro`). The previous one keeps running in the background — its task continues, results still come back, but new messages route to the new active agent. |
 | `/stop` | Halt the in-flight turn on the selected agent. Session stays; queued messages still flow. |
 | `/steer <msg>` | Stop the in-flight turn and prepend `<msg>` to the queue. The steered message becomes the first thing the agent sees on the next turn. |
 | `/close [agent]` | Terminate the bridge process(es) for AgentSession(s) in the current workspace. The AgentSession entry is preserved; next user message triggers a respawn that replays `--resume <sessionID>` to continue the conversation. |
@@ -1049,7 +1050,7 @@ and runs its own built-in slash commands (e.g. Claude Code's
 - **Gateway** routes inbound. The `inbound` subpackage owns the slash-command dispatch chain; everything else is forwarded to the ChatSession's active AgentSession.
 - **ChatSession** is the per-chat context. Owns the AgentSession pool and the InputBuffer FSM. Persists across daemon restarts.
 - **AgentSession** is the per-CLI-process handle. One per `(agent, cwd)` pair, kept alive across `/use` and `/cwd` switches.
-- **Bridge** is the per-agent transport — one of `acp`, `claudecode`, `codex`, `copilot`, `dsh`, `mcode`, `omp`, `opencode`, `pi`, or `pty` (under `internal/bridge/`), picked by what the CLI supports.
+- **Bridge** is the per-agent transport — one of `acp`, `claudecode`, `codex`, `copilot`, `dsh`, `kiro`, `mcode`, `omp`, `opencode`, `pi`, or `pty` (under `internal/bridge/`), picked by what the CLI supports.
 
 See [`docs/SPEC.md`](./docs/SPEC.md) §1 for the full responsibility table and [`docs/SPEC.md`](./docs/SPEC.md) §0.1 for the v1.3 "Channel is a dumb renderer" rewrite.
 
@@ -1130,6 +1131,7 @@ NightMe spawns agent CLIs as a side effect of a chat session, and those CLIs sen
 | omp | — | the CLI exposes no telemetry knob |
 | dsh | — | the shared host is a separate process with its own configuration |
 | mcode | — | the CLI exposes no telemetry knob |
+| kiro | — | the CLI exposes no telemetry knob |
 
 Telemetry is off by default. To let the agent CLIs send it, set `agent_telemetry: true` in `~/.nightme/config.yaml`, or set `NIGHTME_AGENT_TELEMETRY=1` in the daemon's environment — the environment variable overrides the config file, like every other NightMe override.
 
@@ -1149,7 +1151,7 @@ The knob is best-effort: a CLI that ignores it keeps its own behaviour, one that
 | [`docs/REVIEW.md`](./docs/REVIEW.md) | `/review` design — dispatch layers and the review contract. |
 | [`docs/me.md`](./docs/me.md) | The personal agent — how a program takes part in a chat. |
 | [`docs/feat/`](./docs/feat/) | Per-feature design docs. |
-| [`docs/bridge/`](./docs/bridge/) | Per-agent bridge design: acp, claude, codex, copilot, cursor, dsh, mcode, omp, pi + the shared CLI transport. |
+| [`docs/bridge/`](./docs/bridge/) | Per-agent bridge design: acp, claude, codex, copilot, cursor, dsh, kiro, mcode, omp, pi + the shared CLI transport. |
 | [`docs/channel/feishu.md`](./docs/channel/feishu.md) | Feishu adapter reference (rendering rules, card semantics, thread routing). |
 | [`docs/flow/`](./docs/flow/) | Cross-cutting flow docs (e.g. the 3-layer doc model). |
 | [`docs/E2E_TESTING.md`](./docs/E2E_TESTING.md) | Manual Feishu round-trip + troubleshooting. |
@@ -1191,7 +1193,7 @@ internal/
   agent/                           # Agent / AgentEvent / Info / Starter interface
   agentsession/                    # AgentSession + Prompt + Spawner (per-CLI-process runtime unit)
   bridge/                          # Bridge abstraction, one sub-package per agent
-    acp/  claudecode/  codex/  copilot/  cursor/  dsh/  mcode/  omp/  opencode/  pi/  pty/
+    acp/  claudecode/  codex/  copilot/  cursor/  dsh/  kiro/  mcode/  omp/  opencode/  pi/  pty/
     telemetry/                     # agent-CLI client-telemetry policy (one opt-out)
   channel/                         # Channel interface
     discord/  echo/  feishu/  slack/  telegram/   # adapters

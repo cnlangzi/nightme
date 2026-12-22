@@ -35,6 +35,7 @@ import (
 	"github.com/cnlangzi/nightme/internal/bridge/copilot"
 	"github.com/cnlangzi/nightme/internal/bridge/cursor"
 	"github.com/cnlangzi/nightme/internal/bridge/dsh"
+	"github.com/cnlangzi/nightme/internal/bridge/kiro"
 	"github.com/cnlangzi/nightme/internal/bridge/mcode"
 	"github.com/cnlangzi/nightme/internal/bridge/omp"
 	"github.com/cnlangzi/nightme/internal/bridge/opencode"
@@ -215,4 +216,37 @@ func init() {
 	// ACP transport — the prompt travels over the protocol pipe, so
 	// it is not bounded by the platform's argv limit.
 	agent.Builtins.Register(mcode.NewStarter("mcode", "mcode", mcode.DefaultACPArgs))
+
+	// kiro — the `kiro-cli acp --agent-engine v3` Agent Client
+	// Protocol bridge. AWS's Kiro CLI (kiro.dev) runs an ACP server
+	// over stdio; the bridge spawns it under a PTY and drives the
+	// standard ACP JSON-RPC 2.0 wire, the same surface as opencode /
+	// cursor / copilot / mcode.
+	//
+	// `--agent-engine v3` is pinned: without it kiro picks the engine
+	// itself, and any v2-only flag drops it back to the v2 engine,
+	// whose wire is a set of private `_kiro.dev/*` methods rather than
+	// ACP. The v2-only flags are mutually exclusive with v3 — the CLI
+	// refuses to start when they are combined.
+	//
+	// Two behaviours are specific to this CLI:
+	//
+	//   - `/stop` sends `session/cancel` as a notification. The v3
+	//     engine answers a request-shaped cancel with -32603, which
+	//     the generic bridge's SIGINT fallback would not recognise,
+	//     so the request shape surfaces as "stop failed" instead of a
+	//     cancelled turn.
+	//
+	//   - The deepseek models encode a tool call as DSML and kiro
+	//     forwards the block as ordinary reply text. The bridge
+	//     strips it before the text reaches the chat.
+	//
+	// Permissions are the standard ACP approval cards — the v3 engine
+	// has no auto-approve flag on the ACP path, and the user's own
+	// kiro configuration decides whether a tool asks at all. Per the
+	// agent-no-config-tampering principle, the bridge does not write
+	// to `~/.kiro/` and forwards no model / provider / credentials of
+	// its own; logging in is a user-side prerequisite (`kiro-cli
+	// login`).
+	agent.Builtins.Register(kiro.NewStarter("kiro", "kiro-cli", kiro.DefaultACPArgs))
 }

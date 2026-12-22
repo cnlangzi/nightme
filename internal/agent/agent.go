@@ -821,7 +821,7 @@ type StartConfig struct {
 	//   - omp:        `--resume <id>`
 	//   - pi:         `--session-id <id>`
 	//   - dsh:        the session handshake resumes the named session
-	//   - opencode / copilot / cursor / mcode: forwarded to the
+	//   - opencode / copilot / cursor / mcode / kiro: forwarded to the
 	//     generic ACP bridge, which reopens via `session/resume` or
 	//     `session/load`
 	//

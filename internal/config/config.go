@@ -334,7 +334,7 @@ type SlackRateLimitConfig struct {
 // v1.2 schema: name / bridge / command. The whitelist rule is
 // enforced at agentregistry.Build time — `name` MUST be a built-in
 // (claude / codex / dsh / opencode / cursor / pi / copilot / omp /
-// mcode); any other value is logged and dropped, never silently
+// mcode / kiro); any other value is logged and dropped, never silently
 // aliased to a PTY shell.
 //
 // `bridge` is set automatically from `name` by nightme and is

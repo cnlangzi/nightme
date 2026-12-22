@@ -1,0 +1,294 @@
+//go:build !windows
+
+// The kiro bridge against a fake ACP server.
+//
+// The mock speaks the same wire as `kiro-cli acp --agent-engine v3`:
+// the handshake, a reply chunk carrying the deepseek DSML markup, a
+// session/request_permission with kiro's four options, and a
+// session/cancel accepted as a notification. The test drives the
+// bridge's whole spawn path — PTY, handshake, prompt, permission,
+// cancel — the way the chat runtime does.
+//
+// Unix-only: the mock runs under the bridge's PTY, and the PTY's line
+// framing differs on Windows.
+
+package kiro
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cnlangzi/nightme/internal/agent"
+	"github.com/cnlangzi/nightme/internal/bridge/acp"
+)
+
+// mockLogEnv names the environment variable the mock appends every
+// received frame to.
+const mockLogEnv = "NIGHTME_KIRO_MOCK_LOG"
+
+// mockScript is the fake ACP server, relative to this package.
+const mockScript = "../../testdata/kiro_acp_mock.py"
+
+// newFakeSession starts a kiro session against the fake ACP server
+// and returns the live agent plus the path of the mock's wire log.
+func newFakeSession(t *testing.T) (*agent.Agent, string) {
+	t.Helper()
+
+	script, err := filepath.Abs(mockScript)
+	if err != nil {
+		t.Fatalf("resolve mock script %q: %v", mockScript, err)
+	}
+	if _, err := os.Stat(script); err != nil {
+		t.Skipf("kiro ACP mock not present at %s: %v", script, err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not on PATH: %v", err)
+	}
+
+	logPath := filepath.Join(t.TempDir(), "wire.log")
+	s := NewStarter("kiro", python, []string{script})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+
+	a, err := s.Start(ctx, agent.StartConfig{
+		Workspace: t.TempDir(),
+		Env:       []string{mockLogEnv + "=" + logPath},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	return a, logPath
+}
+
+// startTurn sends a prompt in the background. The caller must finish
+// the turn before the session closes: a prompt still in flight when
+// the bridge tears its event channel down races the teardown.
+func startTurn(t *testing.T, a *agent.Agent) (context.CancelFunc, chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- a.SendBlocks(ctx, []agent.ContentBlock{
+			{Type: agent.ContentText, Text: "create the file"},
+		})
+	}()
+	return cancel, done
+}
+
+// finishTurn ends the in-flight prompt and waits for the bridge to
+// leave it, so no event is in flight when the session closes.
+func finishTurn(t *testing.T, cancel context.CancelFunc, done chan error) {
+	t.Helper()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Error("the prompt did not return")
+	}
+}
+
+// turnEvents collects what one turn produced.
+type turnEvents struct {
+	texts []string
+	perm  *agent.AgentPermissionRequest
+	done  bool
+}
+
+// collectTurn drains the event stream until the turn ends or the
+// deadline passes. onPermission, when set, is called as soon as the
+// approval arrives; without it the collection stops at the approval —
+// the caller only wanted to see that the turn asked.
+func collectTurn(t *testing.T, a *agent.Agent, deadline time.Time, onPermission func(*agent.AgentPermissionRequest)) turnEvents {
+	t.Helper()
+	var out turnEvents
+	for time.Now().Before(deadline) {
+		select {
+		case ev, ok := <-a.Events():
+			if !ok {
+				return out
+			}
+			switch ev.Kind {
+			case agent.EventAgentText:
+				out.texts = append(out.texts, ev.Text)
+			case agent.EventAgentPermission:
+				out.perm = ev.Permission
+				if onPermission != nil {
+					onPermission(ev.Permission)
+				} else {
+					return out
+				}
+			case agent.EventAgentDone:
+				out.done = true
+				return out
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return out
+}
+
+// waitForCancel polls the mock's wire log until the session/cancel
+// frame shows up, and returns it.
+func waitForCancel(t *testing.T, logPath string, deadline time.Time) map[string]any {
+	t.Helper()
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(logPath)
+		if err == nil {
+			for line := range strings.SplitSeq(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				var frame map[string]any
+				if json.Unmarshal([]byte(line), &frame) != nil {
+					continue
+				}
+				if frame["method"] == "session/cancel" {
+					return frame
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("the mock never saw a session/cancel frame")
+	return nil
+}
+
+// waitForLog polls the mock's wire log until it holds the given text.
+func waitForLog(t *testing.T, logPath, want string, deadline time.Time) {
+	t.Helper()
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(logPath)
+		if err == nil && strings.Contains(string(data), want) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Errorf("the mock never saw %q", want)
+}
+
+// TestKiro_DSMLMarkupNeverReachesTheChat: the deepseek models append
+// the tool-call markup to their reply text, and kiro forwards it
+// verbatim. The markup must not reach the chat.
+func TestKiro_DSMLMarkupNeverReachesTheChat(t *testing.T) {
+	a, _ := newFakeSession(t)
+
+	cancel, done := startTurn(t, a)
+	defer finishTurn(t, cancel, done)
+
+	events := collectTurn(t, a, time.Now().Add(45*time.Second), func(p *agent.AgentPermissionRequest) {
+		// Answer so the turn can end.
+		if err := a.SendPermissionFor(p.RequestID, "accept"); err != nil {
+			t.Errorf("SendPermissionFor: %v", err)
+		}
+	})
+
+	if !events.done {
+		t.Fatalf("the turn never ended; events=%+v", events)
+	}
+	if len(events.texts) == 0 {
+		t.Fatal("no reply text reached the chat")
+	}
+	reply := strings.Join(events.texts, "")
+	if strings.Contains(reply, "DSML") {
+		t.Errorf("reply = %q, want the DSML markup stripped", reply)
+	}
+	if !strings.Contains(reply, "create the file") {
+		t.Errorf("reply = %q, want the prose kept", reply)
+	}
+
+	// The per-turn accumulator holds the raw reply; the markup must
+	// not be in there either.
+	drv, ok := a.Driver().(*acp.DriverHandle)
+	if !ok {
+		t.Fatalf("driver type = %T, want the acp driver", a.Driver())
+	}
+	if raw := drv.TurnText(); strings.Contains(raw, "DSML") {
+		t.Errorf("TurnText() = %q, want the DSML markup stripped", raw)
+	}
+}
+
+// TestKiro_PermissionOptionsMapToKiroIds: kiro names every option
+// twice — the optionId is the answer it wants back, the name is the
+// label a human reads. The bridge has to carry both.
+func TestKiro_PermissionOptionsMapToKiroIds(t *testing.T) {
+	a, logPath := newFakeSession(t)
+
+	cancel, done := startTurn(t, a)
+	defer finishTurn(t, cancel, done)
+
+	events := collectTurn(t, a, time.Now().Add(45*time.Second), nil)
+	if events.perm == nil {
+		t.Fatalf("no approval arrived; events=%+v", events)
+	}
+
+	wantLabels := []string{"Allow", "Always allow", "Deny", "Always deny"}
+	if got := events.perm.Options; !equalStrings(got, wantLabels) {
+		t.Errorf("Options = %v, want %v", got, wantLabels)
+	}
+	wantIDs := []string{"accept", "always-accept", "reject", "always-reject"}
+	if got := events.perm.OptionIDs; !equalStrings(got, wantIDs) {
+		t.Errorf("OptionIDs = %v, want %v", got, wantIDs)
+	}
+	if events.perm.Tool != "Write File" {
+		t.Errorf("Tool = %q, want the tool title from the request", events.perm.Tool)
+	}
+
+	// Answer the way the chat layer does — with the option id.
+	if err := a.SendPermissionFor(events.perm.RequestID, "accept"); err != nil {
+		t.Fatalf("SendPermissionFor: %v", err)
+	}
+
+	// The mock must see the ACP outcome shape with the option id.
+	waitForLog(t, logPath, `"optionId":"accept"`, time.Now().Add(20*time.Second))
+}
+
+// TestKiro_StopSendsCancelAsNotification: the v3 engine answers a
+// request-shaped session/cancel with -32603, which the generic
+// bridge's SIGINT fallback does not recognise. The bridge therefore
+// sends the cancel as a notification — a frame with no id.
+func TestKiro_StopSendsCancelAsNotification(t *testing.T) {
+	a, logPath := newFakeSession(t)
+
+	cancel, done := startTurn(t, a)
+	defer finishTurn(t, cancel, done)
+
+	// Wait for the turn to be under way, then cancel it.
+	collectTurn(t, a, time.Now().Add(20*time.Second), nil)
+
+	ctx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer stopCancel()
+	if err := a.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	frame := waitForCancel(t, logPath, time.Now().Add(20*time.Second))
+	if _, ok := frame["id"]; ok {
+		t.Errorf("the session/cancel frame carries an id: %v", frame)
+	}
+	if frame["method"] != "session/cancel" {
+		t.Errorf("frame method = %v, want session/cancel", frame["method"])
+	}
+}
+
+// equalStrings compares two string slices.
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

@@ -169,6 +169,14 @@ type driver struct {
 	// a handler does NOT extend the fallback — it replaces it.
 	updateHandler atomic.Pointer[UpdateHandler]
 
+	// textFilter, when non-nil, screens inbound reply text before it
+	// reaches the reply buffer and the per-turn accumulator. A bridge
+	// installs one when its agent forwards model-side markup as plain
+	// reply text (kiro's DSML block). nil keeps every chunk unchanged.
+	// Stored as atomic.Pointer so the install (writer) and the read
+	// pump (reader) stay race-free.
+	textFilter atomic.Pointer[TextFilter]
+
 	// flushHandler, when non-nil, lets the bridge-specific UpdateHandler
 	// register a "flush any buffered text now" hook. Triggered on
 	// SessionView.FlushPending and (via the generic acp bridge) right
@@ -2051,8 +2059,10 @@ func (d *driver) handleSessionUpdate(raw json.RawMessage) {
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(update.Content, &content) == nil && content.Text != "" {
-			d.appendTurnText(content.Text)
-			d.appendAndMaybeFlush(d.textBuf, content.Text)
+			if text, ok := d.filterText(content.Text); ok {
+				d.appendTurnText(text)
+				d.appendAndMaybeFlush(d.textBuf, text)
+			}
 		}
 	case "agent_thought_chunk":
 		var content struct {
@@ -2075,8 +2085,10 @@ func (d *driver) handleSessionUpdate(raw json.RawMessage) {
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(update.Content, &content) == nil && content.Text != "" {
-			d.appendTurnText(content.Text)
-			d.appendAndMaybeFlush(d.textBuf, content.Text)
+			if text, ok := d.filterText(content.Text); ok {
+				d.appendTurnText(text)
+				d.appendAndMaybeFlush(d.textBuf, text)
+			}
 		}
 	case "usage_update":
 		// Per-turn token usage from the server's usage sessionUpdate.

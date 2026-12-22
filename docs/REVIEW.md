@@ -248,7 +248,7 @@ session 路径的 turn 结束信号有两种,`agent.DrainSession` 两种都接(�
 | 终态事件 | 走这条路的 bridge | 正文来源 |
 | --- | --- | --- |
 | `EventAgentResult` | claudecode / dsh / omp / pi | 累积的 `EventAgentText` + `Result.Text` |
-| `EventAgentDone{Reason: "settled"}` | codex / acp 系(opencode / copilot / cursor / mcode) | 累积的 `EventAgentText` |
+| `EventAgentDone{Reason: "settled"}` | codex / acp 系(opencode / copilot / cursor / mcode / kiro) | 累积的 `EventAgentText` |
 
 正文可能分两截到:bridge 在 turn 过程中以 `EventAgentText` 流出已说出的部分,结束时把还压着的尾巴放在终态事件上(claudecode / codex 的终态事件不带正文,正文全在 text 事件里)。drain 把两截按顺序拼成完整回答。
 
@@ -943,7 +943,7 @@ omp 的 `text_delta` / `thinking_delta` 只进 buffer,到 `text_end` 或工具�
 |---|---|
 | claudecode | `control_request`(走控制通道,不进模型上下文) |
 | codex | `getAuthStatus` |
-| acp(cursor / copilot / opencode / mcode 共用) | 自己的探针方法 |
+| acp(cursor / copilot / opencode / mcode / kiro 共用) | 自己的探针方法 |
 | omp / pi | `get_state` |
 | dsh | `Health` |
 | pty | 子进程存活检查 |

@@ -209,7 +209,7 @@ nightme 内建的 CLI，在 Windows 上有以下分发形式（按 PATHEXT 顺�
 // internal/bridge/claudecode/claudecode.go / codex/session.go / pi/agent.go / omp/agent.go
 child := proc.NewWith(ctx, proc.Options{HideWindow: true, Grace: proc.AgentGrace}, command, args...)
 
-// opencode / cursor / copilot / mcode —— 走通用 ACP bridge，载体是 PTY
+// opencode / cursor / copilot / mcode / kiro —— 走通用 ACP bridge，载体是 PTY
 // internal/bridge/acp/agent.go
 transport, err := pty.NewTransport(ctx, cfg.Workspace, command, args, env, cols, rows)
 

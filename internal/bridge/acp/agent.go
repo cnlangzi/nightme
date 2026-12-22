@@ -132,6 +132,12 @@ type driver struct {
 	// no load is in flight. atomic.Value holds a string.
 	loadRequestID atomic.Value
 	events        chan agent.AgentEvent
+	// eventsMu serializes deliver's send with readPump's close.
+	// The one-shot drain can return on the terminator while
+	// SendBlocks is still delivering it; Close then races the
+	// send unless close waits for in-flight delivers.
+	eventsMu     sync.RWMutex
+	eventsClosed bool
 
 	// connectedSent guards the synthesized EventAgentReady. We emit at
 	// most once per session, after the first successful session/new,
@@ -558,6 +564,11 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 	// that does a non-blocking send (drop-on-full, drop-on-
 	// closed) — same pattern as claudecode's panicDeliver.
 	panicDeliver := func(ev agent.AgentEvent) {
+		live.eventsMu.RLock()
+		defer live.eventsMu.RUnlock()
+		if live.eventsClosed {
+			return
+		}
 		select {
 		case live.events <- ev:
 		case <-live.ctx.Done():
@@ -1849,7 +1860,7 @@ func (d *driver) readPump() {
 	// starts (i.e. during handshake) — that's where the
 	// bridgeless-prototype bug lives anyway, since handshake
 	// panics happen before close(d.events) is reachable.
-	defer close(d.events)
+	defer d.closeEvents()
 
 	scanner := bufio.NewScanner(d.transport)
 	scanner.Buffer(make([]byte, 4096), maxFrameSize)
@@ -2640,6 +2651,11 @@ func (d *driver) deliver(ev agent.AgentEvent) agent.AgentEvent {
 	// below remains for live-stream backpressure: a full channel
 	// with an alive consumer blocks until either the consumer
 	// drains or ctx fires.
+	d.eventsMu.RLock()
+	defer d.eventsMu.RUnlock()
+	if d.eventsClosed {
+		return ev
+	}
 	select {
 	case d.events <- ev:
 		return ev
@@ -2650,6 +2666,19 @@ func (d *driver) deliver(ev agent.AgentEvent) agent.AgentEvent {
 	case <-d.ctx.Done():
 	}
 	return ev
+}
+
+// closeEvents closes the events channel once. Callers that send
+// take eventsMu for reading so a close cannot race an in-flight
+// deliver.
+func (d *driver) closeEvents() {
+	d.eventsMu.Lock()
+	defer d.eventsMu.Unlock()
+	if d.eventsClosed || d.events == nil {
+		return
+	}
+	close(d.events)
+	d.eventsClosed = true
 }
 
 // emit is kept as a void wrapper for callers that don't care

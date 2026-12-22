@@ -22,6 +22,10 @@ package agent_test
 //     the protocol by setting the session's `permissionMode` config
 //     option to `bypassPermissions` once the session is open
 //     (internal/bridge/mcode/permission.go).
+//   - kiro — no spawn flag exists on the v3 engine; the bridge grants
+//     full access over the protocol by setting the session's
+//     `autopilot` config option to `on` once the session is open
+//     (internal/bridge/kiro/permission.go).
 
 import (
 	"testing"

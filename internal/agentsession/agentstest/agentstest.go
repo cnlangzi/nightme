@@ -66,6 +66,13 @@ func SetPID(as *agentsession.AgentSession, pid int) {
 	as.SetPID(pid)
 }
 
+// SetRetryBaseDelay shortens the base interval of the delivery
+// backoff so a test does not have to wait out the production
+// seconds. Production always uses the package constant.
+func SetRetryBaseDelay(as *agentsession.AgentSession, d time.Duration) {
+	as.SetRetryBaseDelay(d)
+}
+
 // WaitReady polls IsReady until it returns true or timeout elapses.
 // Returns true on ready, false on timeout.
 //

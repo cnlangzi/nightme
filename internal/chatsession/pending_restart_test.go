@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cnlangzi/nightme/internal/agent"
+	"github.com/cnlangzi/nightme/internal/agentsession/agentstest"
 )
 
 // TestAnswerHealRequest_RestartSendsQueuedMessagesToTheNewBridge
@@ -47,6 +48,10 @@ func TestAnswerHealRequest_RestartSendsQueuedMessagesToTheNewBridge(t *testing.T
 	// not accepting writes yet, so the queue has to be flushed again
 	// once the session is back.
 	sp.failSends = 1
+	// The refused write puts the delivery into a backoff, and the
+	// queue waits for it. The production backoff is a second; the
+	// test does not need to wait that long.
+	agentstest.SetRetryBaseDelay(as, 20*time.Millisecond)
 
 	if !cs.AnswerHealRequest(card.RequestID, HealOptionRestart) {
 		t.Fatal("AnswerHealRequest did not claim the click")
@@ -59,8 +64,10 @@ func TestAnswerHealRequest_RestartSendsQueuedMessagesToTheNewBridge(t *testing.T
 	if replacement == nil {
 		t.Fatal("the replacement bridge is missing")
 	}
-	if got := replacement.sentText(); !strings.Contains(got, "queued behind the wedged turn") {
-		t.Errorf("the new bridge received %q, want the queued message", got)
+	if !waitFor(func() bool {
+		return strings.Contains(replacement.sentText(), "queued behind the wedged turn")
+	}, 5*time.Second) {
+		t.Errorf("the new bridge received %q, want the queued message", replacement.sentText())
 	}
 	if got := wedged.sentText(); strings.Contains(got, "queued behind the wedged turn") {
 		t.Errorf("the wedged bridge received %q, want the queued message to wait for the new bridge", got)

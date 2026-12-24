@@ -264,6 +264,38 @@ type AgentSession struct {
 	// a 429 from the API is a fact, not a line of prose.
 	promptErr error
 
+	// Delivery failure state (guarded by asMu). See failure.go.
+	//
+	// turnFailures counts the consecutive failures with the same
+	// error text on the current bridge; turnFailureText is that
+	// text. A failure with a different text starts a new count — the
+	// bridge may be fine and the message may be the problem.
+	turnFailures    int
+	turnFailureText string
+	// retryDelay is the current delivery backoff interval and
+	// retryNotBefore the earliest moment the next attempt may run.
+	// A bridge replacement keeps both: the episode is still failing.
+	retryDelay     time.Duration
+	retryNotBefore time.Time
+	// episodeFailures counts the failed delivery attempts since the
+	// last success; episodeReplacements the bridges replaced inside
+	// that episode; episodeNotified whether the user was told.
+	episodeFailures     int
+	episodeReplacements int
+	episodeNotified     bool
+	// replacementArmed is true while the current bridge may still be
+	// replaced. A respawn arms it again (a fresh bridge deserves a
+	// fresh verdict); a replacement disarms it (this bridge has had
+	// its chance).
+	replacementArmed bool
+	// failureAnchor / failurePromptID name the message whose
+	// delivery failed — the notice lands on that card.
+	failureAnchor   string
+	failurePromptID string
+	// retryBase overrides the production backoff base. Zero means
+	// the production value; tests shorten the wait.
+	retryBase time.Duration
+
 	// Stall detection state (guarded by asMu). See stall.go.
 	//
 	// stallPromptID names the prompt the current stall episode
@@ -345,6 +377,9 @@ func newAgentSessionRuntime(id, chatSessionID, agentName, cwd string, opts []Age
 		stat:          StatusDetached,
 		eventQueue:    make(chan EnrichedEvent, queueCap),
 		EventBus:      services.NewEventBus[EnrichedEvent](),
+		// The first bridge may still be replaced: it has not had
+		// its verdict yet.
+		replacementArmed: true,
 	}
 	as.pid = 0
 	// Not yet activated; flips false on first Submit success (or,
@@ -1158,6 +1193,13 @@ func (as *AgentSession) respawn(
 	// making the NEXT respawn drop a session id that is now the
 	// current conversation.
 	as.freshPending = false
+	// A new bridge is a new generation: the failure count belongs to
+	// the bridge that failed, not to the message. The backoff stays
+	// — the episode may still be failing — and the fresh bridge gets
+	// its own verdict.
+	as.turnFailures = 0
+	as.turnFailureText = ""
+	as.replacementArmed = true
 	persist := as.persist
 	as.asMu.Unlock()
 
@@ -1352,10 +1394,25 @@ func (as *AgentSession) Submit(p *Prompt) error {
 	sendStarted := time.Now()
 	err := h.SendBlocks(as.OpContext(), p.Blocks)
 	if err != nil {
-		slog.Warn("chatsession: Submit SendBlocks FAILED",
-			"chat_id", as.ChatSessionID,
-			"as_id", as.ID,
-			"err", err)
+		// The failure is recorded before the rollback: the
+		// decision to replace the bridge and the backoff it
+		// installs belong to the failure, not to the cleanup.
+		//
+		// Only the first failure of an episode is worth a WARN:
+		// a bridge that fails every attempt would otherwise
+		// write one WARN line per attempt for as long as the
+		// episode lasts.
+		if as.noteDeliveryFailure(err, p, h) {
+			slog.Warn("chatsession: Submit SendBlocks FAILED",
+				"chat_id", as.ChatSessionID,
+				"as_id", as.ID,
+				"err", err)
+		} else {
+			slog.Debug("chatsession: Submit SendBlocks FAILED",
+				"chat_id", as.ChatSessionID,
+				"as_id", as.ID,
+				"err", err)
+		}
 		// Roll back the commit. Without this, a failed Submit
 		// would leave currentPrompt + isReady=false set, and the
 		// next TryFlush would skip (as_not_ready) until something
@@ -1368,6 +1425,9 @@ func (as *AgentSession) Submit(p *Prompt) error {
 		as.isReady.Store(true)
 		return err
 	}
+	// The bridge worked: the failure episode is over. The backoff,
+	// the failure count and the episode counters all start over.
+	as.noteDeliverySuccess()
 	slog.Info("agentsession: SendBlocks returned",
 		"chat_id", as.ChatSessionID,
 		"as_id", as.ID,
@@ -1762,4 +1822,13 @@ func (as *AgentSession) SetCurrentPrompt(p *Prompt) {
 // production flips it through Submit / endPrompt.
 func (as *AgentSession) SetIsReady(v bool) {
 	as.isReady.Store(v)
+}
+
+// SetRetryBaseDelay overrides the base interval of the delivery
+// backoff. Test affordance — production always uses the constant
+// retryBaseDelay. A value of zero restores the production base.
+func (as *AgentSession) SetRetryBaseDelay(d time.Duration) {
+	as.asMu.Lock()
+	as.retryBase = d
+	as.asMu.Unlock()
 }

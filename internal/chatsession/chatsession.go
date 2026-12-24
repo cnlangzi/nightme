@@ -347,6 +347,11 @@ type ChatSession struct {
 	// the other's batch.
 	flushMu sync.Mutex
 
+	// retryMu guards retryWakeups — the pending delivery-backoff
+	// wake-ups, one per AgentSession. See retry.go.
+	retryMu      sync.Mutex
+	retryWakeups map[string]*retryWakeup
+
 	// ctx is the per-ChatSession context. Lives for the chat's
 	// lifetime (until daemon shutdown). It is the PARENT context
 	// every AgentSession active on this chat derives its own
@@ -1264,6 +1269,9 @@ func (cs *ChatSession) MarkShuttingDown() {
 	cs.mu.Lock()
 	cs.shuttingDown = true
 	cs.mu.Unlock()
+	// A pending delivery wake-up would flush the queue of a chat
+	// that is going away.
+	cs.cancelRetryWakeups()
 }
 
 // IsShuttingDown reports whether the daemon marked this chat as
@@ -1478,7 +1486,7 @@ func (cs *ChatSession) buildPromptLocked(batch []Message) *Prompt {
 func (cs *ChatSession) TryFlush() error {
 	as, reason := cs.drainTarget()
 	if reason != "" {
-		cs.logFlushSkip(reason, as)
+		cs.skipFlush(reason, as)
 		return nil
 	}
 
@@ -1500,7 +1508,7 @@ func (cs *ChatSession) TryFlush() error {
 	// lock.
 	as, reason = cs.drainTarget()
 	if reason != "" {
-		cs.logFlushSkip(reason, as)
+		cs.skipFlush(reason, as)
 		return nil
 	}
 
@@ -1596,6 +1604,11 @@ func (cs *ChatSession) TryFlush() error {
 	err := as.Submit(p)
 	if err != nil {
 		cs.queue.Rewind()
+		// The AS is in a backoff window now. Nothing else would
+		// retry the queue: a bridge that keeps failing produces
+		// no prompt end and no replacement event, so the wake-up
+		// is what brings the delivery back.
+		cs.scheduleRetryWakeup(as)
 		return err
 	}
 
@@ -1635,8 +1648,25 @@ func (cs *ChatSession) drainTarget() (*AgentSession, string) {
 		// StatusRunning && Handle() != nil mismatch and respawns
 		// a fresh bridge with --resume.
 		return as, "as_status_exited"
+	case as.RetryNotBefore().After(time.Now()):
+		// The last delivery to this AS failed and the backoff has
+		// not expired yet. The wake-up armed by that failure
+		// retries the queue when it does.
+		return as, drainReasonBackoff
 	}
 	return as, ""
+}
+
+// skipFlush records why a drain did not run.
+//
+// A drain that skips because the backoff still runs keeps a wake-up
+// armed for the moment the backoff ends, so the queue is retried even
+// if the wake-up that brought us here fired early.
+func (cs *ChatSession) skipFlush(reason string, as *AgentSession) {
+	cs.logFlushSkip(reason, as)
+	if reason == drainReasonBackoff {
+		cs.scheduleRetryWakeup(as)
+	}
 }
 
 // logFlushSkip records why a drain did not run.
@@ -1749,7 +1779,25 @@ func (cs *ChatSession) DropQueue() int {
 	for _, m := range cleared {
 		cs.emitMessageDropped(m)
 	}
+	// The messages the backoff was holding back are gone, so the
+	// backoff has nothing left to hold back.
+	cs.resetDeliveryFailures()
 	return len(cleared)
+}
+
+// resetDeliveryFailures clears the delivery-failure state of every
+// AgentSession in the pool: the failure count, the backoff and the
+// episode counters.
+func (cs *ChatSession) resetDeliveryFailures() {
+	cs.mu.RLock()
+	ases := make([]*AgentSession, 0, len(cs.pool))
+	for _, as := range cs.pool {
+		ases = append(ases, as)
+	}
+	cs.mu.RUnlock()
+	for _, as := range ases {
+		as.ResetDeliveryFailures()
+	}
 }
 
 // QueueLen returns the current queue size (0 if empty).

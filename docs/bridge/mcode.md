@@ -189,7 +189,9 @@ mcode 的问卷（`ask_user_question`）走哪条通道，由客户端在 `initi
 
 某条挂起超过 `session.pending_request_timeout_min`（默认 5 分钟，env `NIGHTME_SESSION_PENDING_REQUEST_TIMEOUT_MIN`）时重发；挂起满 **2 倍阈值**（默认 10 分钟）仍无人作答，chat 层给 bridge 发一个**空答案**（`SendPermissionFor(key, "")`），表示"没人作答"：driver 用请求自带的 decline 编码器应答，mcode 收到 `{"action":"decline"}`，问卷就此结束，agent 不再无限期 park。空答案**不会**被当成任何一个选项 —— 超时对审批是"取消"，不是"同意"。重发的卡片自带一个阈值的作答窗口：watcher 第一次看到这条请求时它可能已经挂了很久，卡片不会和降级同时发出去（那样卡片到用户手里就已经是废卡）。
 
-driver 侧没有载荷的挂起请求走 chat 级的确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 先确认 bridge 的挂起队列里确实还有这条请求（卡片是上一轮轮询发的，题目可能已经答完），然后只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）链路重启会话；重启完成后 chat 层补一次 `TryFlush` —— 旧桥将死时那次 flush 写进的是一个正在死的进程，补的那次才让积压消息进到新桥。点 `Not now` 则不再发卡。bridge 活着、`Ping` 正常，所以 stall 探测看不到这种故障，自愈是独立信号。
+driver 侧没有载荷的挂起请求走 chat 级的确认卡（`RequestID` 前缀 `heal:`，选项 `Restart session` / `Not now`），同一请求最多两张。确认卡的点击由 chat 层认领，**不进入 driver 的挂起队列**。点 `Restart session` 先确认 bridge 的挂起队列里确实还有这条请求（卡片是上一轮轮询发的，题目可能已经答完），然后只关闭该 AgentSession 的 bridge 句柄（不调用 `as.Close()`，那会置 `closedByUser` 并阻止 respawn），由既有的 readpump → `KindLifecycle{StatusExited}` → `RestartFromDeath`（保留 `--resume`）链路重启会话；重启完成后 chat 层补一次 `TryFlush` —— 旧桥将死时那次 flush 写进的是一个正在死的进程，补的那次才让积压消息进到新桥。点 `Not now` 则不再发卡。
+
+**bridge 活着、每轮投递却都失败**：bridge 的进程活着、控制通道正常（`Ping` 有应答），但每一轮 `session/prompt` 都以同一个错误失败。stall 探测盯的是 turn 的进展，看不到这种故障 —— 它测的是"agent 还在不在干活"，不是"这一轮送进去的东西被不被接受"。投递失败由另一条契约兜底（见 `docs/bridge/acp.md` 的投递失败恢复）：同一个 bridge 上连续同文案的失败攒到 3 次就换掉这个 bridge，投递重投按 1s、2s、4s、8s、16s、32s、60s 退避。
 
 **通道二：权限（回落路径）**
 

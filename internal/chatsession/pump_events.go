@@ -207,6 +207,11 @@ func (cs *ChatSession) routeEvent(as *AgentSession, ev EnrichedEvent) {
 					slog.Warn("chatsession: immediate respawn after bridge death failed",
 						"chat_id", ev.ChatID, "as_id", ev.AgentSessionID,
 						"err", err)
+					// The restart did not bring the agent
+					// back. Recovery is impossible here, so
+					// the user is told once — the same
+					// notice the failed deliveries raise.
+					as.NotifyDeliveryFailure()
 				} else {
 					// F-61: drain queue with the freshly-
 					// respawned AS. Any further queued user

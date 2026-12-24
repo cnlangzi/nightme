@@ -445,3 +445,43 @@ probe unchanged. Measured against the real CLIs:
 Tests: `internal/bridge/acp/ping_test.go` (fake agent over a pipe),
 `internal/bridge/{copilot,opencode,cursor,mcode}/ping_real_unix_test.go`
 (real CLIs, opt-in).
+
+---
+
+## 9. 投递失败的恢复
+
+`session/prompt` 可以在 bridge 本身健康的情况下失败：agent 答得动控制通道，却把每一轮
+prompt 都用同一个错误退回来。这种 bridge 永远不死，death → respawn 链路自己不会响。
+
+判定只看一件事：**同一个 bridge 上连续同文案的失败次数**。错误文案每次都不同，说明是
+消息本身有问题（bridge 没事）；文案每次都一样，说明这个 bridge 坏了。判定不依赖错误
+文案本身，也不依赖任何 agent 专属的错误分类。
+
+失败状态挂在 `AgentSession` 上（它知道 bridge 的代际），队列与调度归 `ChatSession`：
+
+| 状态 | 含义 |
+|---|---|
+| `turnFailures` | 当前 bridge 上连续同文案的失败次数；错误文本不同则归一为一 |
+| `turnFailureText` | 上一次失败的错误文本 |
+| `retryDelay` / `retryNotBefore` | 投递退避间隔与下一次允许投递的时刻 |
+| `episodeReplacements` | 当前失败 episode 内已替换的 bridge 数 |
+
+一次成功的投递把计数与退避一起归零，失败 episode 随之结束。
+
+**替换**：同一个 bridge 上攒够 3 次同文案失败就换掉它。换法是**只关 bridge 句柄**
+（`agent.Agent.Close()`），不调 `AgentSession.Close()` —— 后者会置 `closedByUser`，从而
+抑制 respawn。句柄关闭之后走既有的 readpump → `KindLifecycle{StatusExited}` →
+`RestartFromDeath`（保留 `--resume`）链路，新 bridge 落地后 `ChatSession` 补一次 flush，
+队列里的消息随之投给新 bridge。新 bridge 是新的一代，失败计数从零开始；退避**不**跟着
+归零 —— episode 还在失败，归零会让替换以几秒一次的频率反复重生 bridge。
+
+**退避**：投递失败后重投间隔依次是 1s、2s、4s、8s、16s、32s、60s，之后封顶在 60s。
+退避到期前 `ChatSession.TryFlush` 跳过投递（原因码 `as_backoff`），到期后由 chat 层自己
+再触发一次 flush —— 不需要用户再发消息。`/close`、`/new` 清空队列时退避状态一并清零。
+
+**上限与告知**：一个失败 episode 最多替换 3 个 bridge；达到上限后不再替换，只继续退避。
+episode 内第 2 次替换说明自动恢复没起作用，聊天里收到一条说明（英文 ASCII，写清 agent
+反复失败、已经尝试重启、用户能做什么）；respawn 本身失败同样发一条。一个 episode 只发
+一次，恢复之后重新计。
+
+失败计数与替换状态在 `internal/agentsession`，退避与唤醒在 `internal/chatsession`。

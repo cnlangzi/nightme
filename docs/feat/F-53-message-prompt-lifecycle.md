@@ -58,8 +58,10 @@
 4. **主动清空 ≠ 投递失败**。用户/系统主动清空队列（例如切换 agent、重置对话）和"尝试提交但没成功"
    是两件性质不同的事，需要用不同的终态区分，不能都含糊地叫"丢弃"。
 5. **`Queued` 状态的天然重投**：SendBlocks 失败后消息仍 `Queued`，下次 `TryFlush`（下次
-   `QueueUserMessage`、上一个 turn 的 `KindPromptEnded`、bridge 死亡后的 respawn）会再投递一次。
-   **不**引入 timer 重试、**不**做去重；用户接受重复投递（agent 自己按幂等性兜底）。
+   `QueueUserMessage`、上一个 turn 的 `KindPromptEnded`、bridge 死亡后的 respawn、投递退避到期
+   的唤醒）会再投递一次。**不**做去重；用户接受重复投递（agent 自己按幂等性兜底）。
+   重投带退避：投递失败后间隔依次是 1s、2s、4s、8s、16s、32s、60s，封顶在 60s；同一个 bridge
+   上连续同文案失败 3 次就换掉这个 bridge（见 `docs/bridge/acp.md` 的投递失败恢复）。
 
 ---
 
@@ -83,7 +85,7 @@
 
 | 阶段 | 含义 | 触发点 |
 |---|---|---|
-| `Queued` | 已收到，正在等待被提交；或提交尝试失败后仍在等待 | `internal/runtime/dispatcher.go` 在 `QueueUserMessage` 之前 emit `agent.MessageQueued`；提交失败时该批次被 `Rewind` 回队列待重投 |
+| `Queued` | 已收到，正在等待被提交；或提交尝试失败后仍在等待 | `internal/runtime/dispatcher.go` 在 `QueueUserMessage` 之前 emit `agent.MessageQueued`；提交失败时该批次被 `Rewind` 回队列，退避到期后重投 |
 | `Submitted` | 已经正式交给 agent | `ChatSession.TryFlush` 在 `AgentSession.Submit` 返回 nil 后 emit `agent.MessageSubmitted` |
 | `Dropped` | 被主动清空，从未提交 | `ChatSession.DropQueue`（由 `/close`、`/new` 触发）对每条被清空的消息 emit `agent.MessageDropped`；不覆盖投递失败 |
 
@@ -93,8 +95,12 @@
 **关键澄清（投递失败时的行为）**：如果提交尝试本身失败了（例如发送给 agent 时报错），候选
 `Prompt` 被丢弃（`AgentSession.Submit` 回滚 `currentPrompt`），对应的消息**仍然停留在 `Queued`**——
 既不转 `Submitted`，也不转 `Dropped`。队列把该批次 `Rewind` 回 pending 区，下次 `TryFlush`
-（下次 `QueueUserMessage` / 上一个 turn 的 `KindPromptEnded` / bridge 死亡后的 respawn）会自然重投
-——这是设计上唯一允许的"重试机制"，不引入 timer / 补偿 / 去重。
+（下次 `QueueUserMessage` / 上一个 turn 的 `KindPromptEnded` / bridge 死亡后的 respawn / 投递退避
+到期的唤醒）会自然重投——这是设计上唯一允许的"重试机制"，不引入补偿 / 去重。
+
+重投不是立刻发生的：投递失败后进入退避窗口，窗口内 `TryFlush` 跳过投递（原因码
+`as_backoff`），到期后 chat 层自己再触发一次 flush。退避只被一次成功的投递清零；bridge
+被替换时退避原样保留 —— 替换不等于恢复，episode 还在失败。
 
 ### 4.2 `Prompt`
 
@@ -173,7 +179,9 @@ per-chat 的 ID→Message 索引；这些 `Message` 是不可变的，没有消�
   `agent.MessageSubmitted`；失败路径不会到达此状态。
 - `Queued → Dropped`：仅当消息被主动从队列清空（`/close`、`/new` 走 `ChatSession.DropQueue`），
   不覆盖投递失败。
-- 投递尝试失败：候选 `Prompt` 被丢弃，消息保持 `Queued`；下次 `TryFlush` 自动重投（§3 原则 5）。
+- 投递尝试失败：候选 `Prompt` 被丢弃，消息保持 `Queued`；退避到期后 `TryFlush` 自动重投
+  （§3 原则 5）。同一个 bridge 上连续同文案失败 3 次就换掉这个 bridge，替换期间消息仍
+  留在队列里 —— 替换不产生 `Dropped`。
 
 投递阶段不是消息上的字段，而是 wire 事件流上的一次性转换：**`Message` 不会因为它所属 `Prompt` 后续的
 执行结果而改变自己的投递阶段**。这是与（消息状态镜像 Prompt 终态、需要 fan-out）最大的区别，也是

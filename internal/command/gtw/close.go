@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/cnlangzi/nightme/internal/chatsession"
@@ -378,22 +379,26 @@ func RunClose(
 			command.FailedOutcome(http.StatusConflict, "the worktree has uncommitted changes")), nil
 	}
 
-	// --- step 4: git worktree remove ------------------------------
-	if err := WorktreeRemove(ctx, c.RepoRoot, c.Worktree, false, deps.Git); err != nil {
-		// Don't roll back — the yml still reflects the (still-
-		// attached) fix. User can retry once they understand the
-		// git error.
-		stderr := ""
-		if we, ok := errors.AsType[*WorktreeError](err); ok {
-			stderr = tailLines(we.Stderr, 10)
-		}
+	if restored, err := removeCloseWorktree(ctx, c, deps.Git); err != nil {
+		stderr := stderrFromWorktreeErr(err)
 		body := fmt.Sprintf("❌ git worktree remove failed: %v", err)
 		if stderr != "" {
-			body += "\n[git stderr tail]\n" + stderr
+			body += "\n[git stderr tail]\n" + tailLines(stderr, 10)
+		}
+		if runtime.GOOS == "windows" {
+			for line := range strings.SplitSeq(stderr, "\n") {
+				if strings.HasSuffix(strings.TrimSpace(line), ": Filename too long") {
+					body += "\nWindows long-path cleanup failed; shorten the remaining long paths."
+					break
+				}
+			}
+			if restored {
+				body += "\nThe Git worktree and GTW state were restored; the local branch was kept. Resolve the file deletion error and retry `/gtw close`."
+			} else {
+				body += fmt.Sprintf("\nThe local branch was kept. Check the remaining files at %s and the Git worktree registration manually before retrying.", c.Worktree)
+			}
 		}
 		if labels.changed() {
-			// Local state untouched — put the issue's labels back
-			// so a retry converges on the same starting state.
 			body += "\n" + restoreIssueLabels(ctx, labels)
 		}
 		return replyOutcome(ctx, cs.Emitter(), chatID, messageID, withWarning(body),
@@ -434,7 +439,8 @@ func RunClose(
 	// a full close, so a "branch not merged" refusal would be
 	// hostile. Recovery remains possible via reflog if needed.
 	// Mirrors the rollback path in fix.go.
-	if _, brStderr, brErr := deps.Git.Run(ctx, c.RepoRoot, "branch", "-D", c.Branch); brErr != nil {
+	branchDeleteArgs := closeGitArgs("branch", "-D", c.Branch)
+	if _, brStderr, brErr := deps.Git.Run(ctx, c.RepoRoot, branchDeleteArgs...); brErr != nil {
 		// The issue's labels are only this close's business in the
 		// `--done` mode; in the default mode they were never touched.
 		labelsNote := "(the issue's labels were left alone — the worktree is already gone, so there is no fix left to close)"
@@ -444,9 +450,9 @@ func RunClose(
 		body := fmt.Sprintf(
 			"❌ git branch -D %s failed: %v\n"+
 				"[git stderr tail]\n%s\n"+
-				"hint: worktree at %s is already removed; clean up the branch manually with `git branch -D %s`\n"+
+				"hint: worktree at %s is already removed; from the main repository, clean up the branch manually with `git %s`\n"+
 				"%s",
-			c.Branch, brErr, tailLines(brStderr, 10), c.Worktree, c.Branch, labelsNote,
+			c.Branch, brErr, tailLines(brStderr, 10), c.Worktree, strings.Join(branchDeleteArgs, " "), labelsNote,
 		)
 		// No compensation here. The worktree is gone, and with it the
 		// yml — the recovery source of truth. A retry cannot converge
@@ -1121,6 +1127,13 @@ func finalizePRLabels(
 	}, warning
 }
 
+func closeGitArgs(args ...string) []string {
+	if runtime.GOOS == "windows" {
+		return append([]string{"-c", "core.longpaths=true"}, args...)
+	}
+	return args
+}
+
 // assertWorktreeClean returns a user-friendly error if `dir` has
 // any porcelain-visible changes (modified / added / deleted /
 // renamed / copied / unmerged conflicts / untracked). Returns
@@ -1131,7 +1144,7 @@ func finalizePRLabels(
 // the semantics are consistent across the package.
 func assertWorktreeClean(ctx context.Context, dir string, deps HandlerDeps) error {
 	stdout, stderr, err := deps.Git.Run(ctx, dir,
-		"--no-optional-locks", "status", "--porcelain")
+		closeGitArgs("--no-optional-locks", "status", "--porcelain")...)
 	if err != nil {
 		return gitErr(fmt.Sprintf("❌ git status in %s failed", dir), err, stderr)
 	}

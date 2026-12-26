@@ -665,16 +665,7 @@ func WorktreeAdd(ctx context.Context, dir, newBranch, path, base string, git Git
 // WorktreeRemove runs `git worktree remove [<--force>] <path>` from
 // inside `dir` (which MUST be the main repo root — git refuses to
 // run `worktree remove` from inside a worktree itself, returning
-// "fatal: cannot remove the current working directory"). Used by
-// /gtw close (F-XX §14.5) to tear down the worktree that /gtw fix
-// created.
-//
-// force=true maps to `git worktree remove --force <path>`, which
-// skips the "worktree contains modified or untracked files" safety
-// net. /gtw close passes its parsed --force flag straight through
-// (RunClose's step 4); this skips the worktree dirty check (step 3)
-// too, so the user can opt into destroying uncommitted edits in one
-// flag.
+// "fatal: cannot remove the current working directory").
 //
 // F-PATHUTIL-001 §5.2 (regression for the gtw-close "Invalid
 // argument" bug on Windows): the worktree path is Normalized for
@@ -694,10 +685,10 @@ func WorktreeAdd(ctx context.Context, dir, newBranch, path, base string, git Git
 // On failure the returned *WorktreeError carries the git stderr
 // tail so the caller can render a useful "why did it fail" reply.
 func WorktreeRemove(ctx context.Context, dir, path string, force bool, git GitRunner) error {
-	args := []string{"worktree", "remove"}
-	if force {
-		args = append(args, "--force")
-	}
+	return worktreeRemove(ctx, dir, path, force, git)
+}
+
+func worktreeRemove(ctx context.Context, dir, path string, force bool, git GitRunner, gitOptions ...string) error {
 	np, err := pathutil.NormalizeForGit(path)
 	if err != nil {
 		return &WorktreeError{
@@ -705,9 +696,11 @@ func WorktreeRemove(ctx context.Context, dir, path string, force bool, git GitRu
 			Err: fmt.Errorf("normalize worktree path %q: %w", path, err),
 		}
 	}
-	path = np
-	args = append(args, path)
-	_, stderr, err := git.Run(ctx, dir, args...)
+	args := append(gitOptions, "worktree", "remove")
+	if force {
+		args = append(args, "--force")
+	}
+	_, stderr, err := git.Run(ctx, dir, append(args, np)...)
 	if err != nil {
 		return &WorktreeError{
 			Op:     "worktree_remove",

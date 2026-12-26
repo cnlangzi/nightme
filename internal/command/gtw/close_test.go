@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -123,6 +124,9 @@ type programmableGit struct {
 }
 
 func (p *programmableGit) Run(_ context.Context, dir string, args ...string) (string, string, error) {
+	if len(args) >= 2 && args[0] == "-c" && args[1] == "core.longpaths=true" {
+		args = args[2:]
+	}
 	p.calls = append(p.calls, append([]string(nil), args...))
 
 	switch {
@@ -497,6 +501,69 @@ func TestRunClose_GitRemoveFails(t *testing.T) {
 	}
 }
 
+func TestRunClose_WindowsWorktreeCleanupFailure(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows worktree cleanup diagnostics")
+	}
+	for _, tc := range []struct {
+		name, stderr string
+		longPath     bool
+	}{
+		{"long path", "error: failed to delete 'wt': Filename too long\r\n", true},
+		{"other error", "error: failed to delete 'Filename too long': Permission denied", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wt, repoRoot := t.TempDir(), t.TempDir()
+			rig := newCloseRig(t)
+			prov := newFakeGitProvider(ProviderGitHub, "github.com")
+			seedFixRemote(t, rig, prov, wt, repoRoot)
+			seedPR(t, prov, "fix/42-test", 7, LabelReady)
+			rig.git.worktreeRemoveErr = &fakeExitError{code: 255, msg: "exit status 255"}
+			rig.git.worktreeRemoveStderr = tc.stderr
+
+			work := rig.cs.Hold("msg-1")
+			ctx := chatsession.WithWork(context.Background(), work)
+			_, err := RunClose(ctx, rig.cs, rig.deps, rig.cs.ChatID, "msg-1", true)
+			card := rig.rec.lastText()
+			work.Release()
+			if err != nil {
+				t.Fatalf("RunClose: %v", err)
+			}
+			if got := settledOutcomeOfClose(t, rig.rec); got == nil || got.Success {
+				t.Errorf("settled outcome = %+v, want failure", got)
+			}
+			if _, err := ReadGTWYml(wt); err != nil {
+				t.Errorf("worktree state not preserved: %v", err)
+			}
+			if got := rig.cs.SelectedCwd(); got != wt {
+				t.Errorf("SelectedCwd = %q, want %q", got, wt)
+			}
+			removals := 0
+			for _, args := range rig.git.calls {
+				if len(args) >= 2 && args[0] == "branch" && args[1] == "-D" {
+					t.Errorf("branch deletion ran after removal failed: %v", args)
+				}
+				if len(args) >= 2 && args[0] == "worktree" && args[1] == "remove" {
+					removals++
+				}
+			}
+			if removals != 1 {
+				t.Errorf("worktree removal attempted %d times, want 1", removals)
+			}
+			assertLabels(t, prov, LabelAssigned, LabelWIP)
+			assertPRLabels(t, prov, 7, LabelReady)
+			for _, want := range []string{"git worktree remove failed", "manually", wt} {
+				if !strings.Contains(card, want) {
+					t.Errorf("reply missing %q:\n%s", want, card)
+				}
+			}
+			if got := strings.Contains(card, "Windows long-path cleanup failed"); got != tc.longPath {
+				t.Errorf("long-path diagnostic present = %v, want %v:\n%s", got, tc.longPath, card)
+			}
+		})
+	}
+}
+
 // TestRunClose_BranchDeleteFails verifies the new step-5 branch
 // delete: when `git branch -D` errors AFTER the worktree has
 // already been removed, RunClose surfaces a manual cleanup hint
@@ -564,8 +631,12 @@ func TestRunClose_BranchDeleteFails(t *testing.T) {
 	if !strings.Contains(got, "worktree at") || !strings.Contains(got, "already removed") {
 		t.Errorf("reply missing manual cleanup hint:\n%s", got)
 	}
-	if !strings.Contains(got, "git branch -D fix/42-test") {
-		t.Errorf("reply missing concrete cleanup command:\n%s", got)
+	want := "git branch -D fix/42-test"
+	if runtime.GOOS == "windows" {
+		want = "git -c core.longpaths=true branch -D fix/42-test"
+	}
+	if !strings.Contains(got, want) {
+		t.Errorf("reply missing concrete cleanup command %q:\n%s", want, got)
 	}
 }
 

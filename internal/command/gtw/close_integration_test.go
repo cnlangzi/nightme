@@ -133,6 +133,53 @@ func TestIntegration_FixCloseRoundTrip(t *testing.T) {
 	}
 }
 
+func TestIntegration_CloseWindowsLongPaths(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Git for Windows long-path handling")
+	}
+	repoRoot := initRepoIn(t, shortTempDir(t))
+	wt := filepath.Join(repoRoot, "wt")
+	const branch = "fix/42-test"
+	mustGit(t, repoRoot, "config", "core.longpaths", "false")
+	mustGit(t, repoRoot, "remote", "add", "origin", "https://github.com/cnlangzi/nightme.git")
+	mustGit(t, repoRoot, "worktree", "add", "-b", branch, wt)
+	if err := os.WriteFile(filepath.Join(repoRoot, ".git", "info", "exclude"), []byte("/.nightme/\n/deep/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(wt, "deep", strings.Repeat("a", 120), strings.Repeat("b", 120), strings.Repeat("c", 120))
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "ignored.txt"), []byte("test"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rig := newCloseRig(t)
+	prov := newFakeGitProvider(ProviderGitHub, "github.com")
+	seedFixRemote(t, rig, prov, wt, repoRoot)
+	seedPR(t, prov, branch, 7, LabelReady, "bug")
+	rig.deps.Git = ExecGitRunner{}
+	if _, err := RunClose(context.Background(), rig.cs, rig.deps, rig.cs.ChatID, "msg-1", true); err != nil {
+		t.Fatalf("RunClose: %v", err)
+	}
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Errorf("worktree not removed: stat err=%v\n%s", err, rig.rec.lastText())
+	}
+	if got := rig.cs.SelectedCwd(); !pathsEqual(got, repoRoot) {
+		t.Errorf("SelectedCwd = %q, want %q", got, repoRoot)
+	}
+	if out, _ := mustGitOut(t, repoRoot, "worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 1 {
+		t.Errorf("expected only the main worktree:\n%s", out)
+	}
+	if out, _ := mustGitOut(t, repoRoot, "branch", "--list", branch); out != "" {
+		t.Errorf("branch was not deleted: %s", out)
+	}
+	if out, _ := mustGitOut(t, repoRoot, "config", "--local", "--get", "core.longpaths"); strings.TrimSpace(out) != "false" {
+		t.Errorf("repository core.longpaths = %q, want unchanged false", out)
+	}
+	assertPRLabels(t, prov, 7, "bug")
+}
+
 // TestIntegration_CloseRejectsDirty verifies that a real
 // uncommitted change inside the worktree causes RunClose to
 // fail without touching the worktree on disk.

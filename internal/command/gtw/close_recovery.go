@@ -19,6 +19,7 @@ import (
 type closeWorktreeBackup struct {
 	dir, worktree, gitDir string
 	registration          os.FileInfo
+	missingBefore         string
 }
 
 func removeCloseWorktree(ctx context.Context, c Context, git GitRunner) (restored bool, err error) {
@@ -85,6 +86,12 @@ func saveCloseWorktree(ctx context.Context, worktree string, git GitRunner) (*cl
 	}
 	backup := &closeWorktreeBackup{dir: dir, worktree: worktree, gitDir: gitDir, registration: registration}
 	if err := backup.save(gitLink, state); err != nil {
+		backup.discard()
+		return nil, err
+	}
+	// A clean status can hide missing files marked assume-unchanged.
+	backup.missingBefore, err = listMissingWorktreeFiles(ctx, worktree, git)
+	if err != nil {
 		backup.discard()
 		return nil, err
 	}
@@ -156,10 +163,8 @@ func (b *closeWorktreeBackup) restore(ctx context.Context, git GitRunner) (bool,
 	if err != nil {
 		return false, err
 	}
-	if !restored && !checkoutRestored {
-		return false, nil
-	}
-	return true, restoreDeletedWorktreeFiles(ctx, b.worktree, git)
+	filesRestored, err := restoreDeletedWorktreeFiles(ctx, b.worktree, b.missingBefore, git)
+	return restored || checkoutRestored || filesRestored, err
 }
 
 func restoreMissingCloseFiles(dst, src string) (bool, error) {
@@ -215,10 +220,25 @@ func restoreMissingCloseFiles(dst, src string) (bool, error) {
 	return restored, err
 }
 
-func restoreDeletedWorktreeFiles(ctx context.Context, worktree string, git GitRunner) error {
+func listMissingWorktreeFiles(ctx context.Context, worktree string, git GitRunner) (string, error) {
 	out, stderr, err := git.Run(ctx, worktree, closeGitArgs("ls-files", "--deleted", "-z")...)
 	if err != nil {
-		return gitErr("list files lost during worktree removal", err, stderr)
+		return "", gitErr("list missing tracked files", err, stderr)
+	}
+	return out, nil
+}
+
+func restoreDeletedWorktreeFiles(ctx context.Context, worktree, missingBefore string, git GitRunner) (bool, error) {
+	missingAfter, err := listMissingWorktreeFiles(ctx, worktree, git)
+	if err != nil || missingAfter == missingBefore {
+		return false, err
+	}
+	var alreadyMissing map[string]bool
+	if missingBefore != "" && missingAfter != "" {
+		alreadyMissing = make(map[string]bool)
+		for path := range strings.SplitSeq(missingBefore, "\x00") {
+			alreadyMissing[path] = true
+		}
 	}
 	args := closeGitArgs("checkout-index", "--")
 	prefixLen := len(args)
@@ -232,13 +252,13 @@ func restoreDeletedWorktreeFiles(ctx context.Context, worktree string, git GitRu
 	// Keep batches below the Windows command-line limit. checkout-index
 	// refuses to overwrite files that reappear between the two commands.
 	size := 0
-	for path := range strings.SplitSeq(out, "\x00") {
-		if path == "" {
+	for path := range strings.SplitSeq(missingAfter, "\x00") {
+		if path == "" || alreadyMissing[path] {
 			continue
 		}
 		if size > 0 && size+len(path)+3 > 12*1024 {
 			if err := checkout(); err != nil {
-				return err
+				return false, err
 			}
 			args, size = args[:prefixLen], 0
 		}
@@ -246,7 +266,7 @@ func restoreDeletedWorktreeFiles(ctx context.Context, worktree string, git GitRu
 		size += len(path) + 3
 	}
 	if len(args) > prefixLen {
-		return checkout()
+		return true, checkout()
 	}
-	return nil
+	return false, nil
 }

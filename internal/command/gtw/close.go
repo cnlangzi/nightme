@@ -379,13 +379,8 @@ func RunClose(
 			command.FailedOutcome(http.StatusConflict, "the worktree has uncommitted changes")), nil
 	}
 
-	// Git may discard its worktree registration even when deleting the
-	// directory fails, so long-path support must be on before removal.
-	if err := worktreeRemove(ctx, c.RepoRoot, c.Worktree, deps.Git, closeGitArgs("worktree", "remove")...); err != nil {
-		stderr := ""
-		if we, ok := errors.AsType[*WorktreeError](err); ok {
-			stderr = we.Stderr
-		}
+	if restored, err := removeCloseWorktree(ctx, c, deps.Git); err != nil {
+		stderr := stderrFromWorktreeErr(err)
 		body := fmt.Sprintf("❌ git worktree remove failed: %v", err)
 		if stderr != "" {
 			body += "\n[git stderr tail]\n" + tailLines(stderr, 10)
@@ -397,7 +392,11 @@ func RunClose(
 					break
 				}
 			}
-			body += fmt.Sprintf("\nThe local branch was kept. Check the remaining files at %s and the Git worktree registration manually before retrying.", c.Worktree)
+			if restored {
+				body += "\nThe Git worktree and GTW state were restored; the local branch was kept. Resolve the file deletion error and retry `/gtw close`."
+			} else {
+				body += fmt.Sprintf("\nThe local branch was kept. Check the remaining files at %s and the Git worktree registration manually before retrying.", c.Worktree)
+			}
 		}
 		if labels.changed() {
 			body += "\n" + restoreIssueLabels(ctx, labels)
@@ -440,7 +439,8 @@ func RunClose(
 	// a full close, so a "branch not merged" refusal would be
 	// hostile. Recovery remains possible via reflog if needed.
 	// Mirrors the rollback path in fix.go.
-	if _, brStderr, brErr := deps.Git.Run(ctx, c.RepoRoot, "branch", "-D", c.Branch); brErr != nil {
+	branchDeleteArgs := closeGitArgs("branch", "-D", c.Branch)
+	if _, brStderr, brErr := deps.Git.Run(ctx, c.RepoRoot, branchDeleteArgs...); brErr != nil {
 		// The issue's labels are only this close's business in the
 		// `--done` mode; in the default mode they were never touched.
 		labelsNote := "(the issue's labels were left alone — the worktree is already gone, so there is no fix left to close)"
@@ -450,9 +450,9 @@ func RunClose(
 		body := fmt.Sprintf(
 			"❌ git branch -D %s failed: %v\n"+
 				"[git stderr tail]\n%s\n"+
-				"hint: worktree at %s is already removed; clean up the branch manually with `git branch -D %s`\n"+
+				"hint: worktree at %s is already removed; from the main repository, clean up the branch manually with `git %s`\n"+
 				"%s",
-			c.Branch, brErr, tailLines(brStderr, 10), c.Worktree, c.Branch, labelsNote,
+			c.Branch, brErr, tailLines(brStderr, 10), c.Worktree, strings.Join(branchDeleteArgs, " "), labelsNote,
 		)
 		// No compensation here. The worktree is gone, and with it the
 		// yml — the recovery source of truth. A retry cannot converge

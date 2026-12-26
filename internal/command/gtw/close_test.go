@@ -631,8 +631,12 @@ func TestRunClose_BranchDeleteFails(t *testing.T) {
 	if !strings.Contains(got, "worktree at") || !strings.Contains(got, "already removed") {
 		t.Errorf("reply missing manual cleanup hint:\n%s", got)
 	}
-	if !strings.Contains(got, "git branch -D fix/42-test") {
-		t.Errorf("reply missing concrete cleanup command:\n%s", got)
+	want := "git branch -D fix/42-test"
+	if runtime.GOOS == "windows" {
+		want = "git -c core.longpaths=true branch -D fix/42-test"
+	}
+	if !strings.Contains(got, want) {
+		t.Errorf("reply missing concrete cleanup command %q:\n%s", want, got)
 	}
 }
 

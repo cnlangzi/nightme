@@ -139,10 +139,17 @@ func TestIntegration_CloseWindowsLongPaths(t *testing.T) {
 	}
 	repoRoot := initRepoIn(t, shortTempDir(t))
 	wt := filepath.Join(repoRoot, "wt")
-	const branch = "fix/42-test"
+	branch := strings.Repeat("a", 125) + "/" + strings.Repeat("b", 125) + "/close"
 	mustGit(t, repoRoot, "config", "core.longpaths", "false")
 	mustGit(t, repoRoot, "remote", "add", "origin", "https://github.com/cnlangzi/nightme.git")
-	mustGit(t, repoRoot, "worktree", "add", "-b", branch, wt)
+	mustGit(t, repoRoot, "-c", "core.longpaths=true", "worktree", "add", "-b", branch, wt)
+	looseRef := filepath.Join(repoRoot, ".git", "refs", "heads", filepath.FromSlash(branch))
+	if len(looseRef) <= 260 {
+		t.Fatalf("expected a loose ref beyond MAX_PATH: %s", looseRef)
+	}
+	if _, err := os.Stat(looseRef); err != nil {
+		t.Fatalf("expected a loose ref: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(repoRoot, ".git", "info", "exclude"), []byte("/.nightme/\n/deep/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +164,17 @@ func TestIntegration_CloseWindowsLongPaths(t *testing.T) {
 	rig := newCloseRig(t)
 	prov := newFakeGitProvider(ProviderGitHub, "github.com")
 	seedFixRemote(t, rig, prov, wt, repoRoot)
+	c, err := ReadGTWYml(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gtwYmlPath(wt)); err != nil {
+		t.Fatal(err)
+	}
+	c.Branch = branch
+	if err := WriteGTWYml(wt, c, rig.deps.Now); err != nil {
+		t.Fatal(err)
+	}
 	seedPR(t, prov, branch, 7, LabelReady, "bug")
 	rig.deps.Git = ExecGitRunner{}
 	if _, err := RunClose(context.Background(), rig.cs, rig.deps, rig.cs.ChatID, "msg-1", true); err != nil {
@@ -171,8 +189,11 @@ func TestIntegration_CloseWindowsLongPaths(t *testing.T) {
 	if out, _ := mustGitOut(t, repoRoot, "worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 1 {
 		t.Errorf("expected only the main worktree:\n%s", out)
 	}
-	if out, _ := mustGitOut(t, repoRoot, "branch", "--list", branch); out != "" {
+	if out, _ := mustGitOut(t, repoRoot, "-c", "core.longpaths=true", "branch", "--list", branch); out != "" {
 		t.Errorf("branch was not deleted: %s", out)
+	}
+	if _, err := os.Stat(looseRef); !os.IsNotExist(err) {
+		t.Errorf("loose branch ref still present: stat err=%v", err)
 	}
 	if out, _ := mustGitOut(t, repoRoot, "config", "--local", "--get", "core.longpaths"); strings.TrimSpace(out) != "false" {
 		t.Errorf("repository core.longpaths = %q, want unchanged false", out)

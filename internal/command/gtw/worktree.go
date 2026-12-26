@@ -685,14 +685,10 @@ func WorktreeAdd(ctx context.Context, dir, newBranch, path, base string, git Git
 // On failure the returned *WorktreeError carries the git stderr
 // tail so the caller can render a useful "why did it fail" reply.
 func WorktreeRemove(ctx context.Context, dir, path string, force bool, git GitRunner) error {
-	args := []string{"worktree", "remove"}
-	if force {
-		args = append(args, "--force")
-	}
-	return worktreeRemove(ctx, dir, path, git, args...)
+	return worktreeRemove(ctx, dir, path, force, git)
 }
 
-func worktreeRemove(ctx context.Context, dir, path string, git GitRunner, args ...string) error {
+func worktreeRemove(ctx context.Context, dir, path string, force bool, git GitRunner, gitOptions ...string) error {
 	np, err := pathutil.NormalizeForGit(path)
 	if err != nil {
 		return &WorktreeError{
@@ -700,8 +696,11 @@ func worktreeRemove(ctx context.Context, dir, path string, git GitRunner, args .
 			Err: fmt.Errorf("normalize worktree path %q: %w", path, err),
 		}
 	}
-	args = append(args, np)
-	_, stderr, err := git.Run(ctx, dir, args...)
+	args := append(gitOptions, "worktree", "remove")
+	if force {
+		args = append(args, "--force")
+	}
+	_, stderr, err := git.Run(ctx, dir, append(args, np)...)
 	if err != nil {
 		return &WorktreeError{
 			Op:     "worktree_remove",

@@ -5,7 +5,7 @@
 > **Related docs**: [`REVIEW.md`](../REVIEW.md)(完整设计:多 job 并发、ocr 路径、findings 解析、渲染)
 > **Architecture**: `/review` 跑在 agent 的 **session 路径** 上 —— 每个 rule group 一个独立 session(独立 context window,与主 chat 隔离)。findings 以 user message 的形式注入回主 chat session。
 > **Behavior**: `/review` 只看当前分支(含未 commit)vs 默认主分支 = PR 模式。
-> **Motivation**: 每个 AI coding agent 都有自己的 code review 内置命令或 skill,nightme 没有统一入口。`/review` 收敛到 PR 模式一种行为,产出结构化 finding,后续 fix 由 chat agent 用原生 Edit 工具完成。
+> **Motivation**: 每个 AI coding agent 都有自己的 code review 内置命令或 skill,nightme 没有统一入口。`/review` 收敛到 PR 模式一种行为,产出结构化 finding;主 agent 收到 findings 后对照当前工作区核实,并用原生 Edit 修好该修的项。
 
 ---
 
@@ -57,10 +57,9 @@ goroutine 干净退出,不留孤儿。
 review 跑在**新开的 session** 里,各自独立的 context window。主 chat 的 token 预算不会被 review 的
 推理污染(那可能烧掉几万 token)。review 的产出经 `cs.Emitter()` 回到 chat。
 
-### 1.3 fix 是对话式的
+### 1.3 交付回合里核实并修复
 
-review 结果出现在 chat 里之后,用户说"把 blocker 修掉",主 agent 用自己的原生 Edit 工具改。
-`/review` 不自动落盘、不自动改代码。
+findings 注入主 agent 的同一轮,frame 要求它确认工作区与消息头一致,对照当前代码、未提交改动、项目规则和测试核实每一条 finding,修好该修的项并跑相关检查。误报、过期、已解决或不该修的项留下并说明理由;没有应修项时不改文件。主 agent 用原生 Edit 改文件,不 commit、不 push。`/review` 命令自己不改文件;reviewer session 只产出 findings。
 
 ---
 
@@ -132,7 +131,7 @@ schema 读不出来时 `internal/agent/review_repair.go::reemitReviewFindings` �
 | plan 行 / verdict 行 | `renderPlanLine` / `reviewVerdict` |
 | digest(按 severity 分组的 markdown 表) | `reviewDigest` / `digestTables` / `digestFindings` / `sanitizeCell` |
 | 收尾提示(thread 版) | `reviewVerdictHint` / `sendVerdictHint` |
-| 注入主 agent 的那一轮 | `reviewPromptFrame` |
+| 注入主 agent 的那一轮 | `reviewPromptFrame` — 要求对照当前工作区核实 findings,修好该修的项并跑相关检查 |
 
 plan 行和 verdict 行会带 group 清单 —— group 名字带 markdown 元字符时按 code span 渲染
 (`internal/agent/review_label.go::CodeSpan`)。digest 接在 verdict 行后面,走同一条消息,
@@ -181,7 +180,7 @@ daemon 重启就没了。
 
 ## 7. 不做的事
 
-- ❌ **不自动应用 fix** —— findings 注入 chat,由主 agent 用原生 Edit 工具改
+- ❌ **`/review` 命令自己改文件** —— findings 注入后由主 agent 在同一轮核实并修复
 - ❌ **不切 AgentSession** —— `/review --agent` 换的是"谁来做 review",findings 仍注入回当前 chat
 - ❌ **不把 ocr 当 bridge** —— ocr 是被调用的外部工具(类 git),不进 `agent.Builtins`
 - ❌ **不用 agent 自带的 review 子命令** —— 那条路是用户在 chat 里直接发 slash command

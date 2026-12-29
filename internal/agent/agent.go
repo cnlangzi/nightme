@@ -1458,8 +1458,8 @@ type Starter interface {
 	// producing the review. The caller (the /review dispatcher in
 	// internal/command/review) is responsible for wrapping the text
 	// in agent.FormatReviewMessage and routing it to BOTH the
-	// AgentSession (via as.SendBlocks, so the main agent can act on
-	// "fix the blockers"-style follow-ups) and the channel (via the
+	// AgentSession (via as.SendBlocks, so the main agent can verify
+	// the findings and fix what should be fixed) and the channel (via the
 	// chat session's emitter, so the user sees the findings directly
 	// in chat without waiting for the AS's downstream reply).
 	//

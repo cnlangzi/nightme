@@ -897,23 +897,45 @@ func TestSendVerdict_PutsTheFailureBlockBetweenTheCountsAndTheDigest(t *testing.
 	}
 }
 
+// assertReviewFixInstruction checks that a delivered review turn asks
+// the agent to verify the findings against the current working tree,
+// fix what should be fixed in this turn, run the relevant checks, and
+// leave the files alone when nothing should be fixed.
+func assertReviewFixInstruction(t *testing.T, text string) {
+	t.Helper()
+	for _, want := range []string{
+		"Verify each finding against the current working tree",
+		"In this turn, edit the files",
+		"run the relevant checks",
+		"Do not stop at a verdict or a plan",
+		"If nothing should be fixed, do not change any files",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the injected turn is missing %q:\n%s", want, text)
+		}
+	}
+}
+
 // TestReviewPromptFrame_FollowsTheThinkMode: the frame asks the
-// agent to state the findings' substance when the thread carries
+// agent to verify the findings and fix what should be fixed, and
+// asks it to state the findings' substance when the thread carries
 // none, and to leave them alone when the thread already has them.
 //
 // The card's digest lists only the locations, so with /think off the
 // agent's answer is the reader's only view of what the findings say.
 func TestReviewPromptFrame_FollowsTheThinkMode(t *testing.T) {
 	shown := reviewPromptFrame(true)
+	assertReviewFixInstruction(t, shown)
 	if !strings.Contains(shown, "Do not restate the findings") {
 		t.Errorf("the frame lets the agent copy the findings the thread already carries:\n%s", shown)
 	}
 
 	hidden := reviewPromptFrame(false)
+	assertReviewFixInstruction(t, hidden)
 	if strings.Contains(hidden, "Do not restate the findings") {
 		t.Errorf("the frame tells the agent to withhold the findings the chat no longer shows:\n%s", hidden)
 	}
-	if !strings.Contains(hidden, "what each of them says") {
+	if !strings.Contains(hidden, "briefly state each issue and its impact") {
 		t.Errorf("the frame does not ask for the findings' substance:\n%s", hidden)
 	}
 }
@@ -1114,7 +1136,7 @@ func waitForBlocks(t *testing.T, d *recordingDriver, n int) []agent.ContentBlock
 // TestHandle_ReviewDeliversThePlanAndTheVerdict: the channel sees
 // the plan first and the verdict last, and never the merged body —
 // the merged text goes to the main agent's session instead, with the
-// instruction to answer with a verdict and the next step.
+// instruction to verify the findings and fix what should be fixed.
 func TestHandle_ReviewDeliversThePlanAndTheVerdict(t *testing.T) {
 	agents := newTestAgents(t)
 	starter := &planReviewStarter{
@@ -1167,20 +1189,20 @@ func TestHandle_ReviewDeliversThePlanAndTheVerdict(t *testing.T) {
 	}
 
 	// The main agent's session receives the merged text — in full —
-	// plus the instruction to answer with a verdict.
+	// plus the instruction to verify the findings and fix what
+	// should be fixed.
 	blocks := waitForBlocks(t, asDriver, 1)
 	injected := blocks[0].Text
 	if !strings.Contains(injected, "the go findings") || !strings.Contains(injected, "the simplify findings") {
 		t.Errorf("the injected turn does not carry the merged text:\n%s", injected)
 	}
-	if !strings.Contains(injected, "verdict") {
-		t.Errorf("the injected turn does not ask for a verdict:\n%s", injected)
-	}
+	assertReviewFixInstruction(t, injected)
 }
 
 // TestHandle_ReviewFrameFollowsTheChat: the injected turn asks the
-// agent to state the findings when the chat's /think keeps the
-// thread empty, and to leave them alone when the thread has them.
+// agent to verify the findings and fix what should be fixed, to
+// state the findings when the chat's /think keeps the thread empty,
+// and to leave them alone when the thread has them.
 //
 // The card's digest lists only the locations — with /think off the
 // agent's answer is the reader's only view of what the findings say.
@@ -1201,7 +1223,8 @@ func TestHandle_ReviewFrameFollowsTheChat(t *testing.T) {
 	dispatchContinue(t, f, hiddenSession, hiddenChat, "review")
 
 	hidden := waitForBlocks(t, hiddenDriver, 1)[0].Text
-	if !strings.Contains(hidden, "what each of them says") {
+	assertReviewFixInstruction(t, hidden)
+	if !strings.Contains(hidden, "briefly state each issue and its impact") {
 		t.Errorf("the injected turn does not ask for the findings the chat does not show:\n%s", hidden)
 	}
 
@@ -1214,6 +1237,7 @@ func TestHandle_ReviewFrameFollowsTheChat(t *testing.T) {
 	dispatchContinue(t, shown, shownSession, shownChat, "review")
 
 	injected := waitForBlocks(t, shownDriver, 1)[0].Text
+	assertReviewFixInstruction(t, injected)
 	if !strings.Contains(injected, "Do not restate the findings") {
 		t.Errorf("the injected turn lets the agent copy the findings the thread already carries:\n%s", injected)
 	}

@@ -533,6 +533,7 @@ func TestHandle_ContinueResumesTheFailedGroup(t *testing.T) {
 	if !strings.Contains(injected[0].Text, "resumed findings") {
 		t.Errorf("the injected block does not carry the findings; got:\n%s", injected[0].Text)
 	}
+	assertReviewFixInstruction(t, injected[0].Text)
 }
 
 // TestHandle_ContinueAfterANewConversationHasNothingToResume: the

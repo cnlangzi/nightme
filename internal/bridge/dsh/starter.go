@@ -165,8 +165,9 @@ func (s *Starter) RunOnce(ctx context.Context, cfg agent.StartConfig, blocks []a
 //
 // The /review dispatcher (internal/command/review/cmd.go) wraps the
 // returned text in agent.FormatReviewMessage and routes it both to
-// the AS (so the main agent can act on "fix the blockers" follow-ups)
-// and to the channel emitter (so the user sees findings immediately).
+// the AS (so the main agent can verify the findings and fix what
+// should be fixed) and to the channel emitter (so the user sees
+// findings immediately).
 // Because every group runs on a fresh sessionId on the shared host
 // (and Close archives the session on return), Review cannot leak
 // review reasoning back into the main chat session's context.

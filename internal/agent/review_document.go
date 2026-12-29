@@ -2,8 +2,8 @@
 // review group, the group's own output under its header.
 //
 // The document is the main agent's input: it carries what every
-// group said, group by group, so a follow-up ("fix the blockers")
-// can name the group a finding came from.
+// group said, group by group, so the delivery turn can name the
+// group a finding came from while verifying and fixing it.
 //
 // The format lives here, in one place. The fan-out builds the
 // document of a run with it, and the command layer rebuilds the same

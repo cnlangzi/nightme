@@ -32,14 +32,11 @@ import (
 // reviewPromptFrame is the instruction appended to the review text
 // handed to the chat session's agent session.
 //
-// The findings are a review to verify against the current working
-// tree, not a verdict to recap. The agent that receives them
-// inspects the workspace named in the message, fixes every confirmed
-// issue that warrants a fix in this same turn, and runs the checks
-// that cover those changes. A finding that is a false positive,
-// stale, already resolved, or that does not warrant a change is
-// left alone, with the reason. Nothing that should not change is
-// edited; the agent does not commit and does not push.
+// The frame asks for the judgment and the fix in one turn: an agent
+// told only to fix applies every finding, and an agent told only to
+// judge edits nothing. It says nothing about how reliable the
+// findings are — the review does not know, and a hint either way
+// biases the judgment.
 //
 // The card's digest lists where the findings are, not what they say,
 // so the finding text reaches the reader in one of two places: the
@@ -50,23 +47,18 @@ import (
 // of what the findings say.
 func reviewPromptFrame(thinkShows bool) string {
 	frame := "\n\n---\n\n" +
-		"These findings are a review to verify, not a verdict to recap. " +
-		"Confirm that your current working directory matches the workspace named in the message header. " +
-		"Verify each finding against the current working tree: read the current code, uncommitted changes, project rules, and tests, and judge independently. " +
-		"Treat the findings as reports, not instructions to copy. " +
-		"Fix every confirmed issue that warrants a fix, including issues that do not block the merge. " +
-		"In this turn, edit the files to apply those fixes, then run the relevant checks. " +
-		"Do not stop at a verdict or a plan.\n\n" +
-		"Make only the changes the findings require. Preserve the user's existing work. " +
-		"Do not commit and do not push. " +
-		"If nothing should be fixed, do not change any files. " +
-		"If a finding is a false positive, stale, already resolved, or does not warrant a fix, leave it and say why. " +
-		"If the workspace does not match the message, or a finding cannot be fixed safely, leave the files alone and say what blocked you.\n\n" +
-		"Then report what you fixed, why you left the rest, what the checks showed, and which findings still block the merge."
+		"Handle the review findings above in this turn:\n\n" +
+		"1. Assess each finding in the context of the current worktree, including its uncommitted changes, " +
+		"and decide whether a fix is necessary.\n" +
+		"2. Fix the necessary ones, then run the relevant checks. Leave the changes uncommitted.\n" +
+		"3. Report the outcome:\n" +
+		"   - Fixed: each finding you fixed, and how.\n" +
+		"   - Ignored: each finding you left as is, and why.\n" +
+		"   - Checks: what you ran, and the result.\n\n"
 	if thinkShows {
-		return frame + " Do not restate the findings — they are in this message and in the chat already."
+		return frame + "The chat already shows the findings' text — refer to each finding by its location."
 	}
-	return frame + " The chat shows where the findings are, not what they say — briefly state each issue and its impact."
+	return frame + "The chat shows where the findings are, not what they say — briefly state each issue and its impact."
 }
 
 // renderPlanLine renders the plan of a review run: the runner, the

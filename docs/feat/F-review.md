@@ -59,7 +59,15 @@ review 跑在**新开的 session** 里,各自独立的 context window。主 chat
 
 ### 1.3 交付回合里核实并修复
 
-findings 注入主 agent 的同一轮,frame 要求它确认工作区与消息头一致,对照当前代码、未提交改动、项目规则和测试核实每一条 finding,修好该修的项并跑相关检查。误报、过期、已解决或不该修的项留下并说明理由;没有应修项时不改文件。主 agent 用原生 Edit 改文件,不 commit、不 push。`/review` 命令自己不改文件;reviewer session 只产出 findings。
+findings 注入主 agent 的同一轮,frame 要求它做三件事:
+
+1. 结合当前 worktree(含未提交改动)逐条判断是否有必要修
+2. 修复有必要的项,并跑相关检查
+3. 汇报结果:修了哪些、怎么修的;忽略了哪些、为什么;检查结果如何
+
+frame 不评价 findings 的可靠性:review 自己不知道哪条对哪条错,任何暗示都会带偏判断。
+
+主 agent 用原生 Edit 改文件,改动留在工作区不提交。`/review` 命令自己不改文件;reviewer session 只产出 findings。
 
 ---
 

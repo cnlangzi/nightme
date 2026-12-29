@@ -599,11 +599,11 @@ jobs:
       - id: review
         message: "/review"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: review 当前分支与默认分支的差异，findings 回到聊天里，主 agent 在同一轮对照当前工作区核实并修好该修的项。中断（还有组没跑完）用 /review -c 续跑，换 agent 接手就加 -a；409 就等它结束。404 是异常：fix 本该改出了东西，分支却和 base 一样 —— instruct 让 agent 真正改出来，再跑 commit 和 review；500 是 base 分支没解析出来，也什么都没 review，先弄清 base 再跑 review。
+        description: review 当前分支与默认分支的差异，findings 回到聊天里，主 agent 在同一轮逐条判断，只修成立且值得修的项。中断（还有组没跑完）用 /review -c 续跑，换 agent 接手就加 -a；409 就等它结束。404 是异常：fix 本该改出了东西，分支却和 base 一样 —— instruct 让 agent 真正改出来，再跑 commit 和 review；500 是 base 分支没解析出来，也什么都没 review，先弄清 base 再跑 review。
       - id: commit2
         message: "/gtw commit"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: 把 review 之后的修改提交成 commit。/review 交付时主 agent 已经对照工作区核实 findings，并修好了该修的项。status 是 200 就是正常：findings 已修好并提交，或没有必须修的 findings —— 结果够用，跑 push 继续；commits=0 才是异常（工作区没有改动，findings 还没修好），先让 agent 去改。
+        description: 把 review 之后的修改提交成 commit。/review 交付的那一轮里，主 agent 已经逐条判断 findings，并修了成立且值得修的项，不用再 instruct 一遍。data.commits 有数字就是修复已提交，跑 push 继续。commits=0 说明工作区没有改动，看主 agent 的汇报：没有该修的 findings 就是正常，跑 push 继续；有该修却没修的，才让 agent 去改。
       - id: push
         message: "/gtw push"
         if: ${{ steps.fix.outputs.data.issue }}

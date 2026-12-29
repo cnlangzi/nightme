@@ -405,7 +405,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 
 **组的身份**:组的身份是 `source` + pattern —— 两条规则落在同一个 glob 上就是两个组,所以 verdict 点名失败组时按这两个字段配对,不能只看 pattern。组名说的是这组在 review 什么。nightme 自己的两组是固定名(builtin 组 = `nightme code reviewer`,simplify 组 = `Simplify review lens`,取自它 prompt 的标题);ocr 的组用规则的 `source` 与 `pattern`(`system / **/*.rs`)—— 不用规则正文的首行:那描述的是规则的**第一个** category,而组检查的是这条规则的每个 category。组名后面统一跟一段文件摘要:这组覆盖的文件按扩展名统计,多的在前,最多列三个,其余用 `等`;没有扩展名的文件用自己的文件名参与统计。规则集的名字和组名是两件事:组名说"这组在看什么",规则集说"按哪套规则看的"。
 
-**合并文本不进 channel**:合并文本只进主 agent 的 session —— 它要读全文、要看到失败组的 inline marker、要对照当前工作区核实并修好该修的项;作为 channel 的一份拷贝,它和 thread 里说的是同一件事。承载它的那一轮带一句 frame:要求主 agent 确认工作区与消息头一致,对照当前代码、未提交改动、项目规则和测试核实每一条 finding,在这一轮修好该修的项并跑相关检查,不停留在 verdict 或计划;误报、过期、已解决或不该修的项留下并说明理由,没有应修项时不改文件,不 commit、不 push。`/think` 只决定是否概述问题内容:`/think` 开着(thread 里有 findings)不要复述 findings;`/think` 关着(默认,thread 是空的)简述每条问题及其影响 —— card 只列位置,不列正文。
+**合并文本不进 channel**:合并文本只进主 agent 的 session —— 它要读全文、要看到失败组的 inline marker、要对照当前工作区核实并修好该修的项;作为 channel 的一份拷贝,它和 thread 里说的是同一件事。承载它的那一轮带一段 frame:主 agent 结合当前 worktree(含未提交改动)逐条判断是否有必要修,在这一轮修复有必要的项并跑相关检查,改动留在工作区不提交,最后汇报修了哪些、忽略了哪些及原因、检查结果。frame 不评价 findings 的可靠性:review 自己不知道哪条对哪条错,任何暗示都会带偏判断。`/think` 只决定是否概述问题内容:`/think` 开着(thread 里有 findings)不要复述 findings;`/think` 关着(默认,thread 是空的)简述每条问题及其影响 —— card 只列位置,不列正文。
 
 **findings 的攒批与交付**:
 

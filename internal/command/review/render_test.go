@@ -919,30 +919,6 @@ func assertReviewFixInstruction(t *testing.T, text string) {
 	}
 }
 
-// TestReviewPromptFrame_FollowsTheThinkMode: the frame asks the
-// agent to verify the findings and fix what should be fixed, and
-// asks it to state the findings' substance when the thread carries
-// none, and to leave them alone when the thread already has them.
-//
-// The card's digest lists only the locations, so with /think off the
-// agent's answer is the reader's only view of what the findings say.
-func TestReviewPromptFrame_FollowsTheThinkMode(t *testing.T) {
-	shown := reviewPromptFrame(true)
-	assertReviewFixInstruction(t, shown)
-	if !strings.Contains(shown, "refer to each finding by its location") {
-		t.Errorf("the frame lets the agent copy the findings the thread already carries:\n%s", shown)
-	}
-
-	hidden := reviewPromptFrame(false)
-	assertReviewFixInstruction(t, hidden)
-	if strings.Contains(hidden, "refer to each finding by its location") {
-		t.Errorf("the frame tells the agent to withhold the findings the chat no longer shows:\n%s", hidden)
-	}
-	if !strings.Contains(hidden, "briefly state each issue and its impact") {
-		t.Errorf("the frame does not ask for the findings' substance:\n%s", hidden)
-	}
-}
-
 // planReviewStarter is a fake starter that reports a plan and one
 // outcome per group — the way the real fan-out does — and returns a
 // merged text.
@@ -1200,50 +1176,6 @@ func TestHandle_ReviewDeliversThePlanAndTheVerdict(t *testing.T) {
 		t.Errorf("the injected turn does not carry the merged text:\n%s", injected)
 	}
 	assertReviewFixInstruction(t, injected)
-}
-
-// TestHandle_ReviewFrameFollowsTheChat: the injected turn asks the
-// agent to verify the findings and fix what should be fixed, to
-// state the findings when the chat's /think keeps the thread empty,
-// and to leave them alone when the thread has them.
-//
-// The card's digest lists only the locations — with /think off the
-// agent's answer is the reader's only view of what the findings say.
-func TestHandle_ReviewFrameFollowsTheChat(t *testing.T) {
-	agents := newTestAgents(t)
-	starter := &planReviewStarter{
-		name:   "review-frame-agent",
-		groups: []agent.ReviewPlanGroup{{Pattern: "**/*.go", Label: "**/*.go", Files: []string{"a.go"}}},
-		texts:  []string{"the go findings"},
-	}
-	agents.registry.Register(starter)
-
-	hiddenEmitter := newRecordingEmitter()
-	const hiddenChat = "review-frame-hidden-chat"
-	hiddenSession, hiddenDriver := newContinueChatSession(t, hiddenChat, starter.name, t.TempDir(), hiddenEmitter)
-
-	f := NewFactory()
-	dispatchContinue(t, f, hiddenSession, hiddenChat, "review")
-
-	hidden := waitForBlocks(t, hiddenDriver, 1)[0].Text
-	assertReviewFixInstruction(t, hidden)
-	if !strings.Contains(hidden, "briefly state each issue and its impact") {
-		t.Errorf("the injected turn does not ask for the findings the chat does not show:\n%s", hidden)
-	}
-
-	shownEmitter := newRecordingEmitter()
-	const shownChat = "review-frame-shown-chat"
-	shownSession, shownDriver := newContinueChatSession(t, shownChat, starter.name, t.TempDir(), shownEmitter)
-	enableThink(t, shownSession)
-
-	shown := NewFactory()
-	dispatchContinue(t, shown, shownSession, shownChat, "review")
-
-	injected := waitForBlocks(t, shownDriver, 1)[0].Text
-	assertReviewFixInstruction(t, injected)
-	if !strings.Contains(injected, "refer to each finding by its location") {
-		t.Errorf("the injected turn lets the agent copy the findings the thread already carries:\n%s", injected)
-	}
 }
 
 // TestHandle_ReviewDeliversTheFindingsToTheThread: the card carries

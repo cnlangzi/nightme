@@ -493,16 +493,6 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 	return f.handleReview(ctx, rt, cs, input, spec, notices, timeout)
 }
 
-// threadShowsFindings reports whether the chat's /think lets the
-// review's findings reach the thread.
-//
-// The findings ride the thinking kind, and the gate drops that kind
-// while /think is off — the default. With the thread empty, the
-// agent's answer is the reader's only view of what the findings say.
-func threadShowsFindings(cs *chatsession.ChatSession) bool {
-	return cs != nil && cs.ThinkMode() != chatsession.ThinkModeHide
-}
-
 // handleReview starts a new review.
 //
 // Steps:

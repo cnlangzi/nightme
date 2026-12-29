@@ -210,7 +210,7 @@ func (f *Factory) queueDelivery(d reviewDelivery, verdict verdict) {
 	formatted := agent.FormatReviewMessage(d.rec.context.cwd, d.runner, doc, notes...)
 	blocks := []agent.ContentBlock{{
 		Type: agent.ContentText,
-		Text: formatted + reviewPromptFrame(threadShowsFindings(d.cs)),
+		Text: formatted + reviewPromptFrame,
 	}}
 
 	// The baseline is read HERE — right before the findings go out —

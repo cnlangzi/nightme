@@ -405,7 +405,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 
 **组的身份**:组的身份是 `source` + pattern —— 两条规则落在同一个 glob 上就是两个组,所以 verdict 点名失败组时按这两个字段配对,不能只看 pattern。组名说的是这组在 review 什么。nightme 自己的两组是固定名(builtin 组 = `nightme code reviewer`,simplify 组 = `Simplify review lens`,取自它 prompt 的标题);ocr 的组用规则的 `source` 与 `pattern`(`system / **/*.rs`)—— 不用规则正文的首行:那描述的是规则的**第一个** category,而组检查的是这条规则的每个 category。组名后面统一跟一段文件摘要:这组覆盖的文件按扩展名统计,多的在前,最多列三个,其余用 `等`;没有扩展名的文件用自己的文件名参与统计。规则集的名字和组名是两件事:组名说"这组在看什么",规则集说"按哪套规则看的"。
 
-**合并文本不进 channel**:合并文本只进主 agent 的 session —— 它要读全文、要看到失败组的 inline marker、要对照当前工作区核实并修好该修的项;作为 channel 的一份拷贝,它和 thread 里说的是同一件事。承载它的那一轮带一段 frame:主 agent 结合当前 worktree(含未提交改动)逐条判断是否有必要修,在这一轮修复有必要的项并跑相关检查,改动留在工作区不提交,最后汇报修了哪些、忽略了哪些及原因、检查结果。frame 不评价 findings 的可靠性:review 自己不知道哪条对哪条错,任何暗示都会带偏判断。`/think` 只决定是否概述问题内容:`/think` 开着(thread 里有 findings)不要复述 findings;`/think` 关着(默认,thread 是空的)简述每条问题及其影响 —— card 只列位置,不列正文。
+**合并文本不进 channel**:合并文本只进主 agent 的 session —— 它要读全文、要看到失败组的 inline marker、要对照当前工作区核实并修好该修的项;作为 channel 的一份拷贝,它和 thread 里说的是同一件事。承载它的那一轮带一段 frame:主 agent 结合当前 worktree(含未提交改动)逐条判断是否有必要修,在这一轮修复有必要的项并跑相关检查,改动留在工作区不提交,最后汇报修了哪些、忽略了哪些及原因、检查结果。frame 不评价 findings 的可靠性:review 自己不知道哪条对哪条错,任何暗示都会带偏判断。汇报里每条都要说出问题是什么 —— card 只列位置,不列正文。
 
 **findings 的攒批与交付**:
 
@@ -419,7 +419,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 - bridge 可能把回复的**尾巴**留在终态事件上(pi / omp 把最后一段放在 result 事件;claudecode / codex 全走 text 事件、result 为空)。尾巴属于该组,先并进该组的批再交付 —— 否则 channel 永远看不到它。**已经流过的尾巴不重复发**:dsh 把最后一条消息同时放在 text 事件和 result 事件上,组已经说过的话不再说一遍(判定:尾巴是该组已发文本的后缀)。
 - 交付出去的一条 = 一个 AgentEvent,**kind 是 think**(findings 走 thread,不是 card),正文前加 `[N] ` 编号(行内,不另起一行)。编号走**文本内部**:outbound 层没有 group 字段,编号必须跟着它命名的正文走。
 
-**findings 的可见性 = think 的可见性**:findings 与提示都走 think kind,所以 chat 的 `/think` 设置决定它们是否送达(`/think` 默认关:findings 与提示都被 gate 丢掉,card 上仍有 plan 行、组清单、verdict 行和 digest(digest 只有位置与分类,没有 findings 正文);findings 正文改由主 agent 的回答带出 —— 承载 findings 的那一轮的 frame 随 `/think` 变;主 agent 那边不受影响 —— 合并文本照常交出去)。
+**findings 的可见性 = think 的可见性**:findings 与提示都走 think kind,所以 chat 的 `/think` 设置决定它们是否送达(`/think` 默认关:findings 与提示都被 gate 丢掉,card 上仍有 plan 行、组清单、verdict 行和 digest(digest 只有位置与分类,没有 findings 正文);每条 finding 的问题由主 agent 的汇报带出;主 agent 那边不受影响 —— 合并文本与 frame 照常交出去,与 `/think` 无关)。
 
 ### 2.5.6 边界
 
@@ -477,7 +477,7 @@ sink 的 drain 在 verdict 之前排空:各组的 findings 还排在 drain gorou
 | **digest 渲染**(按 severity 分组的 markdown 表,接在 verdict 行后面,走同一条消息;每条 finding 一行,只列位置与分类) | `internal/command/review/render.go::reviewDigest` / `::digestTables` / `::digestFindings` / `::sanitizeCell` |
 | **完成的组与失败的组的划分**(verdict 行与 digest 共用,两者的计数与行因此不会打架) | `internal/command/review/record.go::reviewRecord.failedGroups` / `::finishedGroups` |
 | **thread 的收尾提示**(verdict 的 Markdown 版,走 sink 因此受 `/think` 控制) | `internal/command/review/render.go::reviewVerdictHint` / `::sendVerdictHint` |
-| **承载 findings 的那一轮**(合并全文 + frame:核实、修好该修的项、跑检查;`/think` 只决定是否概述问题内容) | `internal/command/review/render.go::reviewPromptFrame` |
+| **承载 findings 的那一轮**(合并全文 + frame:判断必要性、修复、汇报) | `internal/command/review/render.go::reviewPromptFrame` |
 | **`/review` 的 review 状态**(按 chat id,只活在 daemon 进程内存里:上下文键、每个 group 的最新状态、累积的 group 清单、每个 group 每轮说了什么、还没交付的 findings) | `internal/command/review/record.go` |
 | **交付**(门槛判定 → verdict 行 + findings 表 → 排进 chat 的消息队列;pending 阶段不交付;上下文变了也不交付) | `internal/command/review/deliver.go` |
 | **每个 group 的静默阈值**(watchdog / 探针 / 子 ctx / 心跳 sink / 超时错误 / flag 与 config 解析 / 超时报告 / "还活着"报告) | `internal/agent/review_timeout.go` / `internal/command/review/timeout.go` |

@@ -229,7 +229,7 @@ func TestFactory_UpdateDraftsIntoTheSharedDraftDirectory(t *testing.T) {
 	if !strings.Contains(prompt, dir) {
 		t.Errorf("the update prompt does not name the draft directory %s: %s", dir, prompt)
 	}
-	for _, want := range []string{"01.md", "# <issue title>", "untrusted", "/gtw update -y"} {
+	for _, want := range []string{"01.md", "# <issue title>", "untrusted", "/gtw update -y", "Check the design against the code", `Lines starting with "Decision:" record settled points`} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the update prompt is missing %q: %s", want, prompt)
 		}

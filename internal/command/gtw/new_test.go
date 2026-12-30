@@ -128,7 +128,9 @@ func TestRenderNewIssuePrompt(t *testing.T) {
 		"A reference is a dependency: the referenced issue must land before this one does. Name another issue in prose when it is not a prerequisite.",
 		"every {{ISSUE:NN}} points at a lower file number",
 		"nightme shows the drafts to the user in the chat",
-		`6. Reply with one line naming the files you wrote, e.g. "Drafts written: 01, 02"`,
+		"Check the design against the code",
+		"Write the issue for an implementer who has only the issue and the worktree",
+		`7. Reply with one line naming the files you wrote, e.g. "Drafts written: 01, 02"`,
 		`then reply with the names of the files you wrote and end with: "Reply with changes, or run /gtw new -y to create the issues."`,
 		"run /gtw new -y to create the issues",
 	} {

@@ -67,9 +67,10 @@
 //     agent.ErrReviewNotSupported — which the goroutine surfaces
 //     via cs.Emitter().Send() as a friendly inline reply, not
 //     silent failure.
-//   - Fix is conversational: after the review appears in chat,
-//     the user types "fix the blockers" and the main agent
-//     uses its native Edit tools. /review does NOT auto-apply.
+//   - The delivery turn asks the main agent to verify each finding
+//     against the current workspace, fix every confirmed issue that
+//     warrants a fix, and run the relevant checks. The review
+//     command itself does not patch files, commit, or push.
 package review
 
 import (
@@ -145,7 +146,8 @@ func (f *Factory) Spec() command.Spec {
 		Name:    "review",
 		Summary: "Review current branch vs default branch (PR mode)",
 		Usage: `/review                  # run review with the current selected agent,
-                                 #   hand the findings to the same chat
+                                 #   hand the findings to the same chat; the agent
+                                 #   verifies them and fixes what should be fixed
 /review --agent codex      # run review with codex (or any registered agent),
                                  #   findings still go to the current selected agent
 /review -a codex            # short form of --agent
@@ -491,16 +493,6 @@ func (f *Factory) Handle(ctx context.Context, rt command.RuntimeServices,
 	return f.handleReview(ctx, rt, cs, input, spec, notices, timeout)
 }
 
-// threadShowsFindings reports whether the chat's /think lets the
-// review's findings reach the thread.
-//
-// The findings ride the thinking kind, and the gate drops that kind
-// while /think is off — the default. With the thread empty, the
-// agent's answer is the reader's only view of what the findings say.
-func threadShowsFindings(cs *chatsession.ChatSession) bool {
-	return cs != nil && cs.ThinkMode() != chatsession.ThinkModeHide
-}
-
 // handleReview starts a new review.
 //
 // Steps:
@@ -652,8 +644,8 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 	// v9 distribution: on success, the bridge returns the raw
 	// review text. The goroutine wraps it in FormatReviewMessage
 	// and hands it to the AS as a turn of its own — the main agent
-	// sees the findings and can act on "fix the blockers"
-	// follow-ups.
+	// verifies the findings against the current workspace and fixes
+	// every confirmed issue that warrants a fix.
 	//
 	// The channel does NOT get the merged text: the findings reach
 	// it through the coalesced stream the sink carries (each batch
@@ -910,8 +902,8 @@ func (f *Factory) handleReview(ctx context.Context, rt command.RuntimeServices,
 		// findings are in and every group is in.
 		//
 		// The merged document is the agent's input — it is complete,
-		// it carries the failed-group markers, and "fix the
-		// blockers" reads it. The channel does NOT get it: the
+		// it carries the failed-group markers, and the agent
+		// verifies and fixes from it. The channel does NOT get it: the
 		// findings already reached the chat through the coalesced
 		// stream, and a second copy would say the same thing twice.
 		//
@@ -1239,8 +1231,8 @@ func (f *Factory) handleContinue(ctx context.Context, rt command.RuntimeServices
 		// findings are in and every group is in.
 		//
 		// The merged document is the agent's input — it is complete,
-		// it carries the failed-group markers, and "fix the
-		// blockers" reads it. The channel does NOT get it: the
+		// it carries the failed-group markers, and the agent
+		// verifies and fixes from it. The channel does NOT get it: the
 		// findings already reached the chat through the coalesced
 		// stream, and a second copy would say the same thing twice.
 		//

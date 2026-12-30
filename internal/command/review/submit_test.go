@@ -110,6 +110,7 @@ func TestHandle_SubmitDeliversTheFindingsOfTheGroupsThatFinished(t *testing.T) {
 	if strings.Contains(injected, "failed:") {
 		t.Errorf("the document still carries the group that was given up on:\n%s", injected)
 	}
+	assertReviewFixInstruction(t, injected)
 
 	// The card carries the findings of the groups that finished.
 	verdict := em.waitForOutReply(t, "review · 1 subagent")

@@ -81,7 +81,7 @@ the way.
 | **Claude Code** | Available |
 | **Codex** | Available |
 | **Pi** | Available |
-| **DSH** (DeepSeek Harness) | Available — requires **`dsh@0.2.0-rc.2`**, `dsh@0.1.2-rc.1` … `dsh@0.2.0-rc.2` all verified wire-compatible (see [docs/bridge/dsh.md §0.1](./docs/bridge/dsh.md#0-dsh-版本约束)) |
+| **DSH** (DeepSeek Harness) | Available — requires **`dsh@0.2.0-rc.2`**, `dsh@0.1.2-rc.1` … `dsh@0.2.0-rc.2` all verified wire-compatible (see [docs/bridge/dsh.md](./docs/bridge/dsh.md)) |
 | **Cursor** | Available |
 | **OpenCode** | Available |
 | **GitHub Copilot CLI** | Available |
@@ -103,7 +103,7 @@ the way.
   [Linux: tray-less by default](#linux-tray-less-by-default) if you want the
   system-tray icon.
 - **A chat channel** — see [Chat Channels](#chat-channels) for what's supported today. `nightme login feishu` registers via QR scan; `nightme login telegram` walks through the BotFather token setup.
-- **At least one local AI Coding Agent** — Claude Code, Pi, OpenCode, Codex, DSH (DeepSeek Harness), or GitHub Copilot CLI. Install the CLI and have it on your `$PATH`; NightMe spawns it as a subprocess. **DSH** — install with `npm i -g @deepseek-ai/dsh@0.2.0-rc.2` and verify with `dsh --version`. Versions `0.1.2-rc.1` … `0.2.0-rc.2` are wire-compatible; see [docs/bridge/dsh.md §0.1](./docs/bridge/dsh.md#0-dsh-版本约束).
+- **At least one local AI Coding Agent** — Claude Code, Pi, OpenCode, Codex, DSH (DeepSeek Harness), or GitHub Copilot CLI. Install the CLI and have it on your `$PATH`; NightMe spawns it as a subprocess. **DSH** — install with `npm i -g @deepseek-ai/dsh@0.2.0-rc.2` and verify with `dsh --version`. Versions `0.1.2-rc.1` … `0.2.0-rc.2` are wire-compatible; see [docs/bridge/dsh.md](./docs/bridge/dsh.md).
 
   If none is on `$PATH`, NightMe's first run detects the gap and prompts you to enter the absolute path to whichever binary you have installed (e.g. `/Users/me/.local/bin/claude`). The path is saved in `~/.nightme/config.yaml` and applied on every subsequent run — no shell re-login required. In a non-interactive session (CI, supervisor, container) NightMe exits non-zero instead of prompting; configure the path before launching, or run `nightme config` interactively.
 
@@ -480,7 +480,7 @@ repo scope wins over the user scope; when neither is set, the language is
 
 ```yaml
 # ~/.nightme/gtw.yml
-lang: 简体中文            # every repository
+lang: Simplified Chinese  # every repository
 
 repos:
   github.com/cnlangzi/nightme:
@@ -496,8 +496,8 @@ Four forms of `/gtw config`:
 | `/gtw config -g lang <value>` | set the language for every repository |
 | `/gtw config --unset lang` | remove the entry (add `-g` for the user scope) |
 
-The value is free text — `简体中文`, `zh-CN`, and `Simplified Chinese` all
-work. Structured markers stay in English whatever the language: the
+The value is free text — a language code such as `zh-CN`, an English name such
+as `Simplified Chinese`, and the language's own name all work. Structured markers stay in English whatever the language: the
 `## Summary by NightMe` heading, the PR category labels (including
 `Deviations from Issue #<id>:`), the `Risk:` line, the `Issue: #<id>`
 and `Closes #N` trailers, and the Conventional Commits type keyword.
@@ -575,11 +575,11 @@ The workflows are read when they are asked for: an edited file takes effect on
 the next `/me start`, without a restart.
 
 ```yaml
-title: 把队列里的 issue 一个个做完、开 PR，然后回 main 继续
+title: Work through the issue queue one at a time, open a PR for each, then return to main
 args:
   - name: issue
     default: "*"
-on:                                   # 将来给 timer scheduler 消费；本期不实现
+on:                                   # parsed and displayed; nothing fires it
   schedule:
     - cron: "0 2 * * *"
 jobs:
@@ -588,34 +588,34 @@ jobs:
     steps:
       - id: wait
         wait: 5m
-        description: 这一轮先等 5 分钟再挑下一个。队列空时这一轮没有活干，这一步就是两轮之间的退避。
+        description: Wait 5 minutes before picking the next issue. When the queue is empty the round has no work, and this step is the backoff between rounds.
       - id: fix
         message: "/gtw fix ${{ args.issue }} -y"
-        description: 从 nightme/assigned 队列挑一个 open issue，交给 agent 在 worktree 里修。队列空时它报 200 但没有 data.issue —— 这不是错误，是正常工作流的一个分支：引擎会跳过本轮后面的步、跑 wait 退避 5 分钟，再挑下一个。只有 data.issue 有值，后面的步骤才跑。
+        description: Pick an open issue from the nightme/assigned queue and have the agent fix it in a worktree. An empty queue reports 200 without data.issue. That is a normal branch, not an error — the engine skips the rest of the round, backs off for 5 minutes in the wait step, and tries again. The later steps run only when data.issue is set.
       - id: commit
         message: "/gtw commit"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: 把 agent 的改动提交成 commit。命令会告诉你修改有没有进到 git 里：data.commits 有数字就是提交上了；commits=0 说明工作区没有可提交的（agent 自己提交过了也是这个结果）—— 那时再决定要不要让 agent 去改。
+        description: Commit the agent's changes. A non-zero data.commits means they were committed. commits=0 means the working tree had nothing to commit, which is also what you see when the agent already committed its own work — decide then whether the agent still has changes to make.
       - id: review
         message: "/review"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: review 当前分支与默认分支的差异，findings 回到聊天里。中断（还有组没跑完）用 /review -c 续跑，换 agent 接手就加 -a；409 就等它结束。404 是异常：fix 本该改出了东西，分支却和 base 一样 —— instruct 让 agent 真正改出来，再跑 commit 和 review；500 是 base 分支没解析出来，也什么都没 review，先弄清 base 再跑 review。
+        description: Review the current branch against the default branch. The findings come back to the chat, where the main agent assesses each one and fixes the necessary ones in the same turn. If the review was interrupted and some groups are unfinished, resume it with /review -c, adding -a to hand them to another agent. On 409, wait for the running review to finish. 404 is an exception — the fix should have changed something, yet the branch is identical to its base, so instruct the agent to make the change, then run commit and review again. 500 means the base branch could not be resolved and nothing was reviewed, so sort out the base first, then run review again.
       - id: commit2
         message: "/gtw commit"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: 把 review 之后的修改提交成 commit。findings 先评估：只有成立且必要的才修，其余驳回 —— 要修的用 instruct 把这几条 findings 交给 agent 改，改完跑 commit2 提交。status 是 200 就是正常：findings 已修好并提交，或没有必须修的 findings —— 结果够用，跑 push 继续；commits=0 才是异常（工作区没有改动，findings 还没修好），先让 agent 去改。
+        description: Commit the fixes made after the review. The main agent has already assessed the findings and fixed the necessary ones, so there is no need to instruct it again. A non-zero data.commits means the fixes were committed — continue with push. commits=0 means the working tree is unchanged, so check the agent's report. If no finding needed a fix, that is normal and push comes next. Instruct the agent only when a necessary fix is missing.
       - id: push
         message: "/gtw push"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: 把分支推到远端。命令会告诉你有没有东西没推：data.commits 是 0 说明本地已经全部在远端（可能 agent 自己推过），那是正常的；commits 有数字说明本地还有没推的，那时回 commit 那一步。
+        description: Push the branch to the remote. data.commits says whether anything is still unpushed. 0 is normal and means the remote already has everything, possibly because the agent pushed it. A non-zero value means some local commits are not on the remote yet — go back to the commit step.
       - id: pr
         message: "/gtw pr"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: 给分支开 PR。data.pr_number 有值说明这个分支的 PR 已经开过，这也是正常的，结果够用，跑 back 继续；404 说明分支还没发布到远端（先跑 push），409 说明分支和 base 之间没有 commit（先跑 commit）。
+        description: Open a PR for the branch. If data.pr_number is set, the branch already has a PR, which is also a normal result — continue with back. 404 means the branch is not on the remote yet, so run push first. 409 means there are no commits between the branch and its base, so run commit first.
       - id: back
         message: "/gtw back"
         if: ${{ steps.fix.outputs.data.issue }}
-        description: 修复做完后回到主仓库目录 —— 下一轮的 fix 必须从 main 开始，worktree 里不允许开下一个 fix（/gtw fix 会报 409）。
+        description: Return to the main repository once the fix is done. The next round's fix has to start from main, because /gtw fix reports 409 when it is run inside a worktree.
 ```
 
 Deploy it by writing the file to
@@ -1009,7 +1009,7 @@ here; the `/me` subcommands — `/me start` · `/me reply` · `/me pause` ·
 | `/tools on\|off` | Show or hide per-tool thread replies (default off to keep the card quiet). |
 | `/handoff <name>` | Serialize the current task into `~/.nightme/handoff/<name>.md` so the next agent (or a fresh session) continues from any directory. |
 | `/resume <name>` | Continue the task described by `~/.nightme/handoff/<name>.md` in the current session. |
-| `/review [-a\|--agent <agent>] [-g\|--global] [--unset] [-c\|--continue] [-s\|--submit] [--abort] [-t\|--timeout <dur>]` | Review the current branch against the default branch (PR mode); findings are injected back into this chat. The review's verdict line is followed by a digest of the findings — one table per severity, one row per finding, naming what kind of finding it is and where it is — on the card, whatever `/think` says; the findings' text itself stays in the thread (`/think` on) and in the main agent's answer (`/think` off, the default). `--agent` runs the review with a specific agent; `-g` also stores it as the global `review.agent` in `~/.nightme/config.yaml`; `--unset` removes that global setting. `-c` resumes the groups of the last review in this chat that failed, by reopening their agent sessions and sending them "continue"; with `-a` another agent takes those groups over and re-runs them with the prompt each group was asked to run. `-s` ends a review that is not over the other way: the groups that failed are given up on for good, and the findings of the groups that finished are delivered to the chat's agent — the card says how many groups were abandoned. `--abort` stops the review running in this chat — its agent sessions are closed and the stopped groups stay resumable with `-c`. `--timeout` bounds how long a subagent may stay silent (default 30m; `0` disables it): when a subagent has said nothing for that long, its bridge is asked whether it still answers — a bridge that answers is busy, and the subagent keeps running with a fresh window; a bridge that does not answer is closed, reported as timed out, and stays resumable with `-c`. The threshold comes from the flag, else from `review.timeout` in `~/.nightme/config.yaml`, else from the default. The review run itself has no time limit: it runs until the user aborts it or the daemon shuts down. |
+| `/review [-a\|--agent <agent>] [-g\|--global] [--unset] [-c\|--continue] [-s\|--submit] [--abort] [-t\|--timeout <dur>]` | Review the current branch against the default branch (PR mode); findings are injected back into this chat. The chat's agent then assesses each finding against the current worktree, fixes the necessary ones, runs the relevant checks, and reports what it fixed and what it ignored; the changes are left uncommitted. The review's verdict line is followed by a digest of the findings — one table per severity, one row per finding, naming what kind of finding it is and where it is — on the card, whatever `/think` says; the findings' text itself stays in the thread (`/think` on) and in the main agent's answer (`/think` off, the default). `--agent` runs the review with a specific agent; `-g` also stores it as the global `review.agent` in `~/.nightme/config.yaml`; `--unset` removes that global setting. `-c` resumes the groups of the last review in this chat that failed, by reopening their agent sessions and sending them "continue"; with `-a` another agent takes those groups over and re-runs them with the prompt each group was asked to run. `-s` ends a review that is not over the other way: the groups that failed are given up on for good, and the findings of the groups that finished are delivered to the chat's agent — the card says how many groups were abandoned. `--abort` stops the review running in this chat — its agent sessions are closed and the stopped groups stay resumable with `-c`. `--timeout` bounds how long a subagent may stay silent (default 30m; `0` disables it): when a subagent has said nothing for that long, its bridge is asked whether it still answers — a bridge that answers is busy, and the subagent keeps running with a fresh window; a bridge that does not answer is closed, reported as timed out, and stays resumable with `-c`. The threshold comes from the flag, else from `review.timeout` in `~/.nightme/config.yaml`, else from the default. The review run itself has no time limit: it runs until the user aborts it or the daemon shuts down. |
 | `/wiki init [--modules] [--llmstxt] [--arch]` | Read the codebase, design modules, and write per-module wiki files — the repo wiki as a project asset. |
 | `/queue <message>` | Append `<message>` to the queue as a standalone Prompt. |
 | `/wf install [-f] <owner>/<name>` | Install a published workflow into the workflows directory. The address is the workflow's name: `nightme/coder` is installed as `~/.nightme/workflows/nightme/coder/workflow.yml` and is started with `/me start nightme/coder`. The install is shown as a checklist — the download, the validation, the write. An address that is already installed is skipped; `-f` installs it again. An address that carries no owner is the project's own namespace: `coder` is the address `nightme/coder`. |

@@ -32,26 +32,23 @@ import (
 // reviewPromptFrame is the instruction appended to the review text
 // handed to the chat session's agent session.
 //
-// The card's digest lists where the findings are, not what they say,
-// so the finding text reaches the reader in one of two places: the
-// thread, which the chat's /think decides, or the agent's answer.
-// With /think on the findings are already in the thread and the agent
-// must not copy them; with /think off — the default — the thread
-// carries nothing, and the agent's answer is the reader's only view
-// of what the findings say.
-func reviewPromptFrame(thinkShows bool) string {
-	if thinkShows {
-		return "\n\n---\n\n" +
-			"Answer with a verdict and the next step: which findings block the merge, " +
-			"how severe they are, and what you would do next. Do not restate the " +
-			"findings — they are in this message and in the chat already."
-	}
-	return "\n\n---\n\n" +
-		"Answer with a verdict and the next step: which findings block the merge, " +
-		"how severe they are, what each of them says, and what you would do next. " +
-		"The chat shows where the findings are, not what they say — state the ones " +
-		"that block the merge."
-}
+// The frame asks for the judgment and the fix in one turn: an agent
+// told only to fix applies every finding, and an agent told only to
+// judge edits nothing. It says nothing about how reliable the
+// findings are — the review does not know, and a hint either way
+// biases the judgment.
+//
+// The report names the issue of each finding: the card's digest lists
+// where the findings are, not what they say.
+const reviewPromptFrame = "\n\n---\n\n" +
+	"Handle the review findings above in this turn:\n\n" +
+	"1. Assess each finding in the context of the current worktree, including its uncommitted changes, " +
+	"and decide whether a fix is necessary.\n" +
+	"2. Fix the necessary ones, then run the relevant checks. Leave the changes uncommitted.\n" +
+	"3. Report the outcome:\n" +
+	"   - Fixed: each finding you fixed — the issue, and how you fixed it.\n" +
+	"   - Ignored: each finding you left as is — the issue, and why.\n" +
+	"   - Checks: what you ran, and the result."
 
 // renderPlanLine renders the plan of a review run: the runner, the
 // rule set the review ran against, the subagent count, and one entry

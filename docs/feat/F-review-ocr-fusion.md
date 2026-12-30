@@ -45,7 +45,7 @@ ocr 不进 `agent.Builtins`、不配 LLM、无双配置。`ocr` 缺失时静默�
 
 `docs/REVIEW.md` §2.5:"**不同的 reviewer,同一个 chat**"——`/review --agent <name>` 不切 AS,findings 全注入回当前 AS。
 
-两条路径都不引入新 reviewer,而是**增强 reviewer 的输入**:`cmd.go` 的 goroutine、`internal/agent/review_timeout.go` 的 `DefaultReviewGroupTimeout`(30 分钟静默阈值)、session 路径(`internal/agent/run_session.go`)、双路分发(`as.SendBlocks` + `emitter.Send`)、对话式 fix——全部复用。改的只是 prompt 的构造方式。
+两条路径都不引入新 reviewer,而是**增强 reviewer 的输入**:`cmd.go` 的 goroutine、`internal/agent/review_timeout.go` 的 `DefaultReviewGroupTimeout`(30 分钟静默阈值)、session 路径(`internal/agent/run_session.go`)、双路分发(`as.SendBlocks` + `emitter.Send`)、交付回合核实并修复——全部复用。改的只是 prompt 的构造方式。
 
 ---
 

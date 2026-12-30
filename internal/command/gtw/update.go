@@ -346,7 +346,7 @@ func renderIssueMaterial(issue *Issue) string {
 // reject the whole prompt.
 const issueEditPrompt = `Task: draft the revision of the existing issue {{ISSUE_REF}} from the discussion in this conversation.
 
-You are reviewing a published issue for an implementer who will have only the issue and the worktree. The published body is the base. Apply the settled decisions of the discussion and the corrections the code requires. Keep the text and formatting the revision does not change.
+You are reviewing a published issue for an implementer who will have only the issue and the project in the current working directory. The published body is the base. Apply the settled decisions of the discussion and the corrections the code requires. Keep the text and formatting the revision does not change.
 
 Draft directory (absolute path):
 {{DRAFT_DIR_ABS}}

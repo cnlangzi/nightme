@@ -821,10 +821,11 @@ const newIssueHint = "Reply with changes, or run /gtw new -y to create the issue
 
 // issueDesignCheckPrompt is the check both draft tasks run before
 // they write: the issue is written for an implementer who has only
-// the issue and the worktree, so the approach is read against the
-// code and the gaps a later implementer would hit are closed here.
+// the issue and the project in the current working directory, so
+// the approach is read against the code and the gaps a later
+// implementer would hit are closed here.
 const issueDesignCheckPrompt = `## Check the design against the code
-Write the issue for an implementer who has only the issue and the worktree. Preserve the agreed outcomes and design constraints. Check the proposed approach against the code, resolve engineering gaps, and make every acceptance criterion verifiable.
+Write the issue for an implementer who has only the issue and the project in the current working directory. Preserve the agreed outcomes and design constraints. Check the proposed approach against the code, resolve engineering gaps, and make every acceptance criterion verifiable.
 
 For each key requirement, locate the call path it changes, or the place a new capability attaches. Confirm the interfaces, the locked dependency versions, the configuration, the edge behavior, and the test conditions the design relies on. Say what the code shows, what remains an [inferred] assumption for the implementer to re-check, and what only a run during implementation can verify. A reading of the code produces the evidence that the design can be built and the way each criterion will be checked.
 

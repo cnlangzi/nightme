@@ -129,7 +129,7 @@ func TestRenderNewIssuePrompt(t *testing.T) {
 		"every {{ISSUE:NN}} points at a lower file number",
 		"nightme shows the drafts to the user in the chat",
 		"Check the design against the code",
-		"Write the issue for an implementer who has only the issue and the worktree",
+		"Write the issue for an implementer who has only the issue and the project in the current working directory",
 		`7. Reply with one line naming the files you wrote, e.g. "Drafts written: 01, 02"`,
 		`then reply with the names of the files you wrote and end with: "Reply with changes, or run /gtw new -y to create the issues."`,
 		"run /gtw new -y to create the issues",

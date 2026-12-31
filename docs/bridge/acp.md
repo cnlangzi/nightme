@@ -398,9 +398,12 @@ opt-in **默认关闭**，不打开的 bridge 的 `initialize` 负载与打开�
 2. 先按原超时发会话打开请求；收到 auth-required 且本次握手尚未认证时，调用选择器拿到 `methodId`。
 3. 用 `newSessionTimeout`（45s）预算发 `authenticate {"methodId": "..."}`；成功后以全新超时重试原请求一次。
 4. 每次握手最多发一次 `authenticate`；选择器报错直接返回（不发 `authenticate`），`authenticate`
-   失败返回 `bridge/acp: authenticate <methodId>: ...`，重试仍失败返回原方法的 `rpcPhaseError`。
+   失败返回 `bridge/acp: authenticate <methodId>: ...` 并附带原来打开会话失败的原因，重试仍失败返回原方法的 `rpcPhaseError`。
 
 `session/load` 的第一次失败尝试通过 `defer` 清除 `loadingSession`，重试时重新注册新的请求 id 并重新武装 replay 抑制，重放内容不会进入聊天层。未配置选择器的 ACP bridge 不解析认证字段、不发 `authenticate`，握手的负载与错误行为保持不变。
+
+`New()`（运行中会话的 `/new` 重置）在配置了选择器时走同一套 reactive auth 流程，每个请求最多发一次
+`authenticate`（不占用握手的认证预算）；未配置选择器时请求与错误形状保持原样。
 
 `WithAuthSelector` 的 selector 由 bridge 自己提供：`internal/bridge/grok` 只选择非交互方法
 （默认 `cached_token`，或环境已设置 `XAI_API_KEY` 时的 `xai.api_key`；浏览器/OIDC 方法不选）。

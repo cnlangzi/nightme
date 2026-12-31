@@ -36,6 +36,7 @@ const (
 )
 
 // EnvXAIAPIKey is the environment variable Grok CLI reads for API-key
-// authentication. The bridge only checks whether it is non-empty; it
-// never reads or forwards the value.
+// authentication. The bridge only tests whether it is non-empty; it
+// never logs or forwards the value itself, and the spawned child
+// inherits it from the daemon environment.
 const EnvXAIAPIKey = "XAI_API_KEY"

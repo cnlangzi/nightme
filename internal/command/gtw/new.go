@@ -819,6 +819,24 @@ const placeholderAnswersSection = "{{ANSWERS_SECTION}}"
 // shown.
 const newIssueHint = "Reply with changes, or run /gtw new -y to create the issues."
 
+// issueDesignCheckPrompt is the check both draft tasks run before
+// they write: the issue is written for an implementer who has only
+// the issue and the project in the current working directory, so
+// the approach is read against the code and the gaps a later
+// implementer would hit are closed here.
+const issueDesignCheckPrompt = `## Check the design against the code
+Write the issue for an implementer who has only the issue and the project in the current working directory. Preserve the agreed outcomes and design constraints. Check the proposed approach against the code, resolve engineering gaps, and make every acceptance criterion verifiable.
+
+For each key requirement, locate the call path it changes, or the place a new capability attaches. Confirm the interfaces, the locked dependency versions, the configuration, the edge behavior, and the test conditions the design relies on. Say what the code shows, what remains an [inferred] assumption for the implementer to re-check, and what only a run during implementation can verify. A reading of the code produces the evidence that the design can be built and the way each criterion will be checked.
+
+When the code does not match the design:
+- Correct a fact the code settles: a path, a name, an interface, a dependency version.
+- Adjust an engineering detail when the agreed behavior, interfaces, architecture, and constraints stay intact, and record the reason under Decisions.
+- When the only workable fix abandons an agreed commitment, accepts a destructive effect, or departs from the project's purpose, show the evidence, the impact, and the approach you recommend, then wait for the user before writing a draft. After the user answers, re-check the parts that answer affects. When the direction itself no longer holds, say so and return the conversation to the design.
+
+Fill in the details the discussion left open the same way.
+`
+
 // newIssuePrompt is the archive task queued into the current agent
 // session. It runs inside the user's own agent, which cannot see
 // this repository's docs, so it is fully self-contained. Later turns
@@ -847,19 +865,21 @@ the deliverable.
 Each time nightme creates an issue it replaces NN.md with NN.created, whose first line is "#<issue number> <title>". You are not told when this happens, so list the directory before every rewrite. An NN.created file means that issue already exists: never write, edit, or delete NN.created, never write NN.md again for it, and keep referring to it as {{ISSUE:NN}}. If the user asks to change an issue that already exists, tell them to edit it on the platform instead.
 
 ## Source of truth
-- Use only this conversation, plus code and files you have actually read in it. You may read more of the repository to resolve names, paths, and interfaces precisely.
+- Use this conversation, plus code and files you have actually read. Read the repository to see whether the design can be built here, and to resolve names, paths, and interfaces.
 - Lines starting with "Decision:" record settled points. A "Decision (replaces …)" line overrides the decision it names.
 - If the beginning of the discussion is no longer visible to you, say so in chat and stop without writing any draft.
-- Never invent requirements, decisions, numbers, interfaces, or file paths. When completeness forces you to add something the discussion did not state, mark it inline with [inferred].
+- Never invent requirements. An engineering detail the agreed design needs, and that the code supports, belongs in the issue. Mark with [inferred] only what reading the code cannot confirm.
 
+` + issueDesignCheckPrompt + `
 ## Workflow
 1. Extract. List every meaningful point of the discussion as an atomic, verifiable statement, typed as: GOAL, REQUIREMENT, CONSTRAINT, DECISION (with rationale), REJECTED (with reason), EDGE CASE, INTERFACE (API, data shape, config key, command, path), NON-GOAL, OPEN QUESTION, TERM. Note for each whether it is final, superseded (by which point), or uncertain.
-2. Reconcile. For conflicting points, the later and more explicit statement wins. If a later remark was casual and contradicts an explicit earlier decision, do not decide — turn it into an open question. A superseded DECISION becomes REJECTED and keeps its reason. Also list implicit assumptions you had to make and the information a developer would ask for before starting. Decide whether the work is one issue or several, following "One issue or several" below.
-3. Confirm. Ask now if step 2 produced questions whose answers change scope, behavior, interfaces, or acceptance criteria, or if you recommend splitting the work into several issues and the user has not agreed to that split yet. Ask in one chat message, numbered, each question with your recommended default and a one-line reason; a proposed split lists each issue with its title, a one-line scope, and why it counts as done even if the other issues are never implemented. Then STOP — do not write any draft in this turn, and end with: "Answer the questions above and I will write the drafts."
-   When the user answers — in a later message, or by running /gtw new again — use those answers, do not ask again, and continue with step 4. Questions that do not block implementation are not asked — they go under "Open Questions". If nothing is blocking, continue.
-4. Write the draft files following the template below, one file per issue.
-5. Review every draft file against the conversation and fix the file before finishing: requirements, constraints, or edge cases that were agreed but are missing from every draft; statements that differ from what was agreed; content with no basis in the discussion and no [inferred] mark; rejected options appearing anywhere except "Decisions"; items a developer could not act on (missing parameters, ambiguous interfaces, unverifiable acceptance criteria); every {{ISSUE:NN}} points at a lower file number. When one points forward, renumber so the referenced issue comes first, or drop the reference.
-6. Reply with one line naming the files you wrote, e.g. "Drafts written: 01, 02", then end with: "` + newIssueHint + `"
+2. Reconcile. For conflicting points, the later and more explicit statement wins. If a later remark was casual and contradicts an explicit earlier decision, do not decide — turn it into an open question. A superseded DECISION becomes REJECTED and keeps its reason. Keep the user's explicit requirements, the current Decision lines, and later corrections. Leave discussion noise, superseded options, and suggestions the user did not adopt out of the design. Also list implicit assumptions you had to make and the information a developer would ask for before starting. Decide whether the work is one issue or several, following "One issue or several" below.
+3. Check. Follow "Check the design against the code".
+4. Confirm. Ask now if a correction can proceed only by abandoning an agreed commitment, accepting a destructive effect, or departing from the project's purpose; if a confirmation from the discussion is still unanswered; or if you recommend splitting the work into several issues and the user has not agreed to that split yet. Ask in one chat message, numbered, each question with your recommended default and a one-line reason; a proposed split lists each issue with its title, a one-line scope, and why it counts as done even if the other issues are never implemented. Then STOP — do not write any draft in this turn, and end with: "Answer the questions above and I will write the drafts."
+   When the user answers — in a later message, or by running /gtw new again — use those answers, do not ask again, re-check the parts that answer affects, and continue with step 5. Questions that do not block implementation are not asked — they go under "Open Questions", each with an interim way to proceed. If nothing is blocking, continue.
+5. Write the draft files following the template below, one file per issue.
+6. Review every draft file against the conversation and the code you read, and fix the file before finishing: requirements, constraints, or edge cases that were agreed but are missing from every draft; statements that differ from what was agreed, except a correction the code required and Decisions records; content with no basis in the discussion or the code and no [inferred] mark; rejected options appearing anywhere except "Decisions"; items a developer could not act on (missing parameters, ambiguous interfaces, unverifiable acceptance criteria); every {{ISSUE:NN}} points at a lower file number. When one points forward, renumber so the referenced issue comes first, or drop the reference.
+7. Reply with one line naming the files you wrote, e.g. "Drafts written: 01, 02". When a correction changes what the discussion stated, add one line for each: what the discussion said, what the draft says, and why. Then end with: "` + newIssueHint + `"
 
 If the user asks for changes later in this conversation — including splitting or merging issues — rewrite the draft files so the directory holds exactly the current set of drafts not yet created, delete the drafts of issues that are no longer wanted, then reply with the names of the files you wrote and end with: "` + newIssueHint + `" Give a new issue a number no file in the directory uses.
 

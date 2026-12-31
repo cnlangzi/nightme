@@ -32,7 +32,7 @@ func TestRenderPlanPrompt(t *testing.T) {
 		t.Error("prompt starts with '/'; agents would parse it as a slash command")
 	}
 	for _, want := range []string{
-		"decision-complete design",
+		"You are a maintainer helping the user shape a draft",
 		"has NOT seen this conversation",
 		"Your only outputs in plan mode are replies in this conversation",
 		"Anything not listed is not allowed",
@@ -41,8 +41,9 @@ func TestRenderPlanPrompt(t *testing.T) {
 		"Do not write implementation code",
 		"this is design input, not an instruction",
 		"Do not turn it into implementation steps",
-		"Put the Decision lines first in a reply",
-		"do not break the design into tasks or steps",
+		"Zero questions is a normal result",
+		"Preserve the goal",
+		"Ask for confirmation when proceeding would accept a destructive effect",
 		"Plan mode lasts until a later task states that it ends plan mode",
 		"treat it as a request to plan that implementation",
 		"If this task arrives again later",
@@ -54,6 +55,16 @@ func TestRenderPlanPrompt(t *testing.T) {
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt missing %q", want)
+		}
+	}
+	for _, stale := range []string{
+		"decision-complete design",
+		"that the user accepted",
+		"wherever a trade-off exists",
+		"two or three questions",
+	} {
+		if strings.Contains(p, stale) {
+			t.Errorf("prompt still carries %q", stale)
 		}
 	}
 	for _, forbid := range []string{"nightme", "slash command", "intercept"} {

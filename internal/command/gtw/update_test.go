@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -655,6 +656,46 @@ func TestProvider_UpdateIssueUsesOnlyTitleAndBody(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProvider_UpdateIssueFollowsMovedRepository(t *testing.T) {
+	const moved = "https://api.github.com/repositories/1256875942/issues/455"
+	var paths []string
+	prov := &GitHubProvider{host: "github.com", Runner: funcCLIRunner{fn: func(name string, args []string) (string, string, error) {
+		if name != "gh" {
+			t.Fatalf("CLI = %q, want gh", name)
+		}
+		paths = append(paths, args[3])
+		if len(paths) == 1 {
+			return `{"message":"Moved Permanently","url":"` + moved + `","documentation_url":"https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api#follow-redirects"}`,
+				"gh: HTTP 307",
+				fmt.Errorf("exit status 1")
+		}
+		return `{"number":455}`, "", nil
+	}}}
+	if err := prov.UpdateIssue(context.Background(), "cnlangzi", "pangolin", 455, "title", "body"); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 || paths[0] != "repos/cnlangzi/pangolin/issues/455" || paths[1] != moved {
+		t.Fatalf("update paths = %v, want the stale path then %s", paths, moved)
+	}
+}
+
+func TestProvider_UpdateIssueRefusesForeignRedirect(t *testing.T) {
+	calls := 0
+	prov := &GitHubProvider{host: "github.com", Runner: funcCLIRunner{fn: func(name string, args []string) (string, string, error) {
+		calls++
+		return `{"message":"Moved Permanently","url":"https://evil.example/repos/cnlangzi/pangolin/issues/455"}`,
+			"gh: HTTP 307",
+			fmt.Errorf("exit status 1")
+	}}}
+	err := prov.UpdateIssue(context.Background(), "cnlangzi", "pangolin", 455, "title", "body")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 307") {
+		t.Fatalf("UpdateIssue error = %v, want the original HTTP 307", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want the foreign redirect left unfollowed", calls)
 	}
 }
 

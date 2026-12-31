@@ -863,7 +863,15 @@ func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method,
 	if host != "" {
 		args = append(args, "--hostname", host)
 	}
-	_, stderr, err := runner.Run(ctx, cli, args...)
+	stdout, stderr, err := runner.Run(ctx, cli, args...)
+	// gh does not follow a redirect when the body comes from --input,
+	// and a transferred repository answers that PATCH with 307.
+	if err != nil {
+		if next := movedAPIURL(stdout, stderr, cli, host); next != "" && next != path {
+			args[3] = next
+			stdout, stderr, err = runner.Run(ctx, cli, args...)
+		}
+	}
 	if err == nil {
 		return nil
 	}
@@ -874,6 +882,50 @@ func updateIssueFields(ctx context.Context, runner CLIRunner, cli, host, method,
 		return fmt.Errorf("%w: %s api update issue: %s", ErrIssueNotFound, cli, strings.TrimSpace(stderr))
 	}
 	return fmt.Errorf("%s api update issue: %w: %s", cli, err, strings.TrimSpace(stderr))
+}
+
+// movedAPIURL returns the same-host API URL a CLI refused to follow.
+// gh prints the redirect body on stdout and "gh: HTTP 307" on stderr.
+func movedAPIURL(stdout, stderr, cli, host string) string {
+	if !cliMoved(stderr) {
+		return ""
+	}
+	var body struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &body); err != nil || body.URL == "" {
+		return ""
+	}
+	if !sameAPIHost(body.URL, cli, host) {
+		return ""
+	}
+	return body.URL
+}
+
+func cliMoved(stderr string) bool {
+	for _, code := range []string{"301", "302", "307", "308"} {
+		if strings.Contains(stderr, "HTTP "+code) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameAPIHost(raw, cli, host string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+		return false
+	}
+	if host == "" {
+		if cli == "glab" {
+			host = "gitlab.com"
+		} else {
+			host = "github.com"
+		}
+	}
+	got := strings.ToLower(u.Hostname())
+	want := strings.ToLower(host)
+	return got == want || got == "api."+want
 }
 
 // issueIDFromURL extracts the trailing issue number from an

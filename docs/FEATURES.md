@@ -48,6 +48,7 @@
 | GitHub Copilot CLI Bridge（ACP `copilot --acp --stdio`）| [bridge/copilot.md](./bridge/copilot.md) |
 | MiniMax Code CLI Bridge（ACP `mcode acp`）| [bridge/mcode.md](./bridge/mcode.md) |
 | Kiro CLI Bridge（ACP `kiro-cli acp --agent-engine v3`）| [bridge/kiro.md](./bridge/kiro.md) |
+| Grok CLI Bridge（ACP `grok agent stdio`）| [bridge/acp.md](./bridge/acp.md) |
 | Pi Coding Agent Bridge（传输 + 流式事件 + contextWindow）| [bridge/pi.md](./bridge/pi.md) |
 | omp Bridge（`omp --mode rpc` NDJSON）| [bridge/omp.md](./bridge/omp.md) |
 | dsh (DeepSeek Harness) Bridge | [bridge/dsh.md](./bridge/dsh.md) |

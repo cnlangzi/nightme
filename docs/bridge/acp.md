@@ -2,7 +2,7 @@
 
 > **Status**: ✅ Active (with model/usage fix landed)
 > **Scope**: `internal/bridge/acp/` — Agent Client Protocol通用 client端实现
-> **适用**: 任何原生支持 ACP JSON-RPC 2.0 over stdio/PTY 的 CLI（opencode、cursor、copilot、mcode）
+> **适用**: 任何原生支持 ACP JSON-RPC 2.0 over stdio/PTY 的 CLI（opencode、cursor、copilot、mcode、grok）
 
 ---
 
@@ -22,6 +22,7 @@ bridge 设计的**单一原则**：
 internal/bridge/acp/
 ├── acp.go              # 包级常量（protocolVersion、clientName/version）+ Transport 接口
 ├── agent.go            # driver + 全部 generic fallback handler + deliver/emit
+├── auth.go             # opt-in reactive authenticate 握手（WithAuthSelector）
 ├── config_option.go    # session/set_config_option（bridge 主动设置 session 配置）
 ├── rpc.go              # JSON-RPC 2.0 client（pending request 池 + 写锁）
 ├── starter.go          # acp.NewStarter + RunOnce
@@ -43,10 +44,11 @@ internal/bridge/
 ├── opencode/      # 走 acp/ 的 CLI 包装层（spawn recipe）
 ├── cursor/        # 走 acp/ 的 CLI 包装层（spawn recipe）
 ├── copilot/       # 走 acp/ 的 CLI 包装层（spawn recipe）
+├── grok/          # 走 acp/ 的 CLI 包装层（spawn recipe）
 └── mcode/         # 走 acp/ 的 CLI 包装层（spawn recipe）
 ```
 
-claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bridge；opencode / cursor / copilot / mcode 走 acp bridge 并在其包内提供 spawn recipe。
+claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bridge；opencode / cursor / copilot / mcode / grok 走 acp bridge 并在其包内提供 spawn recipe。
 
 ### 1.4 Handshake timeout
 
@@ -62,20 +64,21 @@ claudecode / codex / dsh / pi 是**独立的 transport 实现**，不走 acp bri
 ### 1.5 Telemetry
 
 acp bridge 自己不带 telemetry 策略——它是通用 transport，knob 归各个 CLI wrapper
-（`opencode/` / `copilot/` / `cursor/`）所有，因为只有它们知道自己的 CLI 用什么开关：
+（`opencode/` / `copilot/` / `cursor/` / `grok/`）所有，因为只有它们知道自己的 CLI 用什么开关：
 
 | CLI wrapper | Knob | 位置 |
 |---|---|---|
 | opencode | `DO_NOT_TRACK=1` | child 环境 |
 | copilot | `--disable-client-telemetry` | child argv（parent-level flag，在 `--acp --stdio` 之前） |
 | cursor | — | cursor CLI 没有 telemetry 开关，bridge 不加任何东西 |
+| grok | `DISABLE_TELEMETRY=1` | child 环境 |
 
 `DO_NOT_TRACK` 是通用的 do-not-track 开关。opencode v2.0.12 本身没有 analytics endpoint
 （binary 里找不到，源码树里也没有 analytics 模块），所以在 opencode 上这个 knob 目前是
 best-effort：CLI 忽略它也不影响别的行为。
 
 knob 只作用于 nightme spawn 的 child；用户把 `agent_telemetry: true` 写进
-`~/.nightme/config.yaml`（或设 `NIGHTME_AGENT_TELEMETRY=1`）时三个 wrapper 都不再加 knob，
+`~/.nightme/config.yaml`（或设 `NIGHTME_AGENT_TELEMETRY=1`）时所有 wrapper 都不再加 knob，
 CLI 保持自己的默认行为。
 
 ---
@@ -114,7 +117,7 @@ CLI 保持自己的默认行为。
 | `message_chunk`（top-level） | A→C | legacy EventAgentText |
 | `tool_start` / `tool_end` | A→C | legacy EventAgentTool{Start,End} |
 | `session_end` | A→C | EventAgentDone{ExitCode:0} |
-| `initialize` / `session/new` / `session/prompt` | C→A echo | 忽略（PTY echo 兜底）|
+| `initialize` / `session/new` / `session/prompt` / `authenticate` | C→A echo | 忽略（PTY echo 兜底）|
 
 `elicitation/create` 不在上表里：通用层不认这个 method，声明了 elicitation 能力的 bridge 自己装 `MethodHandler` 应答（见 §6.2）。
 
@@ -342,6 +345,7 @@ driver.SetConfigOption(id, value string) (json.RawMessage, error)
 acp.WithSessionIDHook(fn OnSessionID) StarterOpt
 acp.WithCancelAsNotification() StarterOpt
 acp.WithElicitation() StarterOpt
+acp.WithAuthSelector(selector AuthMethodSelector) StarterOpt
 
 // Starter：声明该 starter 会 announce 的能力集
 starter.Capabilities() map[string]any
@@ -382,6 +386,24 @@ opt-in **默认关闭**，不打开的 bridge 的 `initialize` 负载与打开�
 `Starter.Capabilities()` 返回该 starter 会声明的能力集，便于断言某个包装层有没有打开这个 opt-in。
 
 用它的包装层：`internal/bridge/mcode`（mcode 的问卷走这条通道）。
+
+### 6.3 reactive auth opt-in
+
+某些 ACP agent（Grok CLI）在未认证或需要刷新凭据时，会让打开会话的请求
+（`session/new` / `session/resume` / `session/load`）返回 auth-required 的 JSON-RPC
+错误（`code == -32000` 或 message 不区分大小写包含 `authentication required`）。
+默认握手不处理这个错误，原样返回；打开 `WithAuthSelector` 的 bridge 才会：
+
+1. `initialize` 后保存服务端通告的 `authMethods` 与 `_meta.defaultAuthMethodId`（仅在选择器已配置时解析）。
+2. 先按原超时发会话打开请求；收到 auth-required 且本次握手尚未认证时，调用选择器拿到 `methodId`。
+3. 用 `newSessionTimeout`（45s）预算发 `authenticate {"methodId": "..."}`；成功后以全新超时重试原请求一次。
+4. 每次握手最多发一次 `authenticate`；选择器报错直接返回（不发 `authenticate`），`authenticate`
+   失败返回 `bridge/acp: authenticate <methodId>: ...`，重试仍失败返回原方法的 `rpcPhaseError`。
+
+`session/load` 的第一次失败尝试通过 `defer` 清除 `loadingSession`，重试时重新注册新的请求 id 并重新武装 replay 抑制，重放内容不会进入聊天层。未配置选择器的 ACP bridge 不解析认证字段、不发 `authenticate`，握手的负载与错误行为保持不变。
+
+`WithAuthSelector` 的 selector 由 bridge 自己提供：`internal/bridge/grok` 只选择非交互方法
+（默认 `cached_token`，或环境已设置 `XAI_API_KEY` 时的 `xai.api_key`；浏览器/OIDC 方法不选）。
 
 ---
 
@@ -432,7 +454,7 @@ pipeline to deliver anything. The protocol loop that reads the answer
 also reads the events, so a fully blocked event channel can still
 delay it. The answer never reaches the model's context.
 
-cursor, copilot, opencode and mcode share this driver and inherit the
+cursor, copilot, opencode, mcode, kiro and grok share this driver and inherit the
 probe unchanged. Measured against the real CLIs:
 
 | CLI | Probe answer | Round trip |
@@ -444,7 +466,7 @@ probe unchanged. Measured against the real CLIs:
 
 Tests: `internal/bridge/acp/ping_test.go` (fake agent over a pipe),
 `internal/bridge/{copilot,opencode,cursor,mcode}/ping_real_unix_test.go`
-(real CLIs, opt-in).
+and `internal/bridge/grok/grok_real_unix_test.go` (real CLIs, opt-in).
 
 ---
 

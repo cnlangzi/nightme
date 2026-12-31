@@ -500,7 +500,7 @@ func TestBuildIssueDispatchText_Assess_Methodology(t *testing.T) {
 			must: []string{
 				"Structured issues:",
 				"Acceptance criteria define done",
-				"The worktree tells you what exists",
+				"the worktree tells you what exists",
 				"the design to deliver",
 				"[inferred]",
 				"Open Questions are the first candidates for user questions",
@@ -669,7 +669,7 @@ func TestBuildIssueDispatchText_Execute_Methodology(t *testing.T) {
 			must: []string{
 				"Structured issues:",
 				"Acceptance criteria define done",
-				"The worktree tells you what exists",
+				"the worktree tells you what exists",
 				"the design to deliver",
 				"[inferred]",
 				"follow the interim approach the issue states, or stop and ask if it states none",

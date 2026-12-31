@@ -33,6 +33,7 @@ import (
 	"github.com/cnlangzi/nightme/internal/bridge/claudecode"
 	"github.com/cnlangzi/nightme/internal/bridge/copilot"
 	"github.com/cnlangzi/nightme/internal/bridge/cursor"
+	"github.com/cnlangzi/nightme/internal/bridge/grok"
 	"github.com/cnlangzi/nightme/internal/bridge/omp"
 	"github.com/cnlangzi/nightme/internal/bridge/pi"
 )
@@ -50,6 +51,7 @@ func TestSessionSpawnPosture_NeverAskFullAccess(t *testing.T) {
 		{"omp", omp.DefaultArgs, []string{"--approval-mode", "yolo"}},
 		{"copilot", copilot.DefaultACPArgs, []string{"--allow-all-tools"}},
 		{"cursor", cursor.DefaultACPArgs, []string{"--force", "--trust", "--sandbox", "disabled"}},
+		{"grok", grok.DefaultACPArgs, []string{"--always-approve", "--sandbox", "off"}},
 	}
 	for _, c := range cases {
 		t.Run(c.bridge, func(t *testing.T) {

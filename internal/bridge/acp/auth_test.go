@@ -221,8 +221,12 @@ func TestHandshake_AuthenticateFailureReturnsPhaseErrorWithoutRetry(t *testing.T
 	if err == nil {
 		t.Fatal("handshake() error = nil, want the authenticate failure")
 	}
-	if !strings.Contains(err.Error(), "bridge/acp: authenticate cached_token:") || !strings.Contains(err.Error(), "bad token") {
+	errText := err.Error()
+	if !strings.Contains(errText, "bridge/acp: authenticate cached_token:") || !strings.Contains(errText, "bad token") {
 		t.Errorf("error = %v, want bridge/acp: authenticate cached_token phase and cause", err)
+	}
+	if !strings.Contains(errText, "session/new") || !strings.Contains(errText, "Authentication required") {
+		t.Errorf("error = %v, want the original session/new failure preserved", err)
 	}
 	var rpcErr *rpcError
 	if !errors.As(err, &rpcErr) || rpcErr.Code != -32001 {
@@ -368,6 +372,118 @@ func TestHandshake_LoadAuthRequiredAuthenticatesAndSuppressesReplay(t *testing.T
 		t.Fatalf("unexpected event after load: %+v", ev)
 	case <-time.After(150 * time.Millisecond):
 	}
+}
+
+func TestNew_AuthRequiredAuthenticatesAndRetries(t *testing.T) {
+	var calls []selectorCall
+	selector := func(methods []AuthMethod, defaultID string) (string, error) {
+		calls = append(calls, selectorCall{methods: append([]AuthMethod(nil), methods...), defaultID: defaultID})
+		return "cached_token", nil
+	}
+	client, server := net.Pipe()
+	transport := &mockTransport{Conn: client, pid: 42}
+	a := newAgentForTest(transport, "grok", "/tmp/ws")
+	a.authSelector = selector
+	a.authMethods = []AuthMethod{{ID: "cached_token", Name: "Cached token"}}
+	a.defaultAuthMethodID = "cached_token"
+	// A handshake may already have authenticated once; New() still gets
+	// its own single authenticate attempt for the fresh session/new.
+	a.authAttempted = true
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = server.Close()
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- a.New(context.Background()) }()
+
+	reader := bufio.NewReader(server)
+	firstReq := readRPCForTest(t, reader)
+	if firstReq.Method != "session/new" {
+		t.Fatalf("first method = %q, want session/new", firstReq.Method)
+	}
+	writeRPCForTest(t, server, rpcMessage{JSONRPC: jsonRPCVersion, ID: firstReq.ID, Error: &rpcError{Code: -32000, Message: "Authentication required"}})
+
+	authReq := readRPCForTest(t, reader)
+	if authReq.Method != "authenticate" {
+		t.Fatalf("second method = %q, want authenticate", authReq.Method)
+	}
+	if got := decodeAuthParams(t, authReq); got != "cached_token" {
+		t.Errorf("authenticate methodId = %q, want cached_token", got)
+	}
+	writeRPCForTest(t, server, rpcMessage{JSONRPC: jsonRPCVersion, ID: authReq.ID, Result: json.RawMessage(`{}`)})
+
+	retryReq := readRPCForTest(t, reader)
+	if retryReq.Method != "session/new" {
+		t.Fatalf("third method = %q, want session/new retry", retryReq.Method)
+	}
+	if string(retryReq.ID) == string(firstReq.ID) {
+		t.Errorf("retry session/new reused request id %s", firstReq.ID)
+	}
+	writeRPCForTest(t, server, rpcMessage{JSONRPC: jsonRPCVersion, ID: retryReq.ID, Result: json.RawMessage(`{"sessionId":"sess-new"}`)})
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("New timed out")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("selector calls = %d, want 1", len(calls))
+	}
+	if calls[0].defaultID != "cached_token" {
+		t.Errorf("selector default = %q, want cached_token", calls[0].defaultID)
+	}
+	if a.sessionID != "sess-new" {
+		t.Errorf("sessionID = %q, want sess-new", a.sessionID)
+	}
+	if !a.authAttempted {
+		t.Errorf("authAttempted = false, want the pre-New state restored")
+	}
+	ev := receiveEvent(t, a.Events())
+	if ev.Kind != agent.EventAgentReady || ev.SessionID != "sess-new" {
+		t.Fatalf("event = %+v, want Ready with session sess-new", ev)
+	}
+}
+
+func TestNew_NoSelectorReturnsOriginalErrorShape(t *testing.T) {
+	client, server := net.Pipe()
+	transport := &mockTransport{Conn: client, pid: 42}
+	a := newAgentForTest(transport, "opencode", "/tmp/ws")
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = server.Close()
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- a.New(context.Background()) }()
+
+	reader := bufio.NewReader(server)
+	firstReq := readRPCForTest(t, reader)
+	if firstReq.Method != "session/new" {
+		t.Fatalf("first method = %q, want session/new", firstReq.Method)
+	}
+	writeRPCForTest(t, server, rpcMessage{JSONRPC: jsonRPCVersion, ID: firstReq.ID, Error: &rpcError{Code: -32000, Message: "Authentication required"}})
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("New timed out")
+	}
+	if err == nil {
+		t.Fatal("New() error = nil, want the original -32000 error")
+	}
+	if !strings.HasPrefix(err.Error(), "bridge/acp: session/new:") {
+		t.Errorf("error = %v, want the original bridge/acp: session/new prefix", err)
+	}
+	var rpcErr *rpcError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != -32000 || rpcErr.Message != "Authentication required" {
+		t.Errorf("error = %v, want the original -32000 rpcError unchanged", err)
+	}
+	expectNoRPCFrame(t, server, reader)
 }
 
 func TestIsAuthRequiredError(t *testing.T) {

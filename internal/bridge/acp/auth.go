@@ -39,7 +39,8 @@ type authenticateParams struct {
 // WithAuthSelector enables reactive authentication for a starter: when
 // a session-opening request fails with auth-required, the selector
 // picks an advertised method, the bridge sends authenticate once per
-// handshake, and retries the request once with a fresh timeout.
+// session-opening flow (handshake or New reset), and retries the
+// request once with a fresh timeout.
 //
 // A starter without this opt-in performs no authenticate request and
 // returns the original session-opening error unchanged.
@@ -90,14 +91,41 @@ func (d *driver) requestWithAuth(ctx context.Context, method string, attempt fun
 		return nil, selErr
 	}
 	// Mark the attempt before sending authenticate so a failed
-	// authenticate can never lead to a second one in this handshake.
+	// authenticate can never lead to a second one for this request.
 	d.authAttempted = true
 	authCtx, cancel := context.WithTimeout(ctx, newSessionTimeout)
 	defer cancel()
 	if _, authErr := d.rpc.request(authCtx, "authenticate", authenticateParams{MethodID: methodID}); authErr != nil {
-		return nil, fmt.Errorf("bridge/acp: authenticate %s: %w", methodID, authErr)
+		phaseErr := rpcPhaseError("authenticate "+methodID, newSessionTimeout, authErr)
+		return nil, fmt.Errorf("%w (session opening failed: %v)", phaseErr, err)
 	}
 	return d.runSessionAttempt(ctx, method, attempt)
+}
+
+// requestNewSession issues session/new for New(). With a selector it
+// uses the same reactive auth flow as the handshake, allowing one
+// authenticate for this request; without a selector it keeps New's
+// request and error shape unchanged.
+func (d *driver) requestNewSession(ctx context.Context) (json.RawMessage, error) {
+	attempt := func(ctx context.Context) (json.RawMessage, error) {
+		return d.rpc.request(ctx, "session/new", newSessionParams{
+			CWD:        d.workspace,
+			MCPServers: []any{},
+		})
+	}
+	if d.authSelector == nil {
+		reqCtx, cancel := context.WithTimeout(ctx, newSessionTimeout)
+		defer cancel()
+		result, err := attempt(reqCtx)
+		if err != nil {
+			return nil, fmt.Errorf("bridge/acp: session/new: %w", err)
+		}
+		return result, nil
+	}
+	prev := d.authAttempted
+	d.authAttempted = false
+	defer func() { d.authAttempted = prev }()
+	return d.requestWithAuth(ctx, "session/new", attempt)
 }
 
 func (d *driver) runSessionAttempt(ctx context.Context, method string, attempt func(context.Context) (json.RawMessage, error)) (json.RawMessage, error) {

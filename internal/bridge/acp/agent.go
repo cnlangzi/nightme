@@ -121,7 +121,8 @@ type driver struct {
 	authMethods         []AuthMethod
 	defaultAuthMethodID string
 	// authAttempted records the single authenticate attempt allowed
-	// per handshake, whether or not it succeeded.
+	// for the current handshake (New temporarily resets it so an
+	// in-place /new gets its own attempt), whether or not it succeeded.
 	authAttempted bool
 	// clientCaps is the capability set the handshake announces. It
 	// comes from the starter, which owns the opt-ins that shape it.
@@ -1356,14 +1357,9 @@ func (d *driver) New(ctx context.Context) error {
 	if d.transport == nil {
 		return errors.New("bridge/acp: nil transport")
 	}
-	newCtx, cancel := context.WithTimeout(ctx, newSessionTimeout)
-	defer cancel()
-	result, err := d.rpc.request(newCtx, "session/new", newSessionParams{
-		CWD:        d.workspace,
-		MCPServers: []any{},
-	})
+	result, err := d.requestNewSession(ctx)
 	if err != nil {
-		return fmt.Errorf("bridge/acp: session/new: %w", err)
+		return err
 	}
 	// The old conversation is gone; the requests it raised died with it.
 	d.clearPermissions("new")
@@ -1574,8 +1570,8 @@ const probeMethod = "__nightme_probe__"
 // answer also reads the events, so a fully blocked event channel can
 // still delay it.
 //
-// cursor, copilot, opencode, mcode and kiro share this driver and
-// inherit the probe unchanged.
+// cursor, copilot, opencode, mcode, kiro and grok share this driver
+// and inherit the probe unchanged.
 func (d *driver) Ping(ctx context.Context) error {
 	if d.rpc == nil {
 		return errors.New("acp: no rpc client")

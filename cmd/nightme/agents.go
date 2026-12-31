@@ -35,6 +35,7 @@ import (
 	"github.com/cnlangzi/nightme/internal/bridge/copilot"
 	"github.com/cnlangzi/nightme/internal/bridge/cursor"
 	"github.com/cnlangzi/nightme/internal/bridge/dsh"
+	"github.com/cnlangzi/nightme/internal/bridge/grok"
 	"github.com/cnlangzi/nightme/internal/bridge/kiro"
 	"github.com/cnlangzi/nightme/internal/bridge/mcode"
 	"github.com/cnlangzi/nightme/internal/bridge/omp"
@@ -249,4 +250,20 @@ func init() {
 	// its own; logging in is a user-side prerequisite (`kiro-cli
 	// login`).
 	agent.Builtins.Register(kiro.NewStarter("kiro", "kiro-cli", kiro.DefaultACPArgs))
+
+	// grok — the `grok agent stdio` Agent Client Protocol bridge.
+	// Grok CLI serves ACP over stdio; the bridge spawns it under a
+	// PTY with `--no-auto-update --sandbox off agent --always-approve
+	// stdio` and drives the same generic ACP wire as opencode /
+	// cursor / copilot / mcode / kiro.
+	//
+	// When a session-opening request answers auth-required, the
+	// bridge selects a non-interactive method (cached_token from
+	// `grok login`, or xai.api_key when XAI_API_KEY is already in
+	// the environment), authenticates once and retries the request.
+	// Logging in is a user-side prerequisite; the bridge does not
+	// write ~/.grok/ and forwards no model / provider / credentials
+	// of its own. DISABLE_TELEMETRY=1 keeps the child's telemetry
+	// off per the project policy.
+	agent.Builtins.Register(grok.NewStarter("grok", "grok", grok.DefaultACPArgs))
 }

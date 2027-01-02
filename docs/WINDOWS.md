@@ -209,7 +209,7 @@ nightme 内建的 CLI，在 Windows 上有以下分发形式（按 PATHEXT 顺�
 // internal/bridge/claudecode/claudecode.go / codex/session.go / pi/agent.go / omp/agent.go
 child := proc.NewWith(ctx, proc.Options{HideWindow: true, Grace: proc.AgentGrace}, command, args...)
 
-// opencode / cursor / copilot / mcode / kiro —— 走通用 ACP bridge，载体是 PTY
+// opencode / cursor / copilot / mcode / kiro / grok —— 走通用 ACP bridge，载体是 PTY
 // internal/bridge/acp/agent.go
 transport, err := pty.NewTransport(ctx, cfg.Workspace, command, args, env, cols, rows)
 
@@ -275,6 +275,7 @@ lpCommandLine     = cmd /d /c "<resolved>" <args...>
 | claude `Start` 成功 | 同上 | 同上 |
 | codex `Start` 成功 + initialize + thread/start | 同上 | 同上 |
 | opencode `Start` 成功 + ACP handshake | 同上（走 `opencode acp`） | 同上 |
+| grok `Start` 成功 + ACP handshake | 同上（走 `grok --no-auto-update --sandbox off agent --always-approve stdio`） | 同上 |
 | 三 pipe（stdin/stdout/stderr）+ cmd 启动 | §2.4 的最小复现 | 见 §4.4 |
 | `ComSpec` 自定义 | fallback 不写死 `C:\Windows\...` | 单测 |
 

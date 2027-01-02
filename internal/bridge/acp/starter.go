@@ -45,6 +45,9 @@ type Starter struct {
 	// elicitation makes the handshake announce the client's
 	// elicitation form capability. See WithElicitation.
 	elicitation bool
+	// authSelector enables reactive authenticate-and-retry on
+	// auth-required session-opening errors. See WithAuthSelector.
+	authSelector AuthMethodSelector
 }
 
 // StarterOpt customizes a Starter at construction time. Use

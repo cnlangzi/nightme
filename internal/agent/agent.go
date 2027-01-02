@@ -821,8 +821,8 @@ type StartConfig struct {
 	//   - omp:        `--resume <id>`
 	//   - pi:         `--session-id <id>`
 	//   - dsh:        the session handshake resumes the named session
-	//   - opencode / copilot / cursor / mcode / kiro: forwarded to the
-	//     generic ACP bridge, which reopens via `session/resume` or
+	//   - opencode / copilot / cursor / mcode / kiro / grok: forwarded to
+	//     the generic ACP bridge, which reopens via `session/resume` or
 	//     `session/load`
 	//
 	// PTY does not surface it over the wire — it synthesizes a fresh

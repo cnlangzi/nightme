@@ -87,6 +87,7 @@ the way.
 | **GitHub Copilot CLI** | Available |
 | **MiniMax Code CLI** | Available — run `mcode login` before the first session (see [docs/bridge/mcode.md](./docs/bridge/mcode.md)) |
 | **Kiro CLI** | Available — run `kiro-cli login` before the first session (see [docs/bridge/kiro.md](./docs/bridge/kiro.md)) |
+| **Grok CLI** | Available — run `grok login` before the first session (or set `XAI_API_KEY`) |
 
 ### Chat Channels
 
@@ -103,7 +104,7 @@ the way.
   [Linux: tray-less by default](#linux-tray-less-by-default) if you want the
   system-tray icon.
 - **A chat channel** — see [Chat Channels](#chat-channels) for what's supported today. `nightme login feishu` registers via QR scan; `nightme login telegram` walks through the BotFather token setup.
-- **At least one local AI Coding Agent** — Claude Code, Pi, OpenCode, Codex, DSH (DeepSeek Harness), or GitHub Copilot CLI. Install the CLI and have it on your `$PATH`; NightMe spawns it as a subprocess. **DSH** — install with `npm i -g @deepseek-ai/dsh@0.2.0-rc.2` and verify with `dsh --version`. Versions `0.1.2-rc.1` … `0.2.0-rc.2` are wire-compatible; see [docs/bridge/dsh.md](./docs/bridge/dsh.md).
+- **At least one local AI Coding Agent** — Claude Code, Pi, OpenCode, Codex, DSH (DeepSeek Harness), GitHub Copilot CLI, or Grok CLI. Install the CLI and have it on your `$PATH`; NightMe spawns it as a subprocess. **DSH** — install with `npm i -g @deepseek-ai/dsh@0.2.0-rc.2` and verify with `dsh --version`. Versions `0.1.2-rc.1` … `0.2.0-rc.2` are wire-compatible; see [docs/bridge/dsh.md](./docs/bridge/dsh.md).
 
   If none is on `$PATH`, NightMe's first run detects the gap and prompts you to enter the absolute path to whichever binary you have installed (e.g. `/Users/me/.local/bin/claude`). The path is saved in `~/.nightme/config.yaml` and applied on every subsequent run — no shell re-login required. In a non-interactive session (CI, supervisor, container) NightMe exits non-zero instead of prompting; configure the path before launching, or run `nightme config` interactively.
 
@@ -999,7 +1000,7 @@ here; the `/me` subcommands — `/me start` · `/me reply` · `/me pause` ·
 | Command | What it does |
 |---|---|
 | `/cwd <path>` | Bind this chat to a workspace. Validates the path; lazy-spawns on the next message. |
-| `/use <agent>` | Switch the active agent (`claude` / `codex` / `dsh` / `opencode` / `copilot` / `omp` / `pi` / `mcode` / `kiro`). The previous one keeps running in the background — its task continues, results still come back, but new messages route to the new active agent. |
+| `/use <agent>` | Switch the active agent (`claude` / `codex` / `dsh` / `opencode` / `copilot` / `omp` / `pi` / `mcode` / `kiro` / `grok`). The previous one keeps running in the background — its task continues, results still come back, but new messages route to the new active agent. |
 | `/stop` | Halt the in-flight turn on the selected agent. Session stays; queued messages still flow. |
 | `/steer <msg>` | Stop the in-flight turn and prepend `<msg>` to the queue. The steered message becomes the first thing the agent sees on the next turn. |
 | `/close [agent]` | Terminate the bridge process(es) for AgentSession(s) in the current workspace. The AgentSession entry is preserved; next user message triggers a respawn that replays `--resume <sessionID>` to continue the conversation. |
@@ -1050,7 +1051,7 @@ and runs its own built-in slash commands (e.g. Claude Code's
 - **Gateway** routes inbound. The `inbound` subpackage owns the slash-command dispatch chain; everything else is forwarded to the ChatSession's active AgentSession.
 - **ChatSession** is the per-chat context. Owns the AgentSession pool and the InputBuffer FSM. Persists across daemon restarts.
 - **AgentSession** is the per-CLI-process handle. One per `(agent, cwd)` pair, kept alive across `/use` and `/cwd` switches.
-- **Bridge** is the per-agent transport — one of `acp`, `claudecode`, `codex`, `copilot`, `dsh`, `kiro`, `mcode`, `omp`, `opencode`, `pi`, or `pty` (under `internal/bridge/`), picked by what the CLI supports.
+- **Bridge** is the per-agent transport — one of `acp`, `claudecode`, `codex`, `copilot`, `dsh`, `grok`, `kiro`, `mcode`, `omp`, `opencode`, `pi`, or `pty` (under `internal/bridge/`), picked by what the CLI supports.
 
 See [`docs/SPEC.md`](./docs/SPEC.md) §1 for the full responsibility table and [`docs/SPEC.md`](./docs/SPEC.md) §0.1 for the v1.3 "Channel is a dumb renderer" rewrite.
 
@@ -1087,6 +1088,9 @@ agents:                                  # each entry = name / bridge / command
   - name: mcode
     bridge: mcode
     command: mcode         # spawns `mcode acp` per the bridge
+  - name: grok
+    bridge: grok
+    command: grok          # uses `--no-auto-update --sandbox off agent --always-approve stdio` per the bridge
 
 feishu:
   app_id: "cli_xxxxxxxxxxxxxxxx"
@@ -1126,6 +1130,7 @@ NightMe spawns agent CLIs as a side effect of a chat session, and those CLIs sen
 | codex | `-c analytics.enabled=false` | child argv — turns off the built-in Statsig metrics exporter |
 | copilot | `--disable-client-telemetry` | child argv — added only when the binary accepts the flag |
 | opencode | `DO_NOT_TRACK=1` | child environment |
+| grok | `DISABLE_TELEMETRY=1` | child environment |
 | pi | `PI_TELEMETRY=0` | child environment |
 | cursor | — | the CLI exposes no telemetry knob |
 | omp | — | the CLI exposes no telemetry knob |
@@ -1193,7 +1198,7 @@ internal/
   agent/                           # Agent / AgentEvent / Info / Starter interface
   agentsession/                    # AgentSession + Prompt + Spawner (per-CLI-process runtime unit)
   bridge/                          # Bridge abstraction, one sub-package per agent
-    acp/  claudecode/  codex/  copilot/  cursor/  dsh/  kiro/  mcode/  omp/  opencode/  pi/  pty/
+    acp/  claudecode/  codex/  copilot/  cursor/  dsh/  grok/  kiro/  mcode/  omp/  opencode/  pi/  pty/
     telemetry/                     # agent-CLI client-telemetry policy (one opt-out)
   channel/                         # Channel interface
     discord/  echo/  feishu/  slack/  telegram/   # adapters

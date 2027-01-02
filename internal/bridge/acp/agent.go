@@ -112,6 +112,18 @@ type driver struct {
 	// JSON-RPC notification instead of a request. See
 	// bridge/acp/starter.go::WithCancelAsNotification.
 	cancelAsNotification bool
+	// authSelector, when non-nil, chooses an advertised auth method
+	// after an auth-required session-opening error. Nil skips all
+	// reactive auth handling and preserves the handshake unchanged.
+	authSelector AuthMethodSelector
+	// authMethods and defaultAuthMethodID are captured from the
+	// initialize response only when authSelector is set.
+	authMethods         []AuthMethod
+	defaultAuthMethodID string
+	// authAttempted records the single authenticate attempt allowed
+	// for the current handshake (New temporarily resets it so an
+	// in-place /new gets its own attempt), whether or not it succeeded.
+	authAttempted bool
 	// clientCaps is the capability set the handshake announces. It
 	// comes from the starter, which owns the opt-ins that shape it.
 	clientCaps map[string]any
@@ -544,6 +556,7 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 		resumeSessionID:      cfg.SessionID,
 		onSessionID:          s.onSessionID,
 		cancelAsNotification: s.cancelAsNotification,
+		authSelector:         s.authSelector,
 		clientCaps:           s.Capabilities(),
 		events:               make(chan agent.AgentEvent, eventBufferSize),
 		textBuf:              &strings.Builder{},
@@ -650,6 +663,10 @@ func newDriver(ctx context.Context, s *Starter, cfg agent.StartConfig) (*driver,
 // can drive the handshake against an in-process net.Pipe server
 // without going through pty.NewTransport.
 func (d *driver) handshake(ctx context.Context, workspace string) error {
+	d.authAttempted = false
+	d.authMethods = nil
+	d.defaultAuthMethodID = ""
+
 	initCtx, initCancel := context.WithTimeout(ctx, initializeTimeout)
 	defer initCancel()
 	initResult, err := d.rpc.request(initCtx, "initialize", initializeParams{
@@ -664,19 +681,22 @@ func (d *driver) handshake(ctx context.Context, workspace string) error {
 	if err != nil {
 		return rpcPhaseError("initialize", initializeTimeout, err)
 	}
+	if d.authSelector != nil {
+		d.authMethods, d.defaultAuthMethodID = parseAuthInfo(initResult)
+	}
 
 	if d.resumeSessionID != "" {
 		return d.openExistingSession(ctx, workspace, parseAgentCapabilities(initResult))
 	}
 
-	newCtx, newCancel := context.WithTimeout(ctx, newSessionTimeout)
-	defer newCancel()
-	result, err := d.rpc.request(newCtx, "session/new", newSessionParams{
-		CWD:        workspace,
-		MCPServers: []any{},
+	result, err := d.requestWithAuth(ctx, "session/new", func(ctx context.Context) (json.RawMessage, error) {
+		return d.rpc.request(ctx, "session/new", newSessionParams{
+			CWD:        workspace,
+			MCPServers: []any{},
+		})
 	})
 	if err != nil {
-		return rpcPhaseError("session/new", newSessionTimeout, err)
+		return err
 	}
 	if err := d.setSessionID(result); err != nil {
 		return err
@@ -761,24 +781,20 @@ func (d *driver) openExistingSession(ctx context.Context, workspace string, caps
 // and cleared by defer (panic, timeout, write failure) and by
 // readPump when that id's response arrives.
 func (d *driver) requestExistingSession(ctx context.Context, method string, params existingSessionParams, suppressReplay bool) (json.RawMessage, error) {
-	var loadID string
-	if suppressReplay {
-		defer func() { d.disarmLoadReplay(loadID) }()
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, newSessionTimeout)
-	defer cancel()
-	result, err := d.rpc.requestNotify(reqCtx, method, params, func(id string) {
-		if !suppressReplay {
-			return
+	return d.requestWithAuth(ctx, method, func(ctx context.Context) (json.RawMessage, error) {
+		var loadID string
+		if suppressReplay {
+			defer func() { d.disarmLoadReplay(loadID) }()
 		}
-		loadID = id
-		d.loadRequestID.Store(id)
-		d.loadingSession.Store(true)
+		return d.rpc.requestNotify(ctx, method, params, func(id string) {
+			if !suppressReplay {
+				return
+			}
+			loadID = id
+			d.loadRequestID.Store(id)
+			d.loadingSession.Store(true)
+		})
 	})
-	if err != nil {
-		return nil, rpcPhaseError(method, newSessionTimeout, err)
-	}
-	return result, nil
 }
 
 // disarmLoadReplay clears replay suppression for id. An empty id
@@ -1341,14 +1357,9 @@ func (d *driver) New(ctx context.Context) error {
 	if d.transport == nil {
 		return errors.New("bridge/acp: nil transport")
 	}
-	newCtx, cancel := context.WithTimeout(ctx, newSessionTimeout)
-	defer cancel()
-	result, err := d.rpc.request(newCtx, "session/new", newSessionParams{
-		CWD:        d.workspace,
-		MCPServers: []any{},
-	})
+	result, err := d.requestNewSession(ctx)
 	if err != nil {
-		return fmt.Errorf("bridge/acp: session/new: %w", err)
+		return err
 	}
 	// The old conversation is gone; the requests it raised died with it.
 	d.clearPermissions("new")
@@ -1559,8 +1570,8 @@ const probeMethod = "__nightme_probe__"
 // answer also reads the events, so a fully blocked event channel can
 // still delay it.
 //
-// cursor, copilot, opencode, mcode and kiro share this driver and
-// inherit the probe unchanged.
+// cursor, copilot, opencode, mcode, kiro and grok share this driver
+// and inherit the probe unchanged.
 func (d *driver) Ping(ctx context.Context) error {
 	if d.rpc == nil {
 		return errors.New("acp: no rpc client")
@@ -1913,7 +1924,7 @@ func (d *driver) readPump() {
 
 func (d *driver) handleMethod(message rpcMessage) {
 	switch message.Method {
-	case "initialize", "session/new", "session/prompt", "session/load", "session/resume":
+	case "initialize", "session/new", "session/prompt", "session/load", "session/resume", "authenticate":
 		// A PTY may echo client requests before the ACP server
 		// disables terminal echo. They are outbound methods, not
 		// server calls. Checked before the load-replay suppress
